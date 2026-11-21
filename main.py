@@ -1635,6 +1635,9 @@ _FLOW_EXCLUDE = ("NormStates:", "SAdj:", "BlStates:")   # у них свои к�
 _FLOW_HIST = {}     # uid -> стек предыдущих состояний сценария
 _FLOW_PROMPT = {}   # (uid, состояние) -> последний вопрос (текст, parse_mode), чтобы «Назад» его показал снова
 
+_PUB_STATE_PREFIXES = ("SecretPublisherStates", "SaboteurPublisherStates", "MutatorPublisherStates",
+                       "ResearcherPublisherStates", "FarmPublisherStates")
+
 def _is_flow_state(st) -> bool:
     return bool(st) and not str(st).startswith(_FLOW_EXCLUDE)
 
@@ -1674,6 +1677,13 @@ class FlowMiddleware(BaseMiddleware):
         before = await st.get_state()
         res = await handler(event, data)
         after = await st.get_state()
+        if before and after is None and str(before).startswith(_PUB_STATE_PREFIXES):
+            # публикация закончена или отменена: на ПК нижнее меню часто пропадает, возвращаем его
+            try:
+                kb = await main_keyboard(uid)
+                await event.bot.send_message(chat.id, "📋 Меню", reply_markup=kb, disable_notification=True)
+            except Exception:
+                pass
         if before != after and _is_flow_state(before):
             if after is None:
                 _FLOW_HIST.pop(uid, None)
