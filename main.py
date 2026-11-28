@@ -2105,6 +2105,15 @@ def _init_db_sync():
                 ALTER TABLE shop_payments ADD COLUMN IF NOT EXISTS discount_pct INTEGER DEFAULT 0;
                 ALTER TABLE shop_payments ADD COLUMN IF NOT EXISTS kind TEXT;
                 ALTER TABLE shop_payments ADD COLUMN IF NOT EXISTS grant_days INTEGER;
+                CREATE TABLE IF NOT EXISTS shop_blremove_orders (
+                    id SERIAL PRIMARY KEY,
+                    charge_id TEXT UNIQUE,
+                    user_id BIGINT NOT NULL,
+                    attempts INTEGER DEFAULT 0,
+                    status TEXT DEFAULT 'waiting',
+                    nick TEXT,
+                    created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+                );
                 ALTER TABLE shop_promos ADD COLUMN IF NOT EXISTS for_user BIGINT;
                 ALTER TABLE shop_promos ADD COLUMN IF NOT EXISTS tariff_id INTEGER REFERENCES shop_tariffs(id) ON DELETE CASCADE;
                 ALTER TABLE shop_promo_users ADD COLUMN IF NOT EXISTS reminders INTEGER DEFAULT 0;
@@ -2288,6 +2297,20 @@ def _init_db_sync():
                     WHERE label = 'Навсегда' AND stars = 1000 AND is_active = FALSE AND days IS NULL
                       AND service_id IN (SELECT id FROM shop_services WHERE kind = 'prelinks')
                 """)
+            # услуга «Вынос из ЧС» (19 ⭐): создаётся один раз, цену и описание потом можно менять в админке
+            cursor.execute("SELECT id FROM shop_services WHERE kind = 'bl_remove' LIMIT 1")
+            if not cursor.fetchone():
+                cursor.execute(
+                    "INSERT INTO shop_services (title, description, kind, is_active, sort) "
+                    "VALUES ('Вынос из ЧС канала', %s, 'bl_remove', TRUE, 50) RETURNING id",
+                    ("Уберём ваш ник из чёрного списка канала. Оплатите, затем пришлите ник Roblox (или ссылку на профиль): "
+                     "бот сам найдёт его в списке и уберёт, а стафф разблокирует вас. Если ника в списке нет, после двух неудачных попыток звёзды можно вернуть.",)
+                )
+                _bsid = cursor.fetchone()[0]
+                cursor.execute(
+                    "INSERT INTO shop_tariffs (service_id, label, stars, days, is_active, sort) VALUES (%s, 'Вынос из ЧС', 19, NULL, TRUE, 1)",
+                    (_bsid,)
+                )
 
     logging.info("База данных успешно инициализирована.")
 
@@ -4209,6 +4232,7 @@ class ShopAdminStates(StatesGroup):
 class ShopUserStates(StatesGroup):
     waiting_promo = State()
     waiting_donate = State()
+    waiting_bl_nick = State()
 
 class RecruiterStates(StatesGroup):
     add_id = State()
@@ -9777,9 +9801,19 @@ async def shop_promo_input(message: Message, state: FSMContext):
     await _promo_redeem_reply(message, message.text)
 
 # ---------- пользователь ----------
-async def _shop_home_screen():
+async def _shop_home_screen(uid: int = 0):
     services = await shop_get_services(True)
-    rows = [[IB(text=f"💎 {sv[1]}", callback_data=f"shop_s_{sv[0]}")] for sv in services]
+    rows = []
+    if uid:
+        try:
+            for oid, st in await _db_all("SELECT id, status FROM shop_blremove_orders WHERE user_id = %s AND status IN ('waiting', 'refund_offer') ORDER BY id", (uid,)):
+                if st == "waiting":
+                    rows.append([IB(text="✍️ Ввести ник для выноса из ЧС (оплачено)", callback_data=f"blp_resume_{oid}")])
+                else:
+                    rows.append([IB(text="↩️ Вернуть звёзды за вынос из ЧС", callback_data=f"blp_refund_{oid}")])
+        except Exception as e:
+            logging.error(f"Не удалось прочитать заказы выноса из ЧС: {e}")
+    rows += [[IB(text=f"💎 {sv[1]}", callback_data=f"shop_s_{sv[0]}")] for sv in services]
     if not services:
         text = "💎 <b>Платные услуги</b>\n\nСейчас платных услуг в боте нет. Актуальные цены и способы оплаты смотрите в нашем канале."
         rows.append([IB(text="💳 Другие методы оплаты", url=await shop_channel_url())])
@@ -9794,12 +9828,12 @@ async def shop_open(message: Message, state: FSMContext):
     await register_user(message.from_user.id)
     if await is_banned(message.from_user.id): return
     await state.clear()
-    text, kb = await _shop_home_screen()
+    text, kb = await _shop_home_screen(message.from_user.id)
     await message.answer(text, reply_markup=kb, parse_mode="HTML")
 
 @router.callback_query(F.data == "shop_home")
 async def shop_home(call: CallbackQuery):
-    text, kb = await _shop_home_screen()
+    text, kb = await _shop_home_screen(call.from_user.id)
     await call.message.edit_text(text, reply_markup=kb, parse_mode="HTML")
     await call.answer()
 
@@ -10125,10 +10159,10 @@ async def _process_donation(message: Message, sp, is_test: bool):
     await notify_admins_payment(f"💖 <b>{'🧪 ТЕСТ. ' if is_test else ''}Донат</b>\n{who}\nСумма: <b>{sp.total_amount} ⭐</b>\nПлатёж: <code>{html.escape(charge_id)}</code>")
 
 @router.message(F.successful_payment)
-async def shop_successful_payment(message: Message):
-    await _process_shop_payment(message, message.successful_payment, False)
+async def shop_successful_payment(message: Message, state: FSMContext):
+    await _process_shop_payment(message, message.successful_payment, False, state)
 
-async def _process_shop_payment(message: Message, sp, is_test: bool):
+async def _process_shop_payment(message: Message, sp, is_test: bool, state: FSMContext = None):
     tag = "🧪 ТЕСТ. " if is_test else ""
     user = message.from_user
     payload = sp.invoice_payload or ""
@@ -10217,6 +10251,20 @@ async def _process_shop_payment(message: Message, sp, is_test: bool):
                 f"🚨 <b>Оплата Предссылок прошла, но выдача не удалась!</b>\n{who}\n{html.escape(label)}, {sp.total_amount} ⭐\n"
                 f"Выдайте вручную. Платёж: <code>{html.escape(charge_id)}</code>"
             )
+    elif t and t[7] == "bl_remove":
+        try:
+            order = await _db_one("INSERT INTO shop_blremove_orders (charge_id, user_id) VALUES (%s, %s) ON CONFLICT (charge_id) DO NOTHING RETURNING id", (charge_id, user.id))
+            await notify_admins_payment(
+                f"💎 <b>{tag}Оплата Stars</b>\n{who}\nУслуга: <b>{html.escape(svc_title)}</b>\n"
+                f"Сумма: <b>{sp.total_amount} ⭐</b>{promo_note}\nЖдём ник игрока, дальше бот всё сделает сам.\nПлатёж: <code>{html.escape(charge_id)}</code>"
+            )
+            await _blp_prompt(message.chat.id, state, order[0] if order else 0,
+                              "✅ <b>Оплата получена!</b>\n\nПришлите <b>ник Roblox</b> игрока (или ссылку на его профиль), которого нужно вынести из чёрного списка канала. "
+                              "На проверку даётся 2 попытки.")
+        except Exception as e:
+            logging.error(f"Не удалось создать заказ выноса из ЧС {charge_id}: {e}", exc_info=True)
+            await message.answer("✅ Оплата получена! Если ничего не произойдёт, напишите администрации, мы всё проверим.", parse_mode="HTML")
+            await notify_admins_payment(f"🚨 <b>Вынос из ЧС оплачен, но заказ не создан!</b>\n{who}\nПлатёж: <code>{html.escape(charge_id)}</code>\nНужна ручная обработка.")
     else:
         await message.answer(
             f"✅ <b>Оплата получена!</b>\n\nУслуга: <b>{html.escape(svc_title)}</b> — {html.escape(label)}.{addon_user}\n"
@@ -10227,6 +10275,109 @@ async def _process_shop_payment(message: Message, sp, is_test: bool):
             f"💎 <b>{tag}Оплата Stars</b>\n{who}\nУслуга: <b>{html.escape(svc_title)}</b> — {html.escape(label)}\n"
             f"Сумма: <b>{sp.total_amount} ⭐</b>{addon_note}{promo_note}\n⚠️ Услуга не привязана к боту: нужно выдать вручную.\nПлатёж: <code>{html.escape(charge_id)}</code>"
         )
+
+# ---------- услуга «Вынос из ЧС» ----------
+BLP_TRIES = 2
+
+async def _blp_prompt(chat_id: int, state, order_id: int, text: str):
+    """Просит ник и включает ожидание. state может быть None (тогда ждём кнопкой «Ввести ник» в «Платных услугах»)."""
+    if state is not None and order_id:
+        await state.set_state(ShopUserStates.waiting_bl_nick)
+        await state.update_data(blp_oid=order_id)
+    suffix = "" if (state is not None and order_id) else "\n\nЕсли бот не ждёт ник, откройте «💎 Платные услуги» и нажмите «✍️ Ввести ник для выноса из ЧС»."
+    await bot.send_message(chat_id, text + suffix, parse_mode="HTML")
+
+async def _blp_get(oid: int, uid: int):
+    return await _db_one("SELECT id, charge_id, attempts, status FROM shop_blremove_orders WHERE id = %s AND user_id = %s", (oid, uid))
+
+@router.callback_query(F.data.startswith("blp_resume_"))
+async def blp_resume(call: CallbackQuery, state: FSMContext):
+    oid = int(call.data.rsplit("_", 1)[1])
+    row = await _blp_get(oid, call.from_user.id)
+    if not row or row[3] != "waiting":
+        await call.answer("Этот заказ уже обработан.", show_alert=True)
+        return
+    await state.set_state(ShopUserStates.waiting_bl_nick)
+    await state.update_data(blp_oid=oid)
+    left = max(0, BLP_TRIES - int(row[2]))
+    await call.message.answer(f"✍️ Пришлите <b>ник Roblox</b> игрока (или ссылку на профиль), которого нужно вынести из ЧС. Осталось попыток: {left}.", parse_mode="HTML")
+    await call.answer()
+
+@router.message(ShopUserStates.waiting_bl_nick, F.text, F.chat.type == "private")
+async def blp_nick(message: Message, state: FSMContext):
+    uid = message.from_user.id
+    d = await state.get_data()
+    row = await _blp_get(int(d.get("blp_oid") or 0), uid)
+    if not row or row[3] != "waiting":
+        await state.clear()
+        await message.answer("Заказ уже обработан. Если что-то не так, нажмите «Задать вопрос».")
+        return
+    oid = row[0]
+    txt = (message.text or "").strip()
+    if txt.startswith("/") or txt in set().union(*[btn_texts(b) for b in (BTN_SHOP, BTN_COMPLAINT, BTN_APPEAL, BTN_QUESTION)]):
+        await state.clear()
+        await message.answer("Ввод ника отложен. Оплата сохранена: откройте «💎 Платные услуги» и нажмите «✍️ Ввести ник для выноса из ЧС».")
+        return
+    import blacklist_mod
+    status, info = await blacklist_mod.paid_remove(txt, uid, get_user_mention(message.from_user))
+    if status == "ok":
+        await _db_exec("UPDATE shop_blremove_orders SET status = 'done', nick = %s WHERE id = %s", (info["nick"], oid))
+        await state.clear()
+        link = f'\n🔗 <a href="{info["profile"]}">Профиль Roblox</a>' if info.get("profile") else ""
+        await message.answer(f"✅ Готово! Игрок <code>{html.escape(info['nick'])}</code> убран из чёрного списка канала. "
+                             f"Стафф оповещён и разблокирует вас.{link}", parse_mode="HTML",
+                             link_preview_options=LinkPreviewOptions(is_disabled=True))
+        await notify_admins_payment(f"✅ Вынос из ЧС выполнен автоматически: <code>{html.escape(info['nick'])}</code>, оплатил {get_user_mention(message.from_user)} (<code>{uid}</code>).")
+        return
+    if status == "error":
+        await message.answer("Roblox сейчас не отвечает. Попытка не потрачена: пришлите ник ещё раз через минуту.")
+        return
+    r = await _db_one("UPDATE shop_blremove_orders SET attempts = attempts + 1 WHERE id = %s RETURNING attempts", (oid,))
+    tries = int(r[0]) if r else BLP_TRIES
+    shown = html.escape(info.get("nick") or txt[:40])
+    if tries < BLP_TRIES:
+        await message.answer(f"❌ Игрока <code>{shown}</code> нет в чёрном списке канала. Проверьте ник (латиницей, как в Roblox) или пришлите ссылку на профиль. "
+                             f"Осталась {BLP_TRIES - tries} попытка.", parse_mode="HTML")
+        return
+    await _db_exec("UPDATE shop_blremove_orders SET status = 'refund_offer' WHERE id = %s", (oid,))
+    await state.clear()
+    await message.answer(f"❌ И второй раз игрока <code>{shown}</code> в чёрном списке не нашли, поэтому услуга не оказана. "
+                         "Вы можете вернуть звёзды.", parse_mode="HTML",
+                         reply_markup=InlineKeyboardMarkup(inline_keyboard=[[IB(text="↩️ Вернуть звёзды", callback_data=f"blp_refund_{oid}")]]))
+
+@router.callback_query(F.data.startswith("blp_refund_"))
+async def blp_refund(call: CallbackQuery, state: FSMContext):
+    uid = call.from_user.id
+    oid = int(call.data.rsplit("_", 1)[1])
+    row = await _blp_get(oid, uid)
+    if not row or row[3] != "refund_offer":
+        await call.answer("Возврат по этому заказу недоступен.", show_alert=True)
+        return
+    # сначала занимаем заказ, чтобы двойное нажатие не вернуло звёзды дважды
+    got = await _db_one("UPDATE shop_blremove_orders SET status = 'refunding' WHERE id = %s AND status = 'refund_offer' RETURNING charge_id", (oid,))
+    if not got:
+        await call.answer("Возврат уже оформляется.", show_alert=True)
+        return
+    charge = got[0]
+    pay = await _db_one("SELECT stars, status FROM shop_payments WHERE charge_id = %s", (charge,))
+    try:
+        if not pay or pay[1] != "test":
+            await bot.refund_star_payment(user_id=uid, telegram_payment_charge_id=charge)
+    except Exception as e:
+        logging.error(f"Не удалось вернуть звёзды за вынос из ЧС {charge}: {e}")
+        await _db_exec("UPDATE shop_blremove_orders SET status = 'refund_offer' WHERE id = %s", (oid,))
+        await call.answer("Не удалось вернуть звёзды. Попробуйте позже или напишите через «Задать вопрос».", show_alert=True)
+        return
+    await _db_exec("UPDATE shop_blremove_orders SET status = 'refunded' WHERE id = %s", (oid,))
+    if pay and pay[1] != "test":
+        await _db_exec("UPDATE shop_payments SET status = 'refunded' WHERE charge_id = %s", (charge,))
+    await state.clear()
+    try:
+        await call.message.edit_text(f"↩️ Звёзды ({pay[0] if pay else '?'} ⭐) возвращены на ваш счёт Stars. Услуга не оказана.")
+    except Exception:
+        await call.message.answer("↩️ Звёзды возвращены на ваш счёт Stars. Услуга не оказана.")
+    await call.answer()
+    await notify_admins_payment(f"↩️ Возврат за вынос из ЧС: {get_user_mention(call.from_user)} (<code>{uid}</code>), игрока в ЧС не нашли за {BLP_TRIES} попытки. Платёж: <code>{html.escape(charge)}</code>")
 
 async def _testpay_list_text() -> str:
     rows = await _db_all(
@@ -10239,7 +10390,7 @@ async def _testpay_list_text() -> str:
             + ("\n".join(lines) if rows else "Тарифов пока нет."))
 
 @router.message(Command("testpay"), F.chat.type == "private")
-async def cmd_testpay(message: Message, command: CommandObject):
+async def cmd_testpay(message: Message, command: CommandObject, state: FSMContext):
     """Только для владельца: имитация успешной оплаты без звёзд (вся цепочка выдачи и уведомлений)."""
     if message.from_user.id != OWNER_ID:
         return
@@ -10267,7 +10418,7 @@ async def cmd_testpay(message: Message, command: CommandObject):
         else:
             total = _disc(total, promo[2])
     sp = SimpleNamespace(invoice_payload=f"shop:{t[0]}:{1 if take else 0}:{promo[0] if promo else 0}", total_amount=total, telegram_payment_charge_id="TEST-" + uuid.uuid4().hex[:12])
-    await _process_shop_payment(message, sp, True)
+    await _process_shop_payment(message, sp, True, state)
 
 @router.message(Command("paysupport"), F.chat.type == "private")
 async def cmd_paysupport(message: Message):
@@ -10364,7 +10515,7 @@ async def _shopa_menu_screen():
     rows.append([IB(text="🔙 Назад в админку", callback_data="back_to_adm")])
     text = (
         "💎 <b>Платные услуги (Telegram Stars)</b>\n\n"
-        "Здесь вы задаёте услуги и цены в звёздах. «Предссылки» выдаются автоматически после оплаты, "
+        "Здесь вы задаёте услуги и цены в звёздах. «Предссылки» и «Вынос из ЧС» работают автоматически после оплаты, "
         "остальные услуги только присылают вам уведомление об оплате.\n"
         "🟢 включена, ⏸ выключена или без активных тарифов."
     )

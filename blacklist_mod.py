@@ -327,6 +327,49 @@ async def bl_ok(cb: CallbackQuery, state: FSMContext):
                 log.warning("bl созыв %s: %s", topic, e)
 
 
+# ---------------------------------------------------------------- вынос из ЧС за оплату (магазин)
+async def paid_remove(raw: str, payer_id: int, payer_html: str):
+    """Платный вынос из ЧС. raw: ник Roblox или ссылка на профиль.
+    Возвращает (статус, данные): 'ok' (запись убрана, список обновлён, стафф созван),
+    'notfound' (в ЧС такого игрока нет; считается неудачей), 'error' (Roblox не ответил, неудачей не считается)."""
+    raw = (raw or "").strip()
+    if not raw or len(raw) > 200:
+        return "notfound", {"nick": raw[:40]}
+    row = None
+    m = _LINK_RE.search(raw)
+    if m:
+        row = await q("SELECT id, roblox_id, nick, reason FROM bl_entries WHERE active AND roblox_id=%s", (int(m.group(1)),), one=True)
+    else:
+        row = await q("SELECT id, roblox_id, nick, reason FROM bl_entries WHERE active AND lower(nick)=lower(%s) ORDER BY id DESC LIMIT 1",
+                      (raw.lstrip("@"),), one=True)
+    if not row:
+        # ник мог смениться: сверяем по ID профиля Roblox
+        info, err = await resolve(raw)
+        if not info:
+            if err and "не отвечает" in err:
+                return "error", {"nick": raw[:40]}
+            return "notfound", {"nick": raw[:40]}
+        row = await q("SELECT id, roblox_id, nick, reason FROM bl_entries WHERE active AND roblox_id=%s", (info["id"],), one=True)
+        if not row:
+            return "notfound", {"nick": info["name"]}
+    eid, rid, nick, reason = row
+    await q("UPDATE bl_entries SET active=FALSE, removed_by=%s, removed_at=now() WHERE id=%s AND active", (payer_id, eid))
+    await rebuild()
+    profile = _profile(rid) if rid else ""
+    if _call:
+        text = (f"💎 Оплачен вынос из ЧС: игрок <code>{html.escape(nick)}</code>"
+                + (f"\n🔗 <a href=\"{profile}\">Профиль Roblox</a>" if profile else "")
+                + f"\nОплатил: {payer_html} (<code>{payer_id}</code>)\nЗапись удалена из списка. Разблокируйте игрока."
+                + (f"\nПричина была: {html.escape(reason)}" if reason else ""))
+        for topic in _topics:
+            r = await q("SELECT message_id FROM bl_msgs WHERE topic_id=%s AND idx=0", (topic,), one=True)
+            try:
+                await _call(topic, text, r[0] if r else None)
+            except Exception as e:
+                log.warning("bl созыв (вынос) %s: %s", topic, e)
+    return "ok", {"nick": nick, "profile": profile}
+
+
 # ---------------------------------------------------------------- удаление
 @router.message(Command("blremove"))
 async def bl_remove(message: Message, command: CommandObject):
