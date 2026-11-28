@@ -1631,7 +1631,7 @@ async def _save_username(uid: int, uname: str):
 from aiogram.methods import SendMessage as _SendMessage
 from aiogram.fsm.storage.base import StorageKey as _StorageKey
 
-_FLOW_EXCLUDE = ("NormStates:", "SAdj:", "BlStates:")   # у них свои кнопки отмены
+_FLOW_EXCLUDE = ("NormStates:", "SAdj:", "BlStates:", "ShopUserStates:waiting_bl_nick")   # у них свои кнопки отмены или заказ нельзя «отменить» общей кнопкой
 _FLOW_HIST = {}     # uid -> стек предыдущих состояний сценария
 _FLOW_PROMPT = {}   # (uid, состояние) -> последний вопрос (текст, parse_mode), чтобы «Назад» его показал снова
 
@@ -1650,10 +1650,14 @@ def _menu_texts() -> set:
     return out
 
 def _flow_kb(existing=None):
-    nav = [IB(text="🔙 Назад", callback_data="flow_back"),
-           IB(text="❌ Отмена", style="danger", callback_data="flow_cancel")]
     rows = list(existing.inline_keyboard) if isinstance(existing, InlineKeyboardMarkup) else []
-    return InlineKeyboardMarkup(inline_keyboard=rows + [nav])
+    texts = [str(getattr(b, "text", "") or "").lower() for r in rows for b in r]
+    nav = []
+    if not any("назад" in t for t in texts):          # свои «Назад» и «Отмена» у вопроса не дублируем
+        nav.append(IB(text="🔙 Назад", callback_data="flow_back"))
+    if not any("отмен" in t for t in texts):
+        nav.append(IB(text="❌ Отмена", style="danger", callback_data="flow_cancel"))
+    return InlineKeyboardMarkup(inline_keyboard=rows + ([nav] if nav else []))
 
 class FlowMiddleware(BaseMiddleware):
     """Пока человек в сценарии: кнопка меню или команда выходят из сценария, а переходы между вопросами
