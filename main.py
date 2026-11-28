@@ -2297,7 +2297,7 @@ def _init_db_sync():
                     WHERE label = 'Навсегда' AND stars = 1000 AND is_active = FALSE AND days IS NULL
                       AND service_id IN (SELECT id FROM shop_services WHERE kind = 'prelinks')
                 """)
-            # услуга «Вынос из ЧС» (19 ⭐): создаётся один раз, цену и описание потом можно менять в админке
+            # услуга «Вынос из ЧС» (14 ⭐): создаётся один раз, цену и описание потом можно менять в админке
             cursor.execute("SELECT id FROM shop_services WHERE kind = 'bl_remove' LIMIT 1")
             if not cursor.fetchone():
                 cursor.execute(
@@ -2308,7 +2308,7 @@ def _init_db_sync():
                 )
                 _bsid = cursor.fetchone()[0]
                 cursor.execute(
-                    "INSERT INTO shop_tariffs (service_id, label, stars, days, is_active, sort) VALUES (%s, 'Вынос из ЧС', 19, NULL, TRUE, 1)",
+                    "INSERT INTO shop_tariffs (service_id, label, stars, days, is_active, sort) VALUES (%s, 'Вынос из ЧС', 14, NULL, TRUE, 1)",
                     (_bsid,)
                 )
 
