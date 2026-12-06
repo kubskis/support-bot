@@ -49,10 +49,6 @@ from telethon.errors import FloodWaitError, MessageNotModifiedError, MessageIdIn
 # ----------------------------------------------------------------------
 BOT_TOKEN = os.getenv("BOT_TOKEN")
 ADMIN_CHAT_ID = -1003995930989  # ID группы поддержки
-TOPIC_SUPPORT_ID = 2            # ID темы "Поддержка"
-TOPIC_SECRETS_ID = 4            # ID темы "Секретки"
-TOPIC_INFO_ID = 7403            # ID темы "Информация" (сюда же бот дублирует чёрный список)
-TOPIC_APPLICATIONS_ID = 27565   # ID темы "Анкеты" (заявки хелперов и искателей)
 STAFF_DELAY_SECONDS = 30        # 1-я стадия: только стафф (группа)
 PRELINK_DELAY_SECONDS = 30      # 2-я стадия: стафф + «Предссылки» (личка)
 CHANNEL_DELAY_SECONDS = STAFF_DELAY_SECONDS + PRELINK_DELAY_SECONDS  # 3-я стадия: канал (через 60 сек. после группы)
@@ -740,64 +736,16 @@ async def _bl_call_topic(topic_id: int, text_html: str, list_mid=None):
     staff = await get_staff_ids()
     link = ""
     if list_mid and str(ADMIN_CHAT_ID).startswith("-100"):
-        link = f'\n\n<a href="https://t.me/c/{str(ADMIN_CHAT_ID)[4:]}/{topic_id}/{list_mid}">📋 Открыть чёрный список</a>'
+        link = f'\n\n<a href="https://t.me/c/{str(ADMIN_CHAT_ID)[4:]}/{list_mid}">📋 Открыть чёрный список</a>'
     mentions = [await _mention_html(u) for u in staff]
     chunks = [mentions[i:i + 5] for i in range(0, len(mentions), 5)] or [[]]
     for idx, chunk in enumerate(chunks):
         body = (f"🔔 🚫 {text_html}{link}\n\n" if idx == 0 else "") + ("👥 " + " ".join(chunk) if chunk else "")
         try:
-            await bot.send_message(chat_id=ADMIN_CHAT_ID, text=body.strip(), message_thread_id=topic_id,
+            await bot.send_message(chat_id=ADMIN_CHAT_ID, text=body.strip(),
                                    parse_mode="HTML", link_preview_options=LinkPreviewOptions(is_disabled=True))
         except Exception as e:
             logging.warning(f"Созыв в чёрный список (тема {topic_id}): {e}")
-
-async def call_staff(text_html: str, exclude_ids=None):
-    """Созыв стаффа в тему «Секретки»: видимые отметки + личные сообщения + (опц.) команда для бота-зазывалы."""
-    if TEST_MODE_ON:
-        logging.info("[Тест-режим] Созыв стаффа пропущен.")
-        return
-    exclude = set(exclude_ids or [])
-    staff = await get_staff_ids()
-    first_msg_id = None
-
-    # 1. видимые отметки в группе (невидимые символы Telegram часто не пингуют). По 5 отметок в сообщении.
-    mentions = [await _mention_html(u) for u in staff if u not in exclude]  # публикатора не отмечаем
-    chunks = [mentions[i:i + 5] for i in range(0, len(mentions), 5)] or [[]]
-    for idx, chunk in enumerate(chunks):
-        body = (f"🔔 {text_html}\n\n" if idx == 0 else "") + ("👥 " + " ".join(chunk) if chunk else "")
-        try:
-            sent = await bot.send_message(
-                chat_id=ADMIN_CHAT_ID, text=body.strip(), message_thread_id=TOPIC_SECRETS_ID,
-                parse_mode="HTML", link_preview_options=LinkPreviewOptions(is_disabled=True)
-            )
-            if first_msg_id is None:
-                first_msg_id = sent.message_id
-        except Exception as e:
-            logging.warning(f"Ошибка созыва в тему секреток: {e}")
-
-    # 2. личные сообщения каждому из стаффа (самый надёжный пуш)
-    if (await get_setting("call_dm", "false")) == "true":
-        link = ""
-        if first_msg_id and str(ADMIN_CHAT_ID).startswith("-100"):
-            link = f'\n\n<a href="https://t.me/c/{str(ADMIN_CHAT_ID)[4:]}/{TOPIC_SECRETS_ID}/{first_msg_id}">➡️ Перейти к посту в теме «Секретки»</a>'
-        for uid in staff:
-            if uid in exclude:
-                continue
-            try:
-                await bot.send_message(uid, f"🔔 {text_html}{link}", parse_mode="HTML", link_preview_options=LinkPreviewOptions(is_disabled=True))
-            except Exception as e:
-                logging.info(f"Личный пинг не доставлен {uid}: {e}")
-            await asyncio.sleep(0.05)
-
-    # 3. команда для стороннего бота-зазывалы: боты не видят сообщения друг друга, поэтому её пишет юзербот
-    cmd = (await get_setting("call_command", "")) or ""
-    if cmd.strip() and userbot:
-        try:
-            if not userbot.is_connected():
-                await userbot.connect()
-            await userbot.send_message(ADMIN_CHAT_ID, cmd.strip(), reply_to=TOPIC_SECRETS_ID)
-        except Exception as e:
-            logging.warning(f"Юзербот не смог отправить команду зазывалы: {e}")
 
 async def get_user_label(uid: int) -> str:
     """@юзернейм, а если его нет, то имя (HTML-экранированное); если не найден, «Неизвестно»."""
@@ -2594,10 +2542,10 @@ async def close_ticket_db(ticket_id: int, status: str = 'closed', admin_id: int 
     await tlog(ticket_id, "system", admin_id, "closed" if status == "closed" else status)
 
 def _ticket_url(msg_id) -> str:
-    """Ссылка на сообщение в теме поддержки админ-чата."""
+    """Ссылка на сообщение в админ-чате."""
     if not msg_id or not str(ADMIN_CHAT_ID).startswith("-100"):
         return ""
-    return f"https://t.me/c/{str(ADMIN_CHAT_ID)[4:]}/{TOPIC_SUPPORT_ID}/{msg_id}"
+    return f"https://t.me/c/{str(ADMIN_CHAT_ID)[4:]}/{msg_id}"
 
 async def get_ticket_links(ticket_ids: list) -> dict:
     """{ticket_id: url} на карточку тикета (для старых тикетов берём самое раннее сообщение из message_map)."""
@@ -2671,8 +2619,7 @@ async def user_close_ticket(ticket_id: int, by_offer: bool):
     try:
         sent = await bot.send_message(
             ADMIN_CHAT_ID,
-            f"🔒 Заявка №{ticket_id} закрыта пользователем" + (" (поддержка не отвечала более часа)." if by_offer else " (до взятия в работу)."),
-            message_thread_id=TOPIC_SUPPORT_ID, parse_mode="HTML"
+            f"🔒 Заявка №{ticket_id} закрыта пользователем" + (" (поддержка не отвечала более часа)." if by_offer else " (до взятия в работу)."), parse_mode="HTML"
         )
         await map_message(sent.message_id, info[0] if info else 0, ticket_id)
     except Exception as e:
@@ -3027,25 +2974,24 @@ async def dispatch_ticket_to_admin(user_id: int, user, category: str, text: str,
                 if _is_vid(photos[0]):
                     sent = await bot.send_video(
                         ADMIN_CHAT_ID, video=_fid(photos[0]), caption=admin_card_text,
-                        reply_markup=take_kb, message_thread_id=TOPIC_SUPPORT_ID, parse_mode="HTML"
+                        reply_markup=take_kb, parse_mode="HTML"
                     )
                 else:
                     sent = await bot.send_photo(
                         ADMIN_CHAT_ID, photo=photos[0], caption=admin_card_text,
-                        reply_markup=take_kb, message_thread_id=TOPIC_SUPPORT_ID, parse_mode="HTML"
+                        reply_markup=take_kb, parse_mode="HTML"
                     )
                 await map_message(sent.message_id, user_id, ticket_id)
                 _card_msg, _card_kind, _link_msg = sent.message_id, "photo", sent.message_id
             elif len(photos) == 1:
                 # длинный текст: медиа отдельно, карточка отдельным сообщением
                 if _is_vid(photos[0]):
-                    sm = await bot.send_video(ADMIN_CHAT_ID, video=_fid(photos[0]), message_thread_id=TOPIC_SUPPORT_ID)
+                    sm = await bot.send_video(ADMIN_CHAT_ID, video=_fid(photos[0]))
                 else:
-                    sm = await bot.send_photo(ADMIN_CHAT_ID, photo=photos[0], message_thread_id=TOPIC_SUPPORT_ID)
+                    sm = await bot.send_photo(ADMIN_CHAT_ID, photo=photos[0])
                 await map_message(sm.message_id, user_id, ticket_id)
                 sent = await bot.send_message(
-                    ADMIN_CHAT_ID, card_html, reply_markup=take_kb,
-                    message_thread_id=TOPIC_SUPPORT_ID, parse_mode="HTML"
+                    ADMIN_CHAT_ID, card_html, reply_markup=take_kb, parse_mode="HTML"
                 )
                 await map_message(sent.message_id, user_id, ticket_id)
                 _card_msg, _card_kind, _link_msg = sent.message_id, "text", sm.message_id
@@ -3056,28 +3002,26 @@ async def dispatch_ticket_to_admin(user_id: int, user, category: str, text: str,
                     media = [_input_media(photos[0], caption=admin_card_text, parse_mode="HTML")]
                     for p in photos[1:]:
                         media.append(_input_media(p))
-                sent_group = await bot.send_media_group(ADMIN_CHAT_ID, media=media, message_thread_id=TOPIC_SUPPORT_ID)
+                sent_group = await bot.send_media_group(ADMIN_CHAT_ID, media=media)
                 for m in sent_group:
                     await map_message(m.message_id, user_id, ticket_id)
                 if long_card:
                     ctrl_msg = await bot.send_message(
-                        ADMIN_CHAT_ID, card_html, reply_markup=take_kb,
-                        message_thread_id=TOPIC_SUPPORT_ID, parse_mode="HTML"
+                        ADMIN_CHAT_ID, card_html, reply_markup=take_kb, parse_mode="HTML"
                     )
                     _kind = "text"
                 else:
                     ctrl_msg = await bot.send_message(
                         ADMIN_CHAT_ID,
                         f"👆 <i>Управление заявкой №{ticket_id} (прикреплено файлов: {len(photos)}):</i>",
-                        reply_markup=take_kb, message_thread_id=TOPIC_SUPPORT_ID, parse_mode="HTML"
+                        reply_markup=take_kb, parse_mode="HTML"
                     )
                     _kind = "ctrl"
                 await map_message(ctrl_msg.message_id, user_id, ticket_id)
                 _card_msg, _card_kind, _link_msg = ctrl_msg.message_id, _kind, sent_group[0].message_id
         else:
             sent = await bot.send_message(
-                ADMIN_CHAT_ID, card_html, reply_markup=take_kb,
-                message_thread_id=TOPIC_SUPPORT_ID, parse_mode="HTML"
+                ADMIN_CHAT_ID, card_html, reply_markup=take_kb, parse_mode="HTML"
             )
             await map_message(sent.message_id, user_id, ticket_id)
             _card_msg, _card_kind, _link_msg = sent.message_id, "text", sent.message_id
@@ -6065,22 +6009,19 @@ async def _recruit_submit(message: Message, state: FSMContext, user):
         f"👤 От: {get_user_mention(user)}\n🆔 ID: <code>{user.id}</code>\n👤 Username: @{html.escape(user.username)}\n"
         + ("\n" + "\n".join(lines) if lines else "") + media_line
     )
-    sent = await bot.send_message(ADMIN_CHAT_ID, text, reply_markup=recruit_decision_kb(kind, user.id),
-                                  message_thread_id=TOPIC_APPLICATIONS_ID, parse_mode="HTML")
+    sent = await bot.send_message(ADMIN_CHAT_ID, text, reply_markup=recruit_decision_kb(kind, user.id), parse_mode="HTML")
     await map_message(sent.message_id, user.id, 0)
     try:
         if photos:
-            await bot.send_media_group(ADMIN_CHAT_ID, media=[InputMediaPhoto(media=p) for p in photos],
-                                       message_thread_id=TOPIC_APPLICATIONS_ID)
+            await bot.send_media_group(ADMIN_CHAT_ID, media=[InputMediaPhoto(media=p) for p in photos])
         if vid:
             if data.get("rvideo_note"):
-                await bot.send_video_note(ADMIN_CHAT_ID, vid, message_thread_id=TOPIC_APPLICATIONS_ID)
+                await bot.send_video_note(ADMIN_CHAT_ID, vid)
             else:
-                await bot.send_video(ADMIN_CHAT_ID, vid, message_thread_id=TOPIC_APPLICATIONS_ID)
+                await bot.send_video(ADMIN_CHAT_ID, vid)
     except Exception as e:
         logging.error(f"Анкета {kind} от {user.id}: не удалось переслать медиа: {e}")
-        await bot.send_message(ADMIN_CHAT_ID, f"{ICON_WARN} Не удалось переслать фото или видео анкеты, попросите их у человека лично.",
-                               message_thread_id=TOPIC_APPLICATIONS_ID, parse_mode="HTML")
+        await bot.send_message(ADMIN_CHAT_ID, f"{ICON_WARN} Не удалось переслать фото или видео анкеты, попросите их у человека лично.", parse_mode="HTML")
     await app_pending_set(user.id, kind)
     await state.clear()
     await message.answer(f"{ICON_CHECK} Ваша анкета успешно отправлена администрации! Ожидайте ответа.{get_night_notice_application()}",
@@ -6342,7 +6283,6 @@ async def reject_ticket_handler(call: CallbackQuery):
     prompt_msg = await bot.send_message(
         ADMIN_CHAT_ID,
         f"❓ <b>Укажите причину отказа для заявки №{ticket_id}:</b>\n<i>(Ответьте Reply на это сообщение)</i>",
-        message_thread_id=TOPIC_SUPPORT_ID,
         parse_mode="HTML"
     )
     await add_pending_rejection(prompt_msg.message_id, ticket_id, call.message.message_id, base_text)
@@ -6469,8 +6409,7 @@ async def user_mark_solved(call: CallbackQuery):
     await mark_ticket_card_closed(ticket_id, f"✅ <b>Заявка №{ticket_id} закрыта: пользователь отметил вопрос решённым.</b>")
     try:
         sent = await bot.send_message(
-            ADMIN_CHAT_ID, f"✅ Заявка №{ticket_id} закрыта: пользователь отметил, что вопрос решён.",
-            message_thread_id=TOPIC_SUPPORT_ID, parse_mode="HTML"
+            ADMIN_CHAT_ID, f"✅ Заявка №{ticket_id} закрыта: пользователь отметил, что вопрос решён.", parse_mode="HTML"
         )
         await map_message(sent.message_id, info[0], ticket_id)
     except Exception as e:
@@ -6507,12 +6446,12 @@ async def user_private_message(message: Message, state: FSMContext):
         user_mention = get_user_mention(message.from_user)
         header = f"📩 <b>Сообщение по заявке №{active_ticket[0]} от {user_mention} | ID: <code>{message.from_user.id}</code>:</b>"
         try:
-            ids = await relay_message(message, ADMIN_CHAT_ID, header, message.text or message.caption or "", thread_id=TOPIC_SUPPORT_ID)
+            ids = await relay_message(message, ADMIN_CHAT_ID, header, message.text or message.caption or "")
         except Exception as e:
             logging.error(f"Заявка №{active_ticket[0]}: не удалось переслать сообщение игрока ({_ctype(message)}): {e}")
             try:
                 await bot.send_message(ADMIN_CHAT_ID, header + f"\n\n⚠️ Вложение ({_ctype(message)}) переслать не удалось. Игрок его отправил, напишите ему в личку, если нужно.\n"
-                                       + html.escape(message.text or message.caption or ""), parse_mode="HTML", message_thread_id=TOPIC_SUPPORT_ID)
+                                       + html.escape(message.text or message.caption or ""), parse_mode="HTML")
             except Exception:
                 pass
             return
@@ -6977,130 +6916,104 @@ async def handle_admin_group_messages(message: Message):
         # объявленные в коде ниже него (/htmltest) и в подключаемых модулях
         raise SkipHandler()
 
-    thread_id = message.message_thread_id
+    # Чат без тем: всё идёт в общий чат, обычные сообщения без Reply игнорируем (ничего не удаляем).
+    is_real_reply = bool(message.reply_to_message)
 
-    # 1. ТЕМА СЕКРЕТОК (TOPIC_SECRETS_ID)
-    if thread_id == TOPIC_SECRETS_ID:
-        if not await is_main_admin(message.from_user.id):
-            try:
-                await message.delete()
-            except TelegramBadRequest as ex:
-                logging.warning(f"Telegram отклонил удаление сообщения в секретках: {ex}")
-            except Exception as e:
-                logging.error(f"Не удалось удалить сообщение в секретках: {e}")
+    # А. Сообщение без Reply на тикет: просто разговор в чате, не трогаем
+    if not is_real_reply:
         return
 
-    # 2. ТЕМА ПОДДЕРЖКИ (TOPIC_SUPPORT_ID)
-    if thread_id == TOPIC_SUPPORT_ID:
-        is_real_reply = False
-        if message.reply_to_message:
-            if not getattr(message.reply_to_message, "forum_topic_created", None) and message.reply_to_message.message_id != thread_id:
-                is_real_reply = True
+    # Б. Ответ с префиксом "!" — внутренняя заметка хелперов
+    if text.startswith("!"):
+        return
 
-        # А. Сообщение без реального Reply на тикет
-        if not is_real_reply:
-            if text.startswith("!"):
-                return
+    # В. Ответ хелпера по тикету
+    replied_msg_id = message.reply_to_message.message_id
+    pending_data = await get_pending_rejection(replied_msg_id)
 
-            try:
-                await message.delete()
-            except TelegramBadRequest as ex:
-                logging.warning(f"Telegram отклонил удаление сообщения в поддержке: {ex}")
-            except Exception as e:
-                logging.error(f"Не удалось удалить сообщение без Reply в поддержке: {e}")
-            return
-
-        # Б. Ответ с префиксом "!" — внутренняя заметка хелперов
-        if text.startswith("!"):
-            return
-
-        # В. Ответ хелпера по тикету
-        replied_msg_id = message.reply_to_message.message_id
-        pending_data = await get_pending_rejection(replied_msg_id)
-
-        # 1) Ответ на запрос причины отказа
-        if pending_data:
-            pending_ticket_id, card_message_id, saved_card_text = pending_data
-            ticket_info = await get_ticket_info(pending_ticket_id)
-            if ticket_info:
-                reason = html.escape(text or "Без причины")
-                agent_no = await get_or_create_agent_number(message.from_user.id)
-                await close_ticket_db(pending_ticket_id, 'rejected', admin_id=message.from_user.id)
-                await alog(message.from_user.id, "ticket_reject", f"№{pending_ticket_id}", text or "Без причины")
-                await tlog(pending_ticket_id, "admin", message.from_user.id, f"Причина отказа: {text or 'Без причины'}")
-
-                try:
-                    user_kb = await main_keyboard(ticket_info[0])
-                    await bot.send_message(
-                        ticket_info[0],
-                        f"{ICON_CROSS} Заявка <b>№{pending_ticket_id}</b> отклонена.\n<b>Причина:</b> {reason}",
-                        parse_mode="HTML",
-                        reply_markup=user_kb
-                    )
-                except Exception:
-                    pass
-
-                if card_message_id:
-                    base = saved_card_text or ticket_info[3] or f"Заявка <b>№{pending_ticket_id}</b>"
-                    new_text = (
-                        f"{base}\n\n"
-                        f"🔴 <b>Заявка №{pending_ticket_id} отклонена</b> "
-                        f"администратором {message.from_user.mention_html()} (Агент #{agent_no}).\n"
-                        f"<b>Причина:</b> {reason}"
-                    )
-                    try:
-                        await bot.edit_message_text(
-                            chat_id=ADMIN_CHAT_ID,
-                            message_id=card_message_id,
-                            text=new_text,
-                            reply_markup=None,
-                            parse_mode="HTML"
-                        )
-                    except TelegramBadRequest:
-                        try:
-                            await bot.edit_message_caption(
-                                chat_id=ADMIN_CHAT_ID,
-                                message_id=card_message_id,
-                                caption=new_text,
-                                reply_markup=None,
-                                parse_mode="HTML"
-                            )
-                        except Exception as e:
-                            logging.error(f"Не удалось обновить подпись карточки: {e}")
-                    except Exception as e:
-                        logging.error(f"Не удалось обновить текст карточки: {e}")
+    # 1) Ответ на запрос причины отказа
+    if pending_data:
+        pending_ticket_id, card_message_id, saved_card_text = pending_data
+        ticket_info = await get_ticket_info(pending_ticket_id)
+        if ticket_info:
+            reason = html.escape(text or "Без причины")
+            agent_no = await get_or_create_agent_number(message.from_user.id)
+            await close_ticket_db(pending_ticket_id, 'rejected', admin_id=message.from_user.id)
+            await alog(message.from_user.id, "ticket_reject", f"№{pending_ticket_id}", text or "Без причины")
+            await tlog(pending_ticket_id, "admin", message.from_user.id, f"Причина отказа: {text or 'Без причины'}")
 
             try:
-                await bot.delete_message(chat_id=ADMIN_CHAT_ID, message_id=replied_msg_id)
+                user_kb = await main_keyboard(ticket_info[0])
+                await bot.send_message(
+                    ticket_info[0],
+                    f"{ICON_CROSS} Заявка <b>№{pending_ticket_id}</b> отклонена.\n<b>Причина:</b> {reason}",
+                    parse_mode="HTML",
+                    reply_markup=user_kb
+                )
             except Exception:
                 pass
 
-            await delete_pending_rejection(replied_msg_id)
-            await message.answer(f"✅ Отказ по заявке №{pending_ticket_id} отправлен.")
-            return
-
-        # 2) Пересылка ответа клиенту в ЛС
-        mapping = await get_user_by_group_msg(replied_msg_id)
-        if mapping:
-            user_id, ticket_id = mapping[0], mapping[1]
-            ticket_info = await get_ticket_info(ticket_id)
-
-            if ticket_info and ticket_info[2] == 'active':
-                if ticket_info[1] != message.from_user.id and not await is_main_admin(message.from_user.id):
-                    await message.answer("❌ Этот тикет ведет другой администратор. Вы не можете в него отвечать!")
-                    return
-
-                await touch_ticket(ticket_id, actor='admin')
-                agent_no = await get_or_create_agent_number(message.from_user.id)
-
-                client_head = f"👨‍💻 <b>Ответ поддержки (Агент #{agent_no}):</b>"
+            if card_message_id:
+                base = saved_card_text or ticket_info[3] or f"Заявка <b>№{pending_ticket_id}</b>"
+                new_text = (
+                    f"{base}\n\n"
+                    f"🔴 <b>Заявка №{pending_ticket_id} отклонена</b> "
+                    f"администратором {message.from_user.mention_html()} (Агент #{agent_no}).\n"
+                    f"<b>Причина:</b> {reason}"
+                )
                 try:
-                    await relay_message(message, user_id, client_head, text, reply_markup=solved_kb(ticket_id))
-                    await message.react([{"type": "emoji", "emoji": "👍"}])
-                    await map_message(message.message_id, user_id, ticket_id)
-                    await tlog(ticket_id, "admin", message.from_user.id, text or "", media=("" if message.text else _ctype(message)))
+                    await bot.edit_message_text(
+                        chat_id=ADMIN_CHAT_ID,
+                        message_id=card_message_id,
+                        text=new_text,
+                        reply_markup=None,
+                        parse_mode="HTML"
+                    )
+                except TelegramBadRequest:
+                    try:
+                        await bot.edit_message_caption(
+                            chat_id=ADMIN_CHAT_ID,
+                            message_id=card_message_id,
+                            caption=new_text,
+                            reply_markup=None,
+                            parse_mode="HTML"
+                        )
+                    except Exception as e:
+                        logging.error(f"Не удалось обновить подпись карточки: {e}")
                 except Exception as e:
-                    await message.answer(f"❌ Ошибка отправки: {e}")
+                    logging.error(f"Не удалось обновить текст карточки: {e}")
+
+        try:
+            await bot.delete_message(chat_id=ADMIN_CHAT_ID, message_id=replied_msg_id)
+        except Exception:
+            pass
+
+        await delete_pending_rejection(replied_msg_id)
+        await message.answer(f"✅ Отказ по заявке №{pending_ticket_id} отправлен.")
+        return
+
+    # 2) Пересылка ответа клиенту в ЛС
+    mapping = await get_user_by_group_msg(replied_msg_id)
+    if mapping:
+        user_id, ticket_id = mapping[0], mapping[1]
+        ticket_info = await get_ticket_info(ticket_id)
+
+        if ticket_info and ticket_info[2] == 'active':
+            if ticket_info[1] != message.from_user.id and not await is_main_admin(message.from_user.id):
+                await message.answer("❌ Этот тикет ведет другой администратор. Вы не можете в него отвечать!")
+                return
+
+            await touch_ticket(ticket_id, actor='admin')
+            agent_no = await get_or_create_agent_number(message.from_user.id)
+
+            client_head = f"👨‍💻 <b>Ответ поддержки (Агент #{agent_no}):</b>"
+            try:
+                await relay_message(message, user_id, client_head, text, reply_markup=solved_kb(ticket_id))
+                await message.react([{"type": "emoji", "emoji": "👍"}])
+                await map_message(message.message_id, user_id, ticket_id)
+                await tlog(ticket_id, "admin", message.from_user.id, text or "", media=("" if message.text else _ctype(message)))
+            except Exception as e:
+                await message.answer(f"❌ Ошибка отправки: {e}")
 
 
 _userbot_alert = {"bad": False, "last": 0.0}
@@ -7648,7 +7561,6 @@ _CMD_REGISTRY = [
         ("/paysupport", "помощь по оплатам и возвратам"),
     ]),
     ("🛠 Чат админов/поддержки (только в рабочей группе)", False, [
-        ("/topic_id", "узнать ID текущей темы (любой участник)"),
         ("/mystats", "моя статистика поддержки (агент/гл. админ)"),
         ("/blremove ник", "убрать игрока из чёрного списка (гл. админ или тот, кто внёс; внесение: меню секреток → «🚫 Внести игрока в ЧС»)"),
         ("/antiraid", "антирейд: порог, щит, проверка новичков, тест оповещения, права бота (гл. админ, ЛС или чат стаффа)"),
@@ -8195,8 +8107,7 @@ async def reminder_worker():
                 try:
                     sent = await bot.send_message(
                         ADMIN_CHAT_ID, 
-                        alert_text, 
-                        message_thread_id=TOPIC_SUPPORT_ID,
+                        alert_text,
                         parse_mode="HTML"
                     )
                     await map_message(sent.message_id, u_id, t_id)
@@ -8259,8 +8170,7 @@ async def reminder_worker():
                     try:
                         sent = await bot.send_message(
                             ADMIN_CHAT_ID, 
-                            admin_alert, 
-                            message_thread_id=TOPIC_SUPPORT_ID,
+                            admin_alert,
                             parse_mode="HTML"
                         )
                         await map_message(sent.message_id, u_id, t_id)
@@ -8288,7 +8198,6 @@ async def reminder_worker():
                     await bot.send_message(
                         ADMIN_CHAT_ID,
                         f"⏱ <b>Тикет №{t_id} автоматически закрыт</b> (пользователь не отвечал более 24 часов).",
-                        message_thread_id=TOPIC_SUPPORT_ID,
                         parse_mode="HTML"
                     )
                 except Exception as ex:
@@ -9072,8 +8981,7 @@ async def handle_adm_reply(request):
     await tlog(tid, "admin", uid, text, via="site")
     await alog(uid, "ticket_reply_web", f"№{tid}", text[:200])
     try:   # копия в тему поддержки, чтобы хелперы в группе видели ответ; на неё можно отвечать как на обычное сообщение
-        sent = await bot.send_message(ADMIN_CHAT_ID, f"🌐 <b>Ответ с сайта по заявке №{tid}</b> (Агент #{agent_no}):\n\n{html.escape(text)}",
-                                      message_thread_id=TOPIC_SUPPORT_ID, parse_mode="HTML")
+        sent = await bot.send_message(ADMIN_CHAT_ID, f"🌐 <b>Ответ с сайта по заявке №{tid}</b> (Агент #{agent_no}):\n\n{html.escape(text)}", parse_mode="HTML")
         await map_message(sent.message_id, info[0], tid)
     except Exception as e:
         logging.info(f"Админка: копия ответа в группу не отправлена: {e}")
@@ -9259,7 +9167,7 @@ async def main():
         _su("Антирейд", False, e)
     try:
         import blacklist_mod
-        blacklist_mod.setup(dp, bot, get_db, is_main_admin, is_main_admin, lookup_roblox, ADMIN_CHAT_ID, [TOPIC_SUPPORT_ID, TOPIC_INFO_ID], call_fn=_bl_call_topic)
+        blacklist_mod.setup(dp, bot, get_db, is_main_admin, is_main_admin, lookup_roblox, ADMIN_CHAT_ID, [0], call_fn=_bl_call_topic)
         await blacklist_mod.init_tables()
         asyncio.create_task(blacklist_mod.rebuild())
         asyncio.create_task(blacklist_mod.run_seed(OWNER_ID))

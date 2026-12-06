@@ -157,7 +157,7 @@ async def rebuild():
                         continue                      # временная ошибка: не плодим новое сообщение
                     log.info("bl: старое сообщение в теме %s не найдено, создаём новое", topic)
             try:
-                m = await _bot.send_message(_chat, text, parse_mode="HTML", message_thread_id=topic, **_lp())
+                m = await _bot.send_message(_chat, text, parse_mode="HTML", **_lp())
                 await q("INSERT INTO bl_msgs(topic_id,idx,message_id) VALUES(%s,0,%s) ON CONFLICT(topic_id,idx) DO UPDATE SET message_id=EXCLUDED.message_id", (topic, m.message_id))
                 try:
                     await _bot.pin_chat_message(_chat, m.message_id, disable_notification=True)
@@ -442,7 +442,7 @@ async def run_seed(owner_id: int, force: bool = False):
             except Exception as e:
                 log.info("отчёт импорта владельцу не доставлен: %s", e)
         try:
-            await _bot.send_message(_chat, txt, parse_mode="HTML", message_thread_id=_topics[-1] if _topics else None)
+            await _bot.send_message(_chat, txt, parse_mode="HTML")
         except Exception as e:
             log.info("отчёт импорта в чат: %s", e)
     except Exception as e:
