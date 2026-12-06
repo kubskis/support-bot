@@ -1324,6 +1324,8 @@ class ThrottlingMiddleware(BaseMiddleware):
     ) -> Any:
         if isinstance(event, Message) and event.successful_payment:
             return await handler(event, data)
+        if isinstance(event, Message) and (event.media_group_id or event.photo or event.video or event.video_note):
+            return await handler(event, data)   # альбом приходит пачкой сообщений одновременно: их нельзя отбрасывать
         user = data.get("event_from_user")
         if user:
             user_id = user.id
@@ -2241,9 +2243,9 @@ async def alog(actor_id, action: str, target="", details=""):
 # ----------------------------------------------------------------------
 # вид набора -> (ключ настройки, название, ссылка на анкету)
 RECRUIT_KINDS = {
-    "actor": ("actor_recruitment", "Набор: актёр", "go_actor"),
-    "operator": ("operator_recruitment", "Набор: оператор", "go_operator"),
-    "host": ("host_recruitment", "Набор: проводящий", "go_host"),
+    "actor": ("actor_recruitment", "Набор на актёров", "go_actor"),
+    "operator": ("operator_recruitment", "Набор на операторов", "go_operator"),
+    "host": ("host_recruitment", "Набор на проводящих", "go_host"),
 }
 RECRUIT_NOTIFY_KEYS = {"notify_actors": "actor", "notify_operators": "operator", "notify_hosts": "host"}
 
@@ -3052,9 +3054,9 @@ async def start_cmd(message: Message, state: FSMContext, command: CommandObject)
 # а после «Я подписался» сам запускает ту же анкету (раздел запоминается на час).
 _GO_TITLES = {
     "shop": "Платные услуги",
-    "actor": "Набор: актёр",
-    "operator": "Набор: оператор",
-    "host": "Набор: проводящий",
+    "actor": "Набор на актёров",
+    "operator": "Набор на операторов",
+    "host": "Набор на проводящих",
     "question": "Вопрос поддержке",
     "notify_actors": "Уведомление о наборе актёров",
     "notify_operators": "Уведомление о наборе операторов",
@@ -5879,7 +5881,7 @@ async def recruit_menu(message: Message, state: FSMContext):
     if not opened:
         await message.answer(f"{ICON_LOCK} Сейчас все наборы закрыты. Следите за новостями.", parse_mode="HTML")
         return
-    kb = InlineKeyboardMarkup(inline_keyboard=[[IB(text=f"Набор: {t.lower()}", callback_data=f"recopen_{k}")] for k, t in opened])
+    kb = InlineKeyboardMarkup(inline_keyboard=[[IB(text=t, callback_data=f"recopen_{k}")] for k, t in opened])
     await message.answer("📝 <b>Открытые наборы</b>\n\nВыберите набор:", reply_markup=kb, parse_mode="HTML")
 
 @router.callback_query(F.data.regexp(r"^recopen_(actor|operator|host)$"))
