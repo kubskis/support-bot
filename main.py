@@ -5744,6 +5744,7 @@ OPERATOR_MIN_VIDEO_SECONDS = 25   # оператор: минимальная д�
 RECRUIT_MAX_PHOTOS = 10           # больше фото в одной анкете не принимаем
 RECRUIT_MAX_VIDEOS = 5            # больше видео в одной анкете не принимаем
 _REC_LOCKS: Dict[int, "asyncio.Lock"] = {}     # по человеку: альбом приходит пачкой сообщений одновременно
+_REC_LASTKB: Dict[int, int] = {}               # id последнего сообщения с «Готово»: у прошлого кнопку снимаем
 _REC_TOKEN: Dict[int, int] = {}                # номер последнего медиа: ответ шлёт только последнее сообщение альбома
 
 RECRUIT_FORMS = {
@@ -5829,7 +5830,7 @@ def _recruit_done_kb():
 async def _recruit_ask(message: Message, kind: str, idx: int):
     form = RECRUIT_FORMS[kind]
     step = form["steps"][idx]
-    kb = _recruit_done_kb() if step["type"] in ("photos", "video") else None
+    kb = None   # «Готово» появляется только после первого принятого фото или видео
     text = _recruit_step_prompt(form, step)
     if idx == 0 and form.get("intro"):
         text = form["intro"] + "\n\n" + text
@@ -5962,7 +5963,14 @@ async def _recruit_media(message: Message, state: FSMContext, step: dict):
         need = int(step.get("min", 1)) if is_photo else 1
         tail = "Можно нажать «Готово»." if count >= need else f"Нужно ещё хотя бы {need - count}."
         reply = f"{ICON_CHECK} {'Фото' if is_photo else 'Видео'} принято: {count}. {tail}"
-    await message.answer(reply, reply_markup=_recruit_done_kb(), parse_mode="HTML")
+    old_id = _REC_LASTKB.get(uid)
+    if old_id:
+        try:
+            await bot.edit_message_reply_markup(chat_id=message.chat.id, message_id=old_id, reply_markup=None)
+        except Exception:
+            pass
+    sent = await message.answer(reply, reply_markup=_recruit_done_kb(), parse_mode="HTML")
+    _REC_LASTKB[uid] = sent.message_id
 
 @router.callback_query(F.data == "rec_done", RecruitStates.answering)
 async def recruit_done(call: CallbackQuery, state: FSMContext):
