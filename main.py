@@ -84,7 +84,6 @@ if not DATABASE_URL and not DB_HOST:
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s")
 bot = Bot(token=BOT_TOKEN)
-import counters   # дневные счётчики публикаций (см. counters.py)
 dp = Dispatcher(storage=MemoryStorage())
 router = Router()
 
@@ -891,129 +890,6 @@ USER_NOT_FOUND_TEXT = (
     "По @нику я нахожу тех, кто пользовался ботом, и людей с публичным юзернеймом."
 )
 
-async def get_prelink_user_ids() -> list:
-    def _q():
-        with get_db() as conn:
-            with conn.cursor() as cur:
-                cur.execute("SELECT user_id FROM prelink_users WHERE expires_at IS NULL OR expires_at > CURRENT_TIMESTAMP ORDER BY added_at ASC")
-                return [r[0] for r in cur.fetchall()]
-    try:
-        return await asyncio.to_thread(_q)
-    except Exception as e:
-        logging.error(f"Ошибка чтения списка предссылок: {e}")
-        return []
-
-async def get_prelink_expiry_map() -> dict:
-    def _q():
-        with get_db() as conn:
-            with conn.cursor() as cur:
-                cur.execute("SELECT user_id, expires_at FROM prelink_users WHERE expires_at IS NULL OR expires_at > CURRENT_TIMESTAMP")
-                return {r[0]: r[1] for r in cur.fetchall()}
-    try:
-        return await asyncio.to_thread(_q)
-    except Exception:
-        return {}
-
-def fmt_prelink_until(dt) -> str:
-    if dt is None:
-        return "навсегда"
-    return "до " + dt.astimezone(MSK_TZ).strftime("%d.%m.%Y %H:%M") + " МСК"
-
-async def send_prelinks(text: str, photo_id: str = None, exclude_ids=None, delay: int = STAFF_DELAY_SECONDS, ref=None, link: str = None):
-    """Рассылает пост в личку пользователям из списка «Предссылки» одновременно со стаффом (до публикации в канале).
-    ref=(kind, rec_id): копии запоминаются, чтобы их можно было поправить (смена ссылки) и закрыть (пост завершён)."""
-    if TEST_MODE_ON:
-        return
-    exclude = set(exclude_ids or [])
-    await asyncio.sleep(delay)  # сначала приоритет у стаффа
-    label = _PRELINK_LABEL.get(ref[0], "") if ref else ""
-    for uid in await get_prelink_user_ids():
-        if uid in exclude:
-            continue
-        try:
-            if photo_id:
-                m = await bot.send_photo(uid, photo=photo_id, caption=text, parse_mode="HTML")
-            else:
-                m = await bot.send_message(uid, text, parse_mode="HTML", link_preview_options=LinkPreviewOptions(is_disabled=True))
-            if ref:
-                def _rec(mid=m.message_id, uid=uid):
-                    with get_db() as conn:
-                        with conn.cursor() as cur:
-                            cur.execute(
-                                "INSERT INTO prelink_msgs (kind, rec_id, user_id, message_id, has_photo, label, text, link) "
-                                "VALUES (%s, %s, %s, %s, %s, %s, %s, %s)",
-                                (ref[0], ref[1], uid, mid, bool(photo_id), label, text, link))
-                await asyncio.to_thread(_rec)
-        except Exception as e:
-            logging.warning(f"Предссылка не доставлена {uid}: {e}")
-        await asyncio.sleep(0.05)
-
-_PRELINK_LABEL = {"sec": "секретка", "sab": "поиск саботера", "farm": "фарм сервер"}
-
-async def _prelink_edit_msg(uid, mid, has_photo, text):
-    if has_photo:
-        await bot.edit_message_caption(chat_id=uid, message_id=mid, caption=text, parse_mode="HTML")
-    else:
-        await bot.edit_message_text(chat_id=uid, message_id=mid, text=text, parse_mode="HTML",
-                                    link_preview_options=LinkPreviewOptions(is_disabled=True))
-
-PRELINK_CLOSED_PHRASE = "сервер закрылся по истечении времени"
-
-def _prelink_swap(text: str, old: str, new: str) -> str:
-    """Меняет ссылку в тексте копии (и сырой, и html-экранированный вариант); остальной текст не трогаем."""
-    if not old:
-        return text
-    return text.replace(old, new).replace(html.escape(old, quote=False), html.escape(new, quote=False))
-
-async def _prelink_update(kind, rec_id, make):
-    """Правит все копии предссылок по записи. make(text, link) -> (новый текст, новая ссылка, closed)."""
-    def _get():
-        with get_db() as conn:
-            with conn.cursor() as cur:
-                cur.execute("SELECT id, user_id, message_id, has_photo, text, link FROM prelink_msgs "
-                            "WHERE kind = %s AND rec_id = %s AND closed = FALSE", (kind, rec_id))
-                return cur.fetchall()
-    rows = await asyncio.to_thread(_get)
-    for pl_id, uid, mid, has_photo, text, link in rows:
-        new_text, new_link, closed = make(text or "", link)
-        if new_text != text:
-            try:
-                await _prelink_edit_msg(uid, mid, has_photo, new_text)
-            except TelegramBadRequest as tb:
-                low = str(tb).lower()
-                if "not modified" not in low and "message to edit not found" not in low and "message can't be edited" not in low:
-                    logging.warning(f"Предссылка #{pl_id}: не удалось обновить у {uid}: {tb}")
-            except Exception as e:
-                logging.warning(f"Предссылка #{pl_id}: не удалось обновить у {uid}: {e}")
-        def _save(pl_id=pl_id, new_text=new_text, new_link=new_link, closed=closed):
-            with get_db() as conn:
-                with conn.cursor() as cur:
-                    cur.execute("UPDATE prelink_msgs SET text = %s, link = %s, closed = %s WHERE id = %s",
-                                (new_text, new_link, closed, pl_id))
-        await asyncio.to_thread(_save)
-        await asyncio.sleep(0.05)
-
-async def _prelink_relink(kind, rec_id, old, new):
-    """Смена ссылки: во всех копиях старая ссылка заменяется на новую."""
-    if not old:
-        return
-    await _prelink_update(kind, rec_id, lambda t, l: (_prelink_swap(t, old, new), new, False))
-
-async def _prelink_close(kind, rec_id):
-    """Пост истёк или снят: в копиях вместо ссылки стоит «сервер закрылся по истечении времени», остальной текст прежний."""
-    def _mk(t, l):
-        link = l or _lnk_guess(t)
-        if not link:
-            return t, l, True
-        return _prelink_swap(t, link, PRELINK_CLOSED_PHRASE), link, True
-    await _prelink_update(kind, rec_id, _mk)
-
-def _prelink_header(what: str) -> str:
-    return (
-        f"🔔 <b>ПРЕДССЫЛКА: {what}</b>\n"
-        f"<i>В канале появится через {CHANNEL_DELAY_SECONDS - STAFF_DELAY_SECONDS} сек. Вы получили её раньше канала!</i>\n\n"
-    )
-
 _HTML_TOKEN_RE = re.compile(r"(<[^>]+>|&[#\w]+;)")
 
 def html_visible_len(src: str) -> int:
@@ -1631,19 +1507,16 @@ async def _save_username(uid: int, uname: str):
 from aiogram.methods import SendMessage as _SendMessage
 from aiogram.fsm.storage.base import StorageKey as _StorageKey
 
-_FLOW_EXCLUDE = ("NormStates:", "SAdj:", "BlStates:", "ShopUserStates:waiting_bl_nick")   # у них свои кнопки отмены или заказ нельзя «отменить» общей кнопкой
+_FLOW_EXCLUDE = ("BlStates:",)   # у них свои кнопки отмены или заказ нельзя «отменить» общей кнопкой
 _FLOW_HIST = {}     # uid -> стек предыдущих состояний сценария
 _FLOW_PROMPT = {}   # (uid, состояние) -> последний вопрос (текст, parse_mode), чтобы «Назад» его показал снова
-
-_PUB_STATE_PREFIXES = ("SecretPublisherStates", "SaboteurPublisherStates", "MutatorPublisherStates",
-                       "ResearcherPublisherStates", "FarmPublisherStates")
 
 def _is_flow_state(st) -> bool:
     return bool(st) and not str(st).startswith(_FLOW_EXCLUDE)
 
 def _menu_texts() -> set:
-    names = [BTN_COMPLAINT, BTN_APPEAL, BTN_FRIENDS, BTN_QUESTION, BTN_HELPER_APPLY, BTN_SECRET_APPLY,
-             BTN_ADMIN_PANEL, BTN_REFRESH, BTN_SECRETS, BTN_SHOP, BTN_REF]
+    names = [BTN_QUESTION, BTN_ACTOR_APPLY, BTN_OPERATOR_APPLY, BTN_HOST_APPLY,
+             BTN_ADMIN_PANEL, BTN_REFRESH, BTN_SHOP]
     out = set()
     for n in names:
         out.update(btn_texts(n))
@@ -1681,13 +1554,6 @@ class FlowMiddleware(BaseMiddleware):
         before = await st.get_state()
         res = await handler(event, data)
         after = await st.get_state()
-        if before and after is None and str(before).startswith(_PUB_STATE_PREFIXES):
-            # публикация закончена или отменена: на ПК нижнее меню часто пропадает, возвращаем его
-            try:
-                kb = await main_keyboard(uid)
-                await event.bot.send_message(chat.id, "📋 Меню", reply_markup=kb, disable_notification=True)
-            except Exception:
-                pass
         if before != after and _is_flow_state(before):
             if after is None:
                 _FLOW_HIST.pop(uid, None)
@@ -2188,133 +2054,13 @@ def _init_db_sync():
 
             cursor.execute("DELETE FROM secret_types WHERE name = 'Тропы'")
 
-            default_types = [
-                ("Лапка", "лапки"),
-                ("Сердечко", "сердечка"),
-                ("Тропы", "троп"),
-                ("Телевизор", "троп"),
-                ("Сейф", "пружинку")
-            ]
-            for s_name, s_dec in default_types:
-                cursor.execute("""
-                    INSERT INTO secret_types (name, declined) VALUES (%s, %s)
-                    ON CONFLICT (name) DO UPDATE SET declined = EXCLUDED.declined
-                """, (s_name, s_dec))
-
-            cursor.execute("INSERT INTO special_secret_types (name) VALUES ('Фарм') ON CONFLICT (name) DO NOTHING")
-            cursor.execute("INSERT INTO settings (key, value) VALUES ('timer_seconds', '510') ON CONFLICT (key) DO NOTHING")
-
-            default_active_template = (
-                "❕Секретка❕\n"
-                "Тип: [Тип_Секретки]\n\n"
-                "Правила:\n"
-                "1. Не ускорять\n"
-                "2. Выйти с сервера после получения [Склоненный_Тип]\n"
-                "3. Не покупать негативные мутаторы\n"
-                "4. Не подниматься выше уровня над секреткой и не идти к воротам ускорения\n"
-                "При несоблюдении правил, вы получите бан.\n"
-                "Обжаловать бан можно в <a href='https://t.me/ToHSecrets_bot'>поддержке</a>!\n\n"
-                "Ссылка: [Ссылка]\n\n"
-                "🤍Наш <a href='https://t.me/SecretsToH'>чат</a> | Наш <a href='https://t.me/ToHSecretss'>канал</a> | Наша <a href='https://t.me/ToHSecrets_bot'>поддержка</a>🤍"
-            )
-            cursor.execute("""
-                INSERT INTO settings (key, value) VALUES ('template_active', %s)
-                ON CONFLICT (key) DO NOTHING
-            """, (default_active_template,))
-
-            default_farm_template = (
-                "❕Фарм-Секретка❕\n\n"
-                "Тип: [Тип_Особенной_Секретки]\n\n"
-                "Правила:\n"
-                "1. Не ускорять\n"
-                "2. Выйти с сервера после получения монеток (можете перезайти, но выйти нужно, не занимаем очередь)\n"
-                "3. Не покупать негативные мутаторы\n"
-                "При несоблюдении правил, вы получите бан.\n"
-                "Обжаловать бан можно в <a href='https://t.me/ToHSecrets_bot'>поддержке</a>!\n\n"
-                "Ссылка: [Ссылка]\n\n"
-                "🤍Наш <a href='https://t.me/SecretsToH'>чат</a> | Наш <a href='https://t.me/ToHSecretss'>канал</a> | Наша <a href='https://t.me/ToHSecrets_bot'>поддержка</a>🤍"
-            )
-            cursor.execute("""
-                INSERT INTO settings (key, value) VALUES ('template_farm', %s)
-                ON CONFLICT (key) DO NOTHING
-            """, (default_farm_template,))
-
-            default_expired_template = (
-                "❕Секретка❕\n"
-                "Тип: [Тип_Секретки]\n\n"
-                "Время вышло! В канале еще будут секретки и вы успеете попасть на них🤍\n\n"
-                "🤍Наш <a href='https://t.me/SecretsToH'>чат</a> | "
-                "Наш <a href='https://t.me/ToHSecretss'>канал</a> | "
-                "Наша <a href='https://t.me/ToHSecrets_bot'>поддержка</a>🤍"
-            )
-            cursor.execute("""
-                INSERT INTO settings (key, value) VALUES ('template_expired', %s)
-                ON CONFLICT (key) DO NOTHING
-            """, (default_expired_template,))
-
-            cursor.execute("INSERT INTO settings (key, value) VALUES ('template_saboteur_active', '') ON CONFLICT (key) DO NOTHING")
-            cursor.execute("INSERT INTO settings (key, value) VALUES ('template_saboteur_item', '') ON CONFLICT (key) DO NOTHING")
-            cursor.execute("INSERT INTO settings (key, value) VALUES ('template_saboteur_closed', '') ON CONFLICT (key) DO NOTHING")
-
-            for _k, _v in (
-                ("template_farm_live_active", DEFAULT_FARM_LIVE_ACTIVE),
-                ("template_farm_live_item", DEFAULT_FARM_LIVE_ITEM),
-                ("template_farm_live_item_fx", DEFAULT_FARM_LIVE_ITEM_FX),
-                ("template_farm_live_closed", DEFAULT_FARM_LIVE_CLOSED),
-                ("template_mutator_active", DEFAULT_MUTATOR_ACTIVE),
-                ("template_mutator_expired", DEFAULT_MUTATOR_EXPIRED),
-                ("template_researcher_active", DEFAULT_RESEARCHER_ACTIVE),
-                ("template_researcher_expired", DEFAULT_RESEARCHER_EXPIRED),
-            ):
-                cursor.execute(
-                    "INSERT INTO settings (key, value) VALUES (%s, %s) ON CONFLICT (key) DO NOTHING",
-                    (_k, _v)
-                )
-
             cursor.execute("INSERT INTO settings (key, value) VALUES ('shop_channel_url', 'https://t.me/priceToHSecretss') ON CONFLICT (key) DO NOTHING")
-            cursor.execute("SELECT id FROM shop_services WHERE kind = 'prelinks' LIMIT 1")
+            # один раз: убираем прежние платные услуги (предссылки и вынос из ЧС), новые владелец добавляет сам.
+            # История оплат (shop_payments) остаётся: в ней названия записаны текстом.
+            cursor.execute("SELECT 1 FROM settings WHERE key = 'shop_cleared_brookhaven'")
             if not cursor.fetchone():
-                cursor.execute(
-                    "INSERT INTO shop_services (title, description, kind, is_active, sort) "
-                    "VALUES ('Предссылки', 'Получайте ссылки на серверы в личные сообщения раньше, чем они появятся в канале.', 'prelinks', TRUE, 0) RETURNING id"
-                )
-                _sid = cursor.fetchone()[0]
-                for _lbl, _stars, _days, _sort in (("Неделя", 50, 7, 1), ("Месяц", 110, 30, 2)):
-                    cursor.execute(
-                        "INSERT INTO shop_tariffs (service_id, label, stars, days, is_active, sort) VALUES (%s, %s, %s, %s, TRUE, %s)",
-                        (_sid, _lbl, _stars, _days, _sort)
-                    )
-            else:
-                # перенос заглушек первой версии: неделя 50 ⭐, месяц 110 ⭐, «Навсегда» не продаётся
-                cursor.execute("""
-                    UPDATE shop_tariffs SET stars = 50, is_active = TRUE
-                    WHERE label = 'Неделя' AND stars = 100 AND is_active = FALSE
-                      AND service_id IN (SELECT id FROM shop_services WHERE kind = 'prelinks')
-                """)
-                cursor.execute("""
-                    UPDATE shop_tariffs SET stars = 110, is_active = TRUE
-                    WHERE label = 'Месяц' AND stars = 300 AND is_active = FALSE
-                      AND service_id IN (SELECT id FROM shop_services WHERE kind = 'prelinks')
-                """)
-                cursor.execute("""
-                    DELETE FROM shop_tariffs
-                    WHERE label = 'Навсегда' AND stars = 1000 AND is_active = FALSE AND days IS NULL
-                      AND service_id IN (SELECT id FROM shop_services WHERE kind = 'prelinks')
-                """)
-            # услуга «Вынос из ЧС» (14 ⭐): создаётся один раз, цену и описание потом можно менять в админке
-            cursor.execute("SELECT id FROM shop_services WHERE kind = 'bl_remove' LIMIT 1")
-            if not cursor.fetchone():
-                cursor.execute(
-                    "INSERT INTO shop_services (title, description, kind, is_active, sort) "
-                    "VALUES ('Вынос из ЧС канала', %s, 'bl_remove', TRUE, 50) RETURNING id",
-                    ("Уберём ваш ник из чёрного списка канала. Оплатите, затем пришлите ник Roblox (или ссылку на профиль): "
-                     "бот сам найдёт его в списке и уберёт, а стафф разблокирует вас. Если ника в списке нет, после двух неудачных попыток звёзды можно вернуть.",)
-                )
-                _bsid = cursor.fetchone()[0]
-                cursor.execute(
-                    "INSERT INTO shop_tariffs (service_id, label, stars, days, is_active, sort) VALUES (%s, 'Вынос из ЧС', 14, NULL, TRUE, 1)",
-                    (_bsid,)
-                )
+                cursor.execute("DELETE FROM shop_services WHERE kind IN ('prelinks', 'bl_remove')")
+                cursor.execute("INSERT INTO settings (key, value) VALUES ('shop_cleared_brookhaven', 'true') ON CONFLICT (key) DO NOTHING")
 
     logging.info("База данных успешно инициализирована.")
 
@@ -2325,7 +2071,6 @@ async def setup_bot_commands(bot: Bot):
         default_commands = [
             BotCommand(command="start", description="🔄 Главное меню поддержки"),
             BotCommand(command="promocode", description="🎟 Ввести промокод на скидку"),
-            BotCommand(command="ref", description="👥 Пригласить друзей и получить предссылки"),
             BotCommand(command="paysupport", description="💬 Помощь по оплатам и возвратам"),
         ]
         await bot.set_my_commands(default_commands, scope=BotCommandScopeAllPrivateChats())
@@ -2333,13 +2078,8 @@ async def setup_bot_commands(bot: Bot):
         admin_commands = [
             BotCommand(command="topic_id", description="🔍 Узнать реальный ID текущей темы"),
             BotCommand(command="mystats", description="📊 Моя статистика"),
-            BotCommand(command="norm", description="📋 Мой норматив по секреткам"),
-            BotCommand(command="normtop", description="📊 Норматив: таблица стаффа"),
-            BotCommand(command="normrec", description="🏆 Норматив: топ и рекорды"),
             BotCommand(command="antiraid", description="🛡 Антирейд: настройки и проверка"),
-            BotCommand(command="otgul", description="🏖 Отгул от норматива"),
             BotCommand(command="supptop", description="🏆 Топ агентов поддержки (Гл. Админ)"),
-            BotCommand(command="sectop", description="🏆 Топ искателей за всё время (Гл. Админ)"),
             BotCommand(command="opentickets", description="📋 Неразобранные тикеты (Гл. Админ)"),
             BotCommand(command="worktickets", description="🛠 Тикеты в работе (Гл. Админ)"),
             BotCommand(command="givetik", description="🔄 Передать тикет другому хелперу (/givetik №)"),
@@ -2394,9 +2134,6 @@ async def is_main_admin(user_id: int) -> bool:
         return True
     return await _role_in_table("adm", "SELECT 1 FROM main_admins WHERE admin_id = %s", user_id)
 
-async def is_secret_publisher(user_id: int) -> bool:
-    return await _role_in_table("pub", "SELECT 1 FROM secret_publishers WHERE user_id = %s", user_id)
-
 async def is_recruiter(user_id: int) -> bool:
     return await _role_in_table("rec", "SELECT 1 FROM recruiters WHERE user_id = %s", user_id)
 
@@ -2404,7 +2141,7 @@ async def is_tester(user_id: int) -> bool:
     return await _role_in_table("tst", "SELECT 1 FROM testers WHERE user_id = %s", user_id)
 
 async def can_use_tests(user_id: int) -> bool:
-    """Тестовые команды (/wpanel, /htmltest в личке): главные админы и тестеры."""
+    """Тестовые команды (/htmltest в личке): главные админы и тестеры."""
     return await is_main_admin(user_id) or await is_tester(user_id)
 
 async def can_decide_application(user_id: int) -> bool:
@@ -2584,10 +2321,11 @@ async def alog(actor_id, action: str, target="", details=""):
 # ----------------------------------------------------------------------
 # вид набора -> (ключ настройки, название, ссылка на анкету)
 RECRUIT_KINDS = {
-    "helper": ("helper_recruitment", "Набор в команду поддержки (хелперы)", "go_helper"),
-    "secret": ("secret_recruitment", "Набор в искатели секреток", "go_seeker"),
+    "actor": ("actor_recruitment", "Набор: актёр", "go_actor"),
+    "operator": ("operator_recruitment", "Набор: оператор", "go_operator"),
+    "host": ("host_recruitment", "Набор: проводящий", "go_host"),
 }
-RECRUIT_NOTIFY_KEYS = {"notify_helpers": "helper", "notify_seekers": "secret"}
+RECRUIT_NOTIFY_KEYS = {"notify_actors": "actor", "notify_operators": "operator", "notify_hosts": "host"}
 
 async def recruit_sub_has(uid: int, kind: str) -> bool:
     try:
@@ -2624,82 +2362,6 @@ async def _recruit_closed_kb(uid: int, kind: str):
            callback_data=f"rsub_{'off' if has else 'on'}_{kind}")
     ]])
 
-# ----------------------------------------------------------------------
-# ОБЩАЯ ОСТАНОВКА ПУБЛИКАЦИЙ В КАНАЛ (кнопка в панели секреток)
-# Действует на всё, что бот и юзербот отправляют в канал новыми сообщениями:
-# секретки, саботёр, фарм, мутатор, исследователь. Поддержка и сам бот работают как обычно.
-# Уже опубликованные посты можно закрывать и редактировать (это правки, они канал не «поднимают»).
-# ----------------------------------------------------------------------
-PUBLISH_PAUSED = False            # загружается из БД при старте
-PUBLISH_PAUSED_SINCE = 0.0
-_PAUSE_REMIND = {"t": 0.0}
-PAUSED_ALERT = "⏸ Публикации в канал сейчас приостановлены администрацией. Попробуйте позже."
-PAUSED_HTML = ("⏸ <b>Публикации в канал сейчас приостановлены администрацией.</b>\n"
-               "Пост не вышел. Попробуйте отправить его позже, когда публикации возобновят.")
-
-def _pub_paused() -> bool:
-    # в тест-режиме посты идут в тест-канал, и пауза не должна мешать проверке
-    return bool(PUBLISH_PAUSED) and not TEST_MODE_ON
-
-async def _pub_paused_alert(call) -> bool:
-    """True, если публикации остановлены (и человеку показано окно). Черновик при этом не сбрасывается."""
-    if not _pub_paused():
-        return False
-    try:
-        await call.answer(PAUSED_ALERT, show_alert=True)
-    except Exception:
-        pass
-    return True
-
-async def _pause_notify_publisher(uid, what: str):
-    if not uid:
-        return
-    try:
-        await bot.send_message(
-            uid,
-            f"⏸ Публикации в канал были остановлены администрацией, поэтому {what} не вышел в канал. "
-            "Ссылку уже могли получить стафф и предссылки. Отправьте пост заново, когда публикации возобновят.",
-        )
-    except Exception:
-        pass
-
-async def _pause_skip_secret(post_id: int):
-    logging.warning(f"[Секретка #{post_id}] публикации остановлены админом: пост в канал не отправлен.")
-    try:
-        r = await _db_one("SELECT user_id FROM secret_posts WHERE id = %s", (post_id,))
-    except Exception:
-        r = None
-    await _pause_notify_publisher(r[0] if r else 0, "ваш пост")
-
-async def _pause_skip_new_post(kind: str, post_id: int, deactivate: bool):
-    """Саботёр или фарм: нового сообщения в канале не будет. Сервера без поста в канале снимаем, чтобы они не висели
-    «активными» и не мешали отправить новый после возобновления."""
-    table = "saboteur_servers" if kind == "sab" else "farm_servers"
-    logging.warning(f"[{'Саботёр' if kind == 'sab' else 'Фарм'} #{post_id}] публикации остановлены админом: новый пост не отправлен.")
-    try:
-        users = [r[0] for r in await _db_all(f"SELECT DISTINCT user_id FROM {table} WHERE post_id = %s AND is_active = TRUE", (post_id,))]
-        if deactivate:
-            ids = [r[0] for r in await _db_all(f"SELECT id FROM {table} WHERE post_id = %s AND is_active = TRUE", (post_id,))]
-            await _db_exec(f"UPDATE {table} SET is_active = FALSE, ended_at = CURRENT_TIMESTAMP WHERE post_id = %s AND is_active = TRUE", (post_id,))
-            for sid in ids:
-                await _prelink_close(kind, sid)
-    except Exception as e:
-        logging.error(f"Остановка публикаций: не удалось обработать {table} #{post_id}: {e}")
-        users = []
-    for u in users:
-        await _pause_notify_publisher(u, "ваш сервер")
-
-async def _notify_pause_change(user, paused: bool):
-    """Остальным главным админам: кто и что переключил (чтобы пауза не осталась незамеченной)."""
-    name = html.escape(getattr(user, "full_name", "") or str(user.id))
-    text = f"{'⏸' if paused else '▶️'} {name} {'остановил' if paused else 'возобновил'} публикации в канал."
-    for aid in await get_main_admin_ids():
-        if aid == user.id:
-            continue
-        try:
-            await bot.send_message(aid, text, parse_mode="HTML")
-        except Exception:
-            pass
 
 async def register_user(user_id: int):
     def _query():
@@ -2803,92 +2465,6 @@ async def create_ticket(user_id: int, category: str = 'general', card_text: str 
                 return cur.fetchone()[0]
     return await asyncio.to_thread(_query)
 
-# ---------- повторные жалобы на одного игрока ----------
-def _ru_plural(n: int, forms: tuple) -> str:
-    n = abs(int(n))
-    if 11 <= n % 100 <= 14:
-        return forms[2]
-    if n % 10 == 1:
-        return forms[0]
-    if 2 <= n % 10 <= 4:
-        return forms[1]
-    return forms[2]
-
-def _ago_ru(dt) -> str:
-    try:
-        sec = max(0, int((datetime.now(timezone.utc) - dt).total_seconds()))
-    except Exception:
-        return ""
-    if sec < 3600:
-        return f"{max(1, sec // 60)} мин. назад"
-    if sec < 86400:
-        return f"{sec // 3600} ч. назад"
-    return f"{sec // 86400} дн. назад"
-
-def _complaint_targets(text: str) -> list:
-    """Нарушители из текста жалобы: [(ключ, ник)]. Ключ: id:<Roblox ID> или n:<ник строчными>."""
-    m = re.search(r"Нарушитель\(и\):\s*([^\n]+)", text or "")
-    if not m:
-        return []
-    line = m.group(1)
-    out, seen = [], set()
-    link_re = r"<a href='[^']*'>([^<]+)</a> \(ID: <code>(\d+)</code>\)"
-    for name, rid in re.findall(link_re, line):
-        k = f"id:{rid}"
-        if k not in seen:
-            seen.add(k)
-            out.append((k, html.unescape(name).strip()))
-    rest = re.sub(link_re, "", line)
-    for name in re.findall(r"<code>([^<]+)</code>", rest):
-        name = html.unescape(name).strip()
-        k = "n:" + name.lower()
-        if name and k not in seen:
-            seen.add(k)
-            out.append((k, name))
-    return out[:5]
-
-async def _complaint_history_line(targets: list) -> str:
-    """Строка для карточки: на этого игрока уже жаловались (за последние 180 дней). Пусто, если жалоб не было."""
-    keys = [k for k, _ in targets]
-    if not keys:
-        return ""
-    rows = await _db_all(
-        "SELECT tkey, ticket_id, reporter_id, created_at FROM complaint_targets "
-        "WHERE tkey = ANY(%s) AND created_at > CURRENT_TIMESTAMP - INTERVAL '180 days' ORDER BY created_at DESC",
-        (keys,)
-    )
-    by_key: Dict[str, dict] = {}
-    for tkey, tid, rep_id, created in rows:
-        d = by_key.setdefault(tkey, {"tickets": [], "reporters": set(), "last": created})
-        if tid not in d["tickets"]:
-            d["tickets"].append(tid)
-        d["reporters"].add(rep_id)
-    lines = []
-    link_ids = []
-    for k, _ in targets:
-        if k in by_key:
-            link_ids.extend(by_key[k]["tickets"][:3])
-    links = await get_ticket_links(link_ids) if link_ids else {}
-    for k, nick in targets:
-        d = by_key.get(k)
-        if not d:
-            continue
-        n, m_ = len(d["tickets"]), len(d["reporters"])
-        refs = ", ".join(ticket_num_html(t, links.get(t, "")) for t in d["tickets"][:3])
-        lines.append(
-            f"⚠️ <b>{html.escape(nick)}</b>: уже {n} {_ru_plural(n, ('жалоба', 'жалобы', 'жалоб'))} "
-            f"от {m_} {_ru_plural(m_, ('игрока', 'игроков', 'игроков'))}, последняя {_ago_ru(d['last'])} ({refs})"
-        )
-    if not lines:
-        return ""
-    return "🔁 <b>Повторные жалобы:</b>\n" + "\n".join(lines) + "\n\n"
-
-async def _record_complaint_targets(ticket_id: int, reporter_id: int, targets: list):
-    for k, nick in targets:
-        await _db_exec(
-            "INSERT INTO complaint_targets (ticket_id, reporter_id, tkey, nick) VALUES (%s, %s, %s, %s)",
-            (ticket_id, reporter_id, k, nick[:60])
-        )
 
 async def touch_ticket(ticket_id: int, actor: str = 'user'):
     def _query():
@@ -3181,302 +2757,6 @@ async def delete_pending_rejection(prompt_message_id: int):
                 cur.execute("DELETE FROM pending_rejections WHERE prompt_message_id = %s", (prompt_message_id,))
     await asyncio.to_thread(_query)
 
-async def get_secret_types_dict() -> dict:
-    def _query():
-        with get_db() as conn:
-            with conn.cursor() as cur:
-                cur.execute("SELECT name, declined FROM secret_types")
-                return {row[0]: row[1] for row in cur.fetchall()}
-    return await asyncio.to_thread(_query)
-
-async def get_special_secret_types() -> list:
-    def _query():
-        with get_db() as conn:
-            with conn.cursor() as cur:
-                cur.execute("SELECT name FROM special_secret_types ORDER BY name ASC")
-                return [row[0] for row in cur.fetchall()]
-    return await asyncio.to_thread(_query)
-
-_chan_cache: Dict[str, str] = {}
-
-async def resolve_channel_id(raw) -> str:
-    """Приводит любую запись канала (@name, name, -100..., разный регистр) к числовому ID, чтобы один и тот же канал всегда считался одним."""
-    key = str(raw).strip()
-    if key in _chan_cache:
-        return _chan_cache[key]
-    try:
-        chat = await bot.get_chat(int(key) if re.fullmatch(r"-?\d+", key) else key)
-        _chan_cache[key] = str(chat.id)
-        return _chan_cache[key]
-    except Exception as e:
-        logging.warning(f"Не удалось определить ID канала {key}: {e}")
-        return key.lower()
-
-async def check_channel_rights(bot: Bot, user_id: int) -> str | None:
-    if TEST_MODE_ON and TEST_CHANNEL_ID:
-        return TEST_CHANNEL_ID   # тест-режим: все публикации только в тест-канал
-    def _query():
-        with get_db() as conn:
-            with conn.cursor() as cur:
-                cur.execute("SELECT channel_id FROM secret_channels WHERE user_id = %s", (user_id,))
-                row = cur.fetchone()
-                return row[0] if row else None
-    ch_id = await asyncio.to_thread(_query)
-    if not ch_id:
-        return None
-
-    try:
-        b_mem = await bot.get_chat_member(chat_id=ch_id, user_id=bot.id)
-        if b_mem.status not in ["administrator", "creator"]:
-            return None
-        u_mem = await bot.get_chat_member(chat_id=ch_id, user_id=user_id)
-        if u_mem.status not in ["administrator", "creator"]:
-            def _del():
-                with get_db() as conn:
-                    with conn.cursor() as cur:
-                        cur.execute("DELETE FROM secret_channels WHERE user_id = %s", (user_id,))
-            await asyncio.to_thread(_del)
-            return None
-        return await resolve_channel_id(ch_id)
-    except Exception:
-        return None
-
-async def _secret_photo_bytes(post_id: int):
-    """Фото публикатора для секретки (для богатой правки поста). None, если его нет."""
-    row = await _db_one("SELECT photo_id FROM secret_posts WHERE id = %s", (post_id,))
-    if not row or not row[0]:
-        return None
-    return await _photo_bytes_by_file_id(row[0])
-
-async def expire_secret_post(bot: Bot, post_id: int, channel_id: str, message_id: int, s_type: str):
-    def _mark():
-        with get_db() as conn:
-            with conn.cursor() as cur:
-                cur.execute("UPDATE secret_posts SET is_expired = TRUE WHERE id = %s", (post_id,))
-    await asyncio.to_thread(_mark)
-    try:
-        await _prelink_close("sec", post_id)
-    except Exception as e:
-        logging.error(f"Секретка #{post_id}: не удалось закрыть предссылки: {e}")
-
-    if not message_id:
-        logging.warning(f"Секретка №{post_id}: поста в канале нет (публикация не удалась), правка истёкшего поста пропущена.")
-        return
-
-    expired_tmpl = await get_setting("template_expired", "❕Секретка❕\nТип: [Тип_Секретки]\n\nВремя вышло!")
-    final_text = expired_tmpl.replace("[Тип_Секретки]", s_type)
-    
-    try:
-        if userbot:
-            target_peer = channel_id
-            if isinstance(target_peer, str) and (target_peer.startswith("-100") or target_peer.lstrip("-").isdigit()):
-                target_peer = int(target_peer)
-
-            parsed_text, entities = await parse_telethon_custom_emojis(userbot, final_text)
-            await _ub_edit_text(f"[Секретка #{post_id}, истекла]", target_peer, message_id, parsed_text, entities,
-                                rich_src=final_text, slot=lambda: _secret_photo_bytes(post_id), natural=True)
-        else:
-            await bot.edit_message_caption(
-                chat_id=channel_id,
-                message_id=message_id,
-                caption=_bot_tpl(final_text),
-                parse_mode="HTML"
-            )
-    except MessageNotModifiedError:
-        pass
-    except Exception as e:
-        logging.error(f"Не удалось обновить истекший пост №{post_id}: {e}")
-        await _notify_owner(
-            f"⚠️ <b>Не удалось закрыть секретку №{post_id} в канале</b>: ссылка в посте могла остаться доступной.\n"
-            f"<code>{html.escape(f'{type(e).__name__}: {e}'[:200])}</code>"
-        )
-
-_DUE_TABLES = ("secret_posts", "saboteur_posts", "farm_posts")
-PUBLISH_MAX_LATE = 300      # если бот был недоступен дольше, пост уже не нужен
-
-def _set_due_sync(table: str, post_id: int, secs: float):
-    assert table in _DUE_TABLES
-    with get_db() as conn:
-        with conn.cursor() as cur:
-            cur.execute(f"UPDATE {table} SET publish_due = CURRENT_TIMESTAMP + (%s * INTERVAL '1 second') WHERE id = %s", (float(secs), post_id))
-
-def _clear_due_sync(table: str, post_id: int):
-    assert table in _DUE_TABLES
-    with get_db() as conn:
-        with conn.cursor() as cur:
-            cur.execute(f"UPDATE {table} SET publish_due = NULL WHERE id = %s", (post_id,))
-
-async def _set_due(table: str, post_id: int, secs: float):
-    try:
-        await asyncio.to_thread(_set_due_sync, table, post_id, secs)
-    except Exception as e:
-        logging.warning(f"Не удалось записать срок публикации ({table} #{post_id}): {e}")
-
-async def _clear_due(table: str, post_id: int):
-    try:
-        await asyncio.to_thread(_clear_due_sync, table, post_id)
-    except Exception as e:
-        logging.warning(f"Не удалось снять срок публикации ({table} #{post_id}): {e}")
-
-async def _with_due(table: str, post_id: int, delay: float, coro_fn):
-    """Запоминает в БД «этот пост должен выйти», выполняет публикацию и снимает пометку.
-    Если процесс остановили посреди ожидания, пометка остаётся, и при старте пост доопубликуется."""
-    await _set_due(table, post_id, delay)
-    cancelled = False
-    try:
-        await coro_fn()
-    except asyncio.CancelledError:
-        cancelled = True
-        raise
-    finally:
-        if not cancelled:
-            await _clear_due(table, post_id)
-
-async def publish_to_channel_delayed(channel_id: str, photo_id: str, caption: str, post_id: int, delay: int = CHANNEL_DELAY_SECONDS):
-    await _with_due("secret_posts", post_id, delay,
-                    lambda: _publish_to_channel_delayed_inner(channel_id, photo_id, caption, post_id, delay))
-
-async def _publish_to_channel_delayed_inner(channel_id: str, photo_id: str, caption: str, post_id: int, delay: int = CHANNEL_DELAY_SECONDS):
-    logging.info(f"[Секретка #{post_id}] Ожидание форы {delay} сек перед отправкой в {channel_id}...")
-    await asyncio.sleep(delay)
-    if _pub_paused():
-        await _pause_skip_secret(post_id)
-        return
-    channel_msg_id = 0
-    try:
-        if userbot:
-            logging.info(f"[Секретка #{post_id}] Скачивание фото {photo_id}...")
-            file_info = await bot.get_file(photo_id)
-            photo_buf = io.BytesIO()
-            await bot.download_file(file_info.file_path, destination=photo_buf)
-            photo_bytes = photo_buf.getvalue()
-
-            logging.info(f"[Секретка #{post_id}] Парсинг разметки и кастомных эмодзи...")
-            parsed_text, entities = await parse_telethon_custom_emojis(userbot, caption)
-
-            target_peer = channel_id
-            if isinstance(target_peer, str) and (target_peer.startswith("-100") or target_peer.lstrip("-").isdigit()):
-                target_peer = int(target_peer)
-
-            logging.info(f"[Секретка #{post_id}] Отправка через Telethon в {target_peer}...")
-            t_send = time.monotonic()
-            sent_msg = await _ub_send_photo(f"[Секретка #{post_id}]", target_peer, photo_bytes, parsed_text, entities, rich_src=caption)
-            logging.info(f"[Секретка #{post_id}] запрос юзербота занял {time.monotonic() - t_send:.1f} с")
-            channel_msg_id = sent_msg.id
-            logging.info(f"Секретка #{post_id} успешно опубликована Premium-аккаунтом в канале {channel_id} (msg_id={channel_msg_id})!")
-        else:
-            logging.warning(f"[Секретка #{post_id}] Юзербот не активен, отправка стандартным ботом...")
-            sent_channel = await bot.send_photo(
-                chat_id=channel_id,
-                photo=photo_id,
-                caption=_bot_tpl(caption),
-                parse_mode="HTML"
-            )
-            channel_msg_id = sent_channel.message_id
-            logging.info(f"Секретка #{post_id} опубликована ботом в канале {channel_id}.")
-
-        def _update_msg_id():
-            with get_db() as conn:
-                with conn.cursor() as cur:
-                    cur.execute(
-                        "UPDATE secret_posts SET message_id = %s WHERE id = %s",
-                        (channel_msg_id, post_id)
-                    )
-        await asyncio.to_thread(_update_msg_id)
-    except Exception as e:
-        logging.error(f"ОШИБКА публикации в канал по посту #{post_id}: {e}", exc_info=True)
-        if userbot and not channel_msg_id:
-            # запасной путь: обычный бот (без премиум-эмодзи), чтобы пост не пропал
-            try:
-                sent_channel = await bot.send_photo(chat_id=channel_id, photo=photo_id, caption=_bot_tpl(caption), parse_mode="HTML")
-                channel_msg_id = sent_channel.message_id
-                def _upd_fb():
-                    with get_db() as conn:
-                        with conn.cursor() as cur:
-                            cur.execute("UPDATE secret_posts SET message_id = %s WHERE id = %s", (channel_msg_id, post_id))
-                await asyncio.to_thread(_upd_fb)
-                logging.warning(f"Секретка #{post_id} опубликована запасным путём (ботом).")
-            except Exception as e2:
-                logging.error(f"Запасная публикация поста #{post_id} тоже не удалась: {e2}")
-                await _notify_owner(
-                    f"⚠️ <b>Секретка №{post_id} не попала в канал.</b>\n"
-                    f"Юзербот: <code>{html.escape(f'{type(e).__name__}: {e}'[:200])}</code>\n"
-                    f"Запасной путь (бот): <code>{html.escape(f'{type(e2).__name__}: {e2}'[:200])}</code>"
-                )
-                try:
-                    pub = await _db_one("SELECT user_id FROM secret_posts WHERE id = %s", (post_id,))
-                    if pub and pub[0]:
-                        await bot.send_message(
-                            pub[0],
-                            "⚠️ Ваша секретка дошла до стаффа и предссылок, но в канал не попала из-за технической ошибки. "
-                            "Администрация уже уведомлена.",
-                        )
-                except Exception:
-                    pass
-
-# ----------------------------------------------------------------------
-# ВСПОМОГАТЕЛЬНЫЕ ФУНКЦИИ САБОТЕРА
-# ----------------------------------------------------------------------
-async def get_active_saboteur_post(channel_id: str) -> dict | None:
-    def _q():
-        with get_db() as conn:
-            with conn.cursor() as cur:
-                cur.execute("SELECT id, channel_id, message_id FROM saboteur_posts WHERE is_active = TRUE ORDER BY id DESC")
-                return cur.fetchall()
-    target = await resolve_channel_id(channel_id)
-    for pid, ch, mid in await asyncio.to_thread(_q):
-        if await resolve_channel_id(ch) == target:
-            return {"id": pid, "channel_id": ch, "message_id": mid}
-    return None
-
-async def get_active_saboteur_servers(post_id: int) -> list:
-    def _q():
-        with get_db() as conn:
-            with conn.cursor() as cur:
-                cur.execute("""
-                    SELECT id, user_id, roblox_nick, tg_user, link, search_method, accepts_friends 
-                    FROM saboteur_servers 
-                    WHERE post_id = %s AND is_active = TRUE 
-                    ORDER BY id ASC
-                """, (post_id,))
-                return cur.fetchall()
-    return await asyncio.to_thread(_q)
-
-async def count_user_active_saboteurs(user_id: int) -> int:
-    def _q():
-        with get_db() as conn:
-            with conn.cursor() as cur:
-                cur.execute("""
-                    SELECT COUNT(*) 
-                    FROM saboteur_servers s
-                    JOIN saboteur_posts p ON s.post_id = p.id
-                    WHERE s.user_id = %s AND s.is_active = TRUE AND p.is_active = TRUE
-                """, (user_id,))
-                return cur.fetchone()[0]
-    return await asyncio.to_thread(_q)
-
-async def render_saboteur_post_text(post_id: int) -> str:
-    servers = await get_active_saboteur_servers(post_id)
-    if not servers:
-        tmpl_closed = await get_setting("template_saboteur_closed", "🕵️ <b>Поиск саботеров завершен!</b>")
-        return tmpl_closed
-
-    tmpl_active = await get_setting("template_saboteur_active", "🕵️ <b>Поиск саботера</b>\n\n[Список_Серверов]")
-    tmpl_item = await get_setting("template_saboteur_item", "🔹 <b>Сервер #[Номер_Сервера]:</b>\n• Искатель: [Искатель]\n• Ник в Roblox: [Ник_Роблокс]\n• Метод: [Метод]\n• В друзья: [Друзья]\n• Ссылка: [Ссылка]\n")
-
-    items_text_list = []
-    for idx, s_row in enumerate(servers, 1):
-        s_id, u_id, r_nick, tg_u, lnk, meth, friends = s_row
-        item_str = tmpl_item.replace("[Номер_Сервера]", str(idx))
-        item_str = item_str.replace("[Ник_Роблокс]", r_nick)
-        item_str = item_str.replace("[Искатель]", tg_u)
-        item_str = item_str.replace("[Метод]", meth)
-        item_str = item_str.replace("[Друзья]", friends)
-        item_str = item_str.replace("[Ссылка]", lnk)
-        items_text_list.append(item_str.strip())
-
-    servers_block = "\n\n".join(items_text_list)
-    return tmpl_active.replace("[Список_Серверов]", servers_block)
 
 # ----------------------------------------------------------------------
 # УСТОЙЧИВЫЕ ЗАПРОСЫ ЮЗЕРБОТА: таймаут, переподключение, повтор, защита от дублей
@@ -3527,489 +2807,6 @@ async def _ub_request(label: str, make_coro, attempts: int = 3, on_retry=None):
             await _ub_reconnect()
     raise last if last else RuntimeError(f"{label}: запрос юзербота не удался")
 
-# ----------------------------------------------------------------------
-# «БОГАТЫЕ» СООБЩЕНИЯ (Telegram rich messages) ЧЕРЕЗ ЮЗЕРБОТ: конвертер шаблонов, отправка, правка
-# Включается командой /rich on (по умолчанию выключено). При любой ошибке пост уходит обычным способом.
-# Только для текстовых постов: у постов с фото подпись богатой быть не может.
-# ----------------------------------------------------------------------
-from html.parser import HTMLParser as _HTMLParser
-
-_RICH_INLINE_TAGS = {"b": "b", "strong": "b", "i": "i", "em": "i", "u": "u", "ins": "u", "s": "s", "strike": "s",
-                     "del": "s", "code": "code", "a": "a", "tg-emoji": "tg-emoji", "tg-spoiler": "tg-spoiler",
-                     "mark": "mark", "sub": "sub", "sup": "sup", "tg-time": "tg-time", "tg-math": "tg-math",
-                     "tg-reference": "tg-reference"}
-
-class _RichLineParser(_HTMLParser):
-    """Режет Telegram-HTML на строки. Теги форматирования закрываются в конце строки и открываются заново в следующей."""
-    def __init__(self):
-        super().__init__(convert_charrefs=True)
-        self.lines = []          # {"k": "line"|"blank"|"pre", "html", "plain", "q", "text"}
-        self.cur, self.plain, self.stack = [], [], []
-        self.q = False
-        self.pre = None
-
-    def _open_str(self, name, attrs):
-        d = dict(attrs)
-        if name == "a":
-            if d.get("name") and not d.get("href"):
-                return f'<a name="{html.escape(d["name"], quote=True)}">'
-            return f'<a href="{html.escape(d.get("href") or "", quote=True)}">'
-        if name == "tg-emoji":
-            return f'<tg-emoji emoji-id="{html.escape(d.get("emoji-id") or "", quote=True)}">'
-        if name == "tg-time":
-            fmt = f' format="{html.escape(d["format"], quote=True)}"' if d.get("format") else ""
-            return f'<tg-time unix="{html.escape(d.get("unix") or "", quote=True)}"{fmt}>'
-        if name == "tg-reference":
-            return f'<tg-reference name="{html.escape(d.get("name") or "", quote=True)}">'
-        return f"<{name}>"
-
-    def _flush(self, force=False):
-        body = "".join(self.cur)
-        plain = "".join(self.plain)
-        if plain.strip() or force:
-            closing = "".join(f"</{n}>" for n, _ in reversed(self.stack))
-            self.lines.append({"k": "line" if plain.strip() else "blank", "html": body + closing, "plain": plain, "q": self.q})
-        self.cur = [o for _, o in self.stack]
-        self.plain = []
-
-    def handle_starttag(self, tag, attrs):
-        if self.pre is not None:
-            return
-        if tag == "pre":
-            self._flush()
-            self.pre = []
-        elif tag == "blockquote":
-            self._flush()
-            self.q = True
-        elif tag == "br":
-            self._flush(force=True)
-        elif tag in _RICH_INLINE_TAGS:
-            name = _RICH_INLINE_TAGS[tag]
-            o = self._open_str(name, attrs)
-            self.cur.append(o)
-            self.stack.append((name, o))
-
-    def handle_endtag(self, tag):
-        if tag == "pre" and self.pre is not None:
-            self.lines.append({"k": "pre", "text": "".join(self.pre).strip("\n")})
-            self.pre = None
-        elif self.pre is not None:
-            return
-        elif tag == "blockquote":
-            self._flush()
-            self.q = False
-        elif tag in _RICH_INLINE_TAGS:
-            name = _RICH_INLINE_TAGS[tag]
-            for idx in range(len(self.stack) - 1, -1, -1):
-                if self.stack[idx][0] == name:
-                    while len(self.stack) > idx:
-                        n, _ = self.stack.pop()
-                        self.cur.append(f"</{n}>")
-                    break
-
-    def handle_data(self, data):
-        if self.pre is not None:
-            self.pre.append(data)
-            return
-        parts = data.split("\n")
-        for i, part in enumerate(parts):
-            if i > 0:
-                self._flush(force=True)
-            if part:
-                self.cur.append(html.escape(part, quote=False))
-                self.plain.append(part)
-
-def _rich_cut(line: dict, raw_prefix: str):
-    """Убирает префикс (например '## ') из начала HTML строки. None, если строка начинается с тега."""
-    h = line["html"].lstrip()
-    esc = html.escape(raw_prefix, quote=False)
-    return h[len(esc):] if h.startswith(esc) else None
-
-_RICH_HEAD_RE = re.compile(r"^(#{1,6}) ")
-_RICH_OL_RE = re.compile(r"^(\d{1,3})[.)] ")
-
-def _rich_render(lines: list, join_br: bool) -> str:
-    out, i, n = [], 0, len(lines)
-    while i < n:
-        L = lines[i]
-        if L["k"] == "pre":
-            out.append(f"<pre>{html.escape(L['text'], quote=False)}</pre>")
-            i += 1
-            continue
-        if L["k"] == "blank":
-            i += 1
-            continue
-        plain = L["plain"].lstrip()
-        if plain.startswith("@@"):
-            out.append(re.sub(r"&(?!#?\w+;)", "&amp;", plain[2:].strip()))
-            i += 1
-            continue
-        pm = _PHOTO_LINE_RE.match(plain.strip())
-        if pm:
-            img = f'<img src="tg://photo?id={pm.group(1) or "slot"}"/>'
-            cap = (pm.group(2) or "").strip()
-            out.append(f"<figure>{img}<figcaption>{html.escape(cap, quote=False)}</figcaption></figure>" if cap else img)
-            i += 1
-            continue
-        # сворачиваемый блок: «+++ Заголовок» ... «+++»
-        if plain.startswith("+++") and len(plain.strip()) > 3:
-            title = _rich_cut(L, "+++")
-            title = (title if title is not None else html.escape(plain[3:], quote=False)).strip()
-            j, inner = i + 1, []
-            while j < n and not (lines[j]["k"] == "line" and lines[j]["plain"].strip() == "+++"):
-                inner.append(lines[j])
-                j += 1
-            out.append(f"<details><summary>{title}</summary>{_rich_render(inner, join_br)}</details>")
-            i = j + 1
-            continue
-        m = _RICH_HEAD_RE.match(plain)
-        if m and not L["q"]:
-            c = _rich_cut(L, m.group(0))
-            if c is not None:
-                lv = len(m.group(1))
-                out.append(f"<h{lv}>{c.strip()}</h{lv}>")
-                i += 1
-                continue
-        if plain.strip() in ("---", "***", "___") and not L["q"]:
-            out.append("<hr>")
-            i += 1
-            continue
-        if (plain.startswith("- ") or plain.startswith("* ")) and not L["q"]:
-            items = []
-            while i < n and lines[i]["k"] == "line" and not lines[i]["q"] and lines[i]["plain"].lstrip()[:2] in ("- ", "* "):
-                c = _rich_cut(lines[i], lines[i]["plain"].lstrip()[:2])
-                if c is None:
-                    break
-                items.append(f"<li>{c.strip()}</li>")
-                i += 1
-            if items:
-                out.append("<ul>" + "".join(items) + "</ul>")
-                continue
-        if _RICH_OL_RE.match(plain) and not L["q"]:
-            items = []
-            while i < n and lines[i]["k"] == "line" and not lines[i]["q"] and _RICH_OL_RE.match(lines[i]["plain"].lstrip()):
-                mm = _RICH_OL_RE.match(lines[i]["plain"].lstrip())
-                c = _rich_cut(lines[i], mm.group(0))
-                if c is None:
-                    break
-                items.append(f"<li>{c.strip()}</li>")
-                i += 1
-            if items:
-                out.append("<ol>" + "".join(items) + "</ol>")
-                continue
-        if plain.startswith("|") and plain.count("|") >= 2 and not L["q"]:
-            rows, header = [], False
-            while i < n and lines[i]["k"] == "line" and not lines[i]["q"] and lines[i]["plain"].lstrip().startswith("|"):
-                cells = [c.strip() for c in lines[i]["html"].strip().strip("|").split("|")]
-                if all(re.fullmatch(r":?-{2,}:?", re.sub(r"<[^>]+>", "", c).strip() or "x") for c in cells):
-                    header = bool(rows)
-                else:
-                    rows.append(cells)
-                i += 1
-            if rows:
-                trs = []
-                for ri, cells in enumerate(rows):
-                    tag = "th" if (header and ri == 0) else "td"
-                    trs.append("<tr>" + "".join(f"<{tag}>{c}</{tag}>" for c in cells) + "</tr>")
-                out.append("<table>" + "".join(trs) + "</table>")
-            continue
-        if L["q"] or plain.startswith("> "):
-            paras = []
-            while i < n and lines[i]["k"] == "line" and (lines[i]["q"] or lines[i]["plain"].lstrip().startswith("> ")):
-                c = _rich_cut(lines[i], "> ") if not lines[i]["q"] else None
-                paras.append(f"<p>{(c if c is not None else lines[i]['html']).strip()}</p>")
-                i += 1
-            out.append("<blockquote>" + "".join(paras) + "</blockquote>")
-            continue
-        # обычный абзац
-        if join_br:
-            group = [L["html"].strip()]
-            i += 1
-            while i < n and lines[i]["k"] == "line" and not lines[i]["q"] and not _rich_is_special(lines[i]):
-                group.append(lines[i]["html"].strip())
-                i += 1
-            out.append("<p>" + "<br>".join(group) + "</p>")
-        else:
-            out.append(f"<p>{L['html'].strip()}</p>")
-            i += 1
-    return "".join(out)
-
-def _rich_is_special(L: dict) -> bool:
-    p = L["plain"].lstrip()
-    return bool(p.startswith("@@") or _RICH_HEAD_RE.match(p) or p.strip() in ("---", "***", "___") or p.startswith(("- ", "* ", "|", "> ", "+++"))
-                or _RICH_OL_RE.match(p) or _PHOTO_LINE_RE.match(p.strip()))
-
-def html_to_rich(src: str, join_br: bool = False) -> str:
-    """Telegram-HTML шаблона -> HTML «богатого» сообщения.
-    Строки с префиксами становятся блоками: «# »/«## »/«### » заголовки, «- » список, «1. » нумерованный список,
-    «| а | б |» таблица (вторая строка |---|---| делает первую заголовком), «---» разделитель,
-    «> » цитата, «+++ Заголовок» ... «+++» сворачиваемый блок. Всё остальное: абзацы с тем же форматированием."""
-    p = _RichLineParser()
-    p.feed(_remap_emoji_ids(strip_nt(src or "")))
-    p.close()
-    p._flush()
-    res = _rich_render(p.lines, join_br)
-    if not res.strip():
-        raise ValueError("пустой шаблон")
-    return res
-
-_RICH_PARAMS: dict = {}
-_RICH_FAIL_NOTIFIED = 0.0
-
-def _rich_req_params() -> dict:
-    """Что умеет установленный Telethon: имена параметров для богатых сообщений (None, если не умеет)."""
-    if not _RICH_PARAMS:
-        import inspect
-        from telethon.tl import functions as tf, types as tt
-        def _find(cls):
-            try:
-                ps = [pn for pn in inspect.signature(cls.__init__).parameters if "rich" in pn.lower()]
-            except Exception:
-                ps = []
-            return ps[0] if ps else None
-        cls = getattr(tt, "InputRichMessageHTML", None)
-        first = None
-        if cls is not None:
-            try:
-                first = next(pn for pn, pp in inspect.signature(cls.__init__).parameters.items()
-                             if pn != "self" and pp.default is inspect._empty)
-            except Exception:
-                first = "html"
-        media_param = None
-        if cls is not None:
-            try:
-                media_param = next((pn for pn in inspect.signature(cls.__init__).parameters
-                                    if pn != "self" and ("media" in pn.lower() or "file" in pn.lower())), None)
-            except Exception:
-                pass
-        pcls = getattr(tt, "InputRichFilePhoto", None)
-        try:
-            pparams = [pn for pn in inspect.signature(pcls.__init__).parameters if pn != "self"] if pcls else []
-        except Exception:
-            pparams = []
-        _RICH_PARAMS.update({"send": _find(tf.messages.SendMessageRequest), "edit": _find(tf.messages.EditMessageRequest),
-                             "cls": cls, "arg": first, "media_param": media_param, "photo_cls": pcls, "photo_params": pparams})
-    return _RICH_PARAMS
-
-async def _rich_enabled(force: bool = False) -> bool:
-    if not userbot:
-        return False
-    if not force and (await _get_setting_raw("rich_posts", "0")) != "1":
-        return False
-    P = _rich_req_params()
-    return bool(P["send"] and P["cls"])
-
-async def _rich_join_br() -> bool:
-    return (await _get_setting_raw("rich_join", "p")) == "br"
-
-async def _rich_failed(label: str, err: Exception):
-    """Сообщает владельцу (не чаще раза в 10 минут), что пост ушёл обычным способом."""
-    global _RICH_FAIL_NOTIFIED
-    logging.warning(f"{label}: богатый формат не сработал ({type(err).__name__}: {err}), публикую обычным способом.")
-    if time.time() - _RICH_FAIL_NOTIFIED > 600:
-        _RICH_FAIL_NOTIFIED = time.time()
-        await _notify_owner(
-            f"⚠️ <b>Богатый формат не сработал</b> ({html.escape(label)}), пост ушёл обычным способом.\n"
-            f"<code>{html.escape(f'{type(err).__name__}: {err}'[:300])}</code>\n"
-            "Выключить богатый формат: <code>/rich off</code>"
-        )
-
-async def _slot_bytes(slot):
-    """slot: bytes | путь к файлу | функция (обычная или async), возвращающая bytes/путь. None, если фото нет."""
-    if slot is None:
-        return None
-    if callable(slot):
-        slot = slot()
-        if asyncio.iscoroutine(slot):
-            slot = await slot
-    if isinstance(slot, (bytes, bytearray)):
-        return bytes(slot)
-    if isinstance(slot, str) and os.path.exists(slot):
-        def _rd():
-            with open(slot, "rb") as f:
-                return f.read()
-        return await asyncio.to_thread(_rd)
-    return None
-
-async def _photo_bytes_by_file_id(file_id: str) -> bytes:
-    fi = await bot.get_file(file_id)
-    buf = io.BytesIO()
-    await bot.download_file(fi.file_path, destination=buf)
-    return buf.getvalue()
-
-async def _rich_build_media(rich_html: str, peer, slot=None) -> list:
-    """Фото из шаблона -> загрузка юзерботом и объекты для богатого сообщения.
-    id «slot» = фото поста (slot), остальные имена берутся из базы (/photo)."""
-    names = list(dict.fromkeys(re.findall(r"tg://photo\?id=([A-Za-z0-9_-]{1,64})", rich_html)))
-    if not names:
-        return []
-    from telethon.tl import functions as tf, types as tt
-    P = _rich_req_params()
-    if not (P.get("media_param") and P.get("photo_cls") and P.get("photo_params")):
-        raise RuntimeError("фото в богатых сообщениях недоступны в установленном Telethon (см. /richuser)")
-    out = []
-    for nm in names:
-        if nm == "slot":
-            data = await _slot_bytes(slot)
-            if not data:
-                raise RuntimeError("для места [фото] нет фотографии поста")
-        else:
-            row = await _db_one("SELECT file_id FROM rich_photos WHERE name = %s", (nm,))
-            if not row:
-                raise RuntimeError(f"фото «{nm}» не найдено, добавьте его командой /photo")
-            data = await _photo_bytes_by_file_id(row[0])
-        buf = io.BytesIO(data)
-        buf.name = f"{nm}.jpg"
-        up = await asyncio.wait_for(userbot.upload_file(buf), 60)
-        res = await asyncio.wait_for(userbot(tf.messages.UploadMediaRequest(peer=peer, media=tt.InputMediaUploadedPhoto(file=up))), 60)
-        ph = res.photo
-        iph = tt.InputPhoto(id=ph.id, access_hash=ph.access_hash, file_reference=ph.file_reference)
-        kw = {}
-        for pn in P["photo_params"]:
-            if pn == "id":
-                kw[pn] = nm
-            elif "photo" in pn.lower():
-                kw[pn] = iph
-        out.append(P["photo_cls"](**kw))
-    return out
-
-def _rich_obj(P: dict, rich_html: str, media: list):
-    kw = {P["arg"]: rich_html}
-    if media:
-        if not P.get("media_param"):
-            raise RuntimeError("у богатого сообщения нет поля для фото в установленном Telethon")
-        kw[P["media_param"]] = media
-    return P["cls"](**kw)
-
-async def _ub_send_rich_text(label: str, target_peer, rich_html: str, slot=None):
-    """Отправляет богатое сообщение юзерботом. Возвращает объект с .id. Защита от дублей при обрыве связи."""
-    import random as _rnd
-    from telethon.tl import functions as tf, types as tt
-    P = _rich_req_params()
-    if not (P["send"] and P["cls"]):
-        raise RuntimeError("установленный Telethon не умеет богатые сообщения (нужна 1.44+)")
-    peer = await asyncio.wait_for(userbot.get_input_entity(target_peer), 20)
-    obj = _rich_obj(P, rich_html, await _rich_build_media(rich_html, peer, slot))
-    try:
-        before = await asyncio.wait_for(userbot.get_messages(peer, limit=1), 20)
-        last_id = before[0].id if before else 0
-    except Exception:
-        last_id = 0
-    async def _find():
-        msgs = await asyncio.wait_for(userbot.get_messages(peer, limit=5), 20)
-        for m in msgs:
-            if getattr(m, "out", False) and m.id > last_id:
-                return m
-        return None
-    async def _go():
-        rnd = _rnd.getrandbits(63)
-        res = await userbot(tf.messages.SendMessageRequest(peer=peer, message="", random_id=rnd, **{P["send"]: obj}))
-        mid = getattr(res, "id", None)
-        for u in getattr(res, "updates", None) or []:
-            if isinstance(u, tt.UpdateMessageID) and u.random_id == rnd:
-                mid = u.id
-                break
-        if not mid:
-            for u in getattr(res, "updates", None) or []:
-                m = getattr(u, "message", None)
-                if m is not None and getattr(m, "id", None) and getattr(m, "out", True):
-                    mid = m.id
-        if not mid:
-            found = await _find()
-            mid = found.id if found else None
-        if not mid:
-            raise RuntimeError("Telegram принял сообщение, но не вернул его номер")
-        return SimpleNamespace(id=mid, rich=True)
-    return await _ub_request(label, _go, on_retry=_find)
-
-async def _ub_edit_rich_text(label: str, target_peer, message_id: int, rich_html: str, slot=None):
-    from telethon.tl import functions as tf
-    P = _rich_req_params()
-    if not (P["edit"] and P["cls"]):
-        raise RuntimeError("правка богатых сообщений недоступна в установленном Telethon")
-    peer = await asyncio.wait_for(userbot.get_input_entity(target_peer), 20)
-    obj = _rich_obj(P, rich_html, await _rich_build_media(rich_html, peer, slot))
-    return await _ub_request(
-        label,
-        lambda: userbot(tf.messages.EditMessageRequest(peer=peer, id=message_id, **{P["edit"]: obj}))
-    )
-
-async def _ub_send_text(label: str, target_peer, parsed_text: str, entities, rich_src=None, force_rich: bool = False, slot=None):
-    """rich_src: исходный HTML шаблона. Если включён /rich on (или force_rich), пост уходит богатым сообщением, при ошибке обычным."""
-    if rich_src is not None and await _rich_enabled(force_rich):
-        try:
-            return await _ub_send_rich_text(label, target_peer, html_to_rich(rich_src, await _rich_join_br()), slot)
-        except FloodWaitError:
-            raise
-        except Exception as e:
-            await _rich_failed(label, e)
-    async def _find():
-        msgs = await asyncio.wait_for(userbot.get_messages(target_peer, limit=5), 20)
-        now = datetime.now(timezone.utc)
-        for m in msgs:
-            if getattr(m, "out", False) and (m.message or "") == parsed_text and m.date and (now - m.date).total_seconds() < 300:
-                return m
-        return None
-    return await _ub_request(
-        label,
-        lambda: userbot.send_message(entity=target_peer, message=parsed_text, formatting_entities=entities, link_preview=False),
-        on_retry=_find
-    )
-
-async def _ub_send_photo(label: str, target_peer, photo, parsed_text: str, entities, rich_src=None):
-    """photo: bytes или путь к файлу. При повторе после обрыва сначала проверяет, не ушло ли фото уже.
-    rich_src: HTML шаблона. Если в нём есть фото (место [фото]) и включён /rich on, пост уходит богатым сообщением,
-    а настоящее фото ставится на место фото шаблона."""
-    if rich_src is not None and _has_photo_line(rich_src) and await _rich_enabled():
-        try:
-            return await _ub_send_rich_text(label, target_peer, html_to_rich(_slotify(rich_src), await _rich_join_br()), photo)
-        except FloodWaitError:
-            raise
-        except Exception as e:
-            await _rich_failed(label, e)
-    def _mk():
-        if isinstance(photo, (bytes, bytearray)):
-            b = io.BytesIO(bytes(photo))
-            b.name = "secret.jpg"       # без записи на диск хоста
-            return b
-        return photo
-    async def _find():
-        msgs = await asyncio.wait_for(userbot.get_messages(target_peer, limit=5), 20)
-        now = datetime.now(timezone.utc)
-        for m in msgs:
-            if getattr(m, "out", False) and getattr(m, "media", None) and (m.message or "") == parsed_text and m.date and (now - m.date).total_seconds() < 300:
-                return m
-        return None
-    return await _ub_request(
-        label,
-        lambda: userbot.send_file(entity=target_peer, file=_mk(), caption=parsed_text, formatting_entities=entities),
-        on_retry=_find
-    )
-
-async def _is_classic_photo_post(target_peer, message_id: int) -> bool:
-    """True, если пост в канале сейчас обычное фото с подписью (такой пост богатым не правится)."""
-    try:
-        m = await asyncio.wait_for(userbot.get_messages(target_peer, ids=message_id), 20)
-        return bool(m is not None and getattr(m, "photo", None))
-    except Exception:
-        return False
-
-async def _ub_edit_text(label: str, target_peer, message_id: int, parsed_text: str, entities, rich_src=None,
-                        slot=None, natural: bool = False, force_rich: bool = False):
-    """natural=True: у поста «родное» фото (секретка, мутатор, исследователь): фото из шаблона заменяется им (slot)."""
-    if rich_src is not None and await _rich_enabled(force_rich) and _rich_req_params()["edit"] \
-            and not await _is_classic_photo_post(target_peer, message_id):
-        try:
-            src = _slotify(rich_src) if natural else rich_src
-            return await _ub_edit_rich_text(label, target_peer, message_id, html_to_rich(src, await _rich_join_br()), slot)
-        except (MessageNotModifiedError, MessageIdInvalidError, MessageAuthorRequiredError, FloodWaitError):
-            raise
-        except Exception as e:
-            await _rich_failed(label, e)
-    return await _ub_request(
-        label,
-        lambda: userbot.edit_message(entity=target_peer, message=message_id, text=parsed_text, formatting_entities=entities, link_preview=False)
-    )
 
 async def userbot_keepalive_worker():
     """Раз в 45 секунд «будит» соединение юзербота. Зависшее соединение переподключается сразу,
@@ -4027,188 +2824,20 @@ async def userbot_keepalive_worker():
                 await _ub_reconnect()
         await asyncio.sleep(45)
 
-async def publish_or_update_saboteur_channel(channel_id: str, post_id: int):
-    final_text = await render_saboteur_post_text(post_id)
-    
-    def _get_post_info():
-        with get_db() as conn:
-            with conn.cursor() as cur:
-                cur.execute("SELECT id, channel_id, message_id FROM saboteur_posts WHERE id = %s", (post_id,))
-                r = cur.fetchone()
-                return {"id": r[0], "channel_id": r[1], "message_id": r[2]} if r else None
-    current_post = await asyncio.to_thread(_get_post_info)
-
-    target_peer = channel_id
-    if isinstance(target_peer, str) and (target_peer.startswith("-100") or target_peer.lstrip("-").isdigit()):
-        target_peer = int(target_peer)
-
-    def _save_mid(mid):
-        with get_db() as conn:
-            with conn.cursor() as cur:
-                cur.execute("UPDATE saboteur_posts SET message_id = %s WHERE id = %s", (mid, post_id))
-
-    if userbot:
-        parsed_text, entities = await parse_telethon_custom_emojis(userbot, final_text)
-
-        async def _send_new():
-            if _pub_paused():
-                await _pause_skip_new_post("sab", post_id, deactivate=not (current_post and current_post["message_id"]))
-                return
-            try:
-                sent_msg = await _ub_send_text(f"[Саботёр #{post_id}]", target_peer, parsed_text, entities, rich_src=final_text)
-            except Exception as e:
-                # запасной путь: обычный бот, чтобы пост не пропал (без премиум-эмодзи)
-                logging.error(f"[Саботёр #{post_id}] юзербот не смог опубликовать ({type(e).__name__}: {e}), публикую ботом.")
-                sent_b = await bot.send_message(
-                    chat_id=channel_id, text=_bot_tpl(final_text), parse_mode="HTML",
-                    link_preview_options=LinkPreviewOptions(is_disabled=True)
-                )
-                await asyncio.to_thread(_save_mid, sent_b.message_id)
-                return
-            await asyncio.to_thread(_save_mid, sent_msg.id)
-            logging.info(f"Новый пост саботера #{post_id} опубликован в канале {channel_id} (msg_id={sent_msg.id}).")
-
-        if current_post and current_post["message_id"] != 0:
-            try:
-                await _ub_edit_text(f"[Саботёр #{post_id}]", target_peer, current_post["message_id"], parsed_text, entities, rich_src=final_text)
-                logging.info(f"Пост саботера #{post_id} успешно обновлен в канале {channel_id}.")
-            except MessageNotModifiedError:
-                pass
-            except MessageIdInvalidError:
-                logging.warning(f"[Саботёр #{post_id}] пост в канале удалён вручную.")
-                if await get_active_saboteur_servers(post_id):
-                    await _send_new()
-            except MessageAuthorRequiredError:
-                # пост был отправлен ботом (запасной путь): редактируем тоже ботом
-                await bot.edit_message_text(
-                    chat_id=channel_id, message_id=current_post["message_id"], text=_bot_tpl(final_text),
-                    parse_mode="HTML", link_preview_options=LinkPreviewOptions(is_disabled=True)
-                )
-        else:
-            await _send_new()
-    else:
-        if current_post and current_post["message_id"] != 0:
-            await bot.edit_message_text(
-                chat_id=channel_id,
-                message_id=current_post["message_id"],
-                text=final_text,
-                parse_mode="HTML",
-                link_preview_options=LinkPreviewOptions(is_disabled=True)
-            )
-        else:
-            if _pub_paused():
-                await _pause_skip_new_post("sab", post_id, deactivate=True)
-                return
-            sent_b = await bot.send_message(
-                chat_id=channel_id,
-                text=final_text,
-                parse_mode="HTML",
-                link_preview_options=LinkPreviewOptions(is_disabled=True)
-            )
-            def _upd_mid_b():
-                with get_db() as conn:
-                    with conn.cursor() as cur:
-                        cur.execute("UPDATE saboteur_posts SET message_id = %s WHERE id = %s", (sent_b.message_id, post_id))
-            await asyncio.to_thread(_upd_mid_b)
-
-async def publish_saboteur_delayed(channel_id: str, post_id: int, delay: int = CHANNEL_DELAY_SECONDS):
-    await _with_due("saboteur_posts", post_id, delay, lambda: _publish_saboteur_delayed_inner(channel_id, post_id, delay))
-
-async def _publish_saboteur_delayed_inner(channel_id: str, post_id: int, delay: int = CHANNEL_DELAY_SECONDS):
-    logging.info(f"[Саботер #{post_id}] Ожидание форы {delay} сек перед публикацией...")
-    t_sleep = time.monotonic()
-    await asyncio.sleep(delay)
-    overshoot = max(0.0, time.monotonic() - t_sleep - delay)      # бот «проспал» сверх срока (бот был занят)
-    t_lock = time.monotonic()
-    async with saboteur_lock:
-        waited = time.monotonic() - t_lock                        # ждали, пока освободится очередь саботёра
-        t_pub = time.monotonic()
-        try:
-            await publish_or_update_saboteur_channel(channel_id, post_id)
-        except Exception as e:
-            logging.error(f"Ошибка отложенной публикации саботера #{post_id}: {e}", exc_info=True)
-    took = time.monotonic() - t_pub
-    late = overshoot + waited + took
-    logging.info(f"[Саботер #{post_id}] после форы прошло {late:.1f} с (проспал {overshoot:.1f}, очередь {waited:.1f}, запрос {took:.1f})")
-    if late > 90:
-        await _notify_owner(
-            f"⚠️ <b>Пост саботёра #{post_id} вышел с опозданием {int(late)} с.</b>\n"
-            f"Бот был занят: {overshoot:.0f} с, ждал очередь: {waited:.0f} с, запрос в Telegram: {took:.0f} с.\n"
-            "Если «запрос» большой, виновата связь юзербота (бот её уже сам переподключает)."
-        )
 
 # ----------------------------------------------------------------------
 # СОСТОЯНИЯ (FSM)
 # ----------------------------------------------------------------------
 class Form(StatesGroup):
-    complaint_nicknames = State()
-    complaint_place = State()
-    complaint_time = State()
-    complaint_reason = State()
-    complaint_photos = State()
-    
-    appeal_nickname = State()
-    appeal_place = State()
-    appeal_time = State()
-    appeal_reason = State()
-    appeal_photos = State()
-    
-    friends_nickname = State()
     question_content = State()
-    set_friend_nick = State()
-    
-    helper_name = State()
-    helper_age = State()
-    helper_time = State()
-    helper_why = State()
-
-    secret_name = State()
-    secret_age = State()
-    secret_vip = State()
-    secret_vip_date = State()
-    secret_vip_until = State()
-    secret_time = State()
-    secret_why = State()
 
     rating_comment = State()
 
     add_main_admin_id = State()
     del_main_admin_id = State()
 
-class SecretPublisherStates(StatesGroup):
-    waiting_for_channel = State()
-    waiting_for_mode = State()
-    waiting_for_type = State()
-    waiting_for_farm_choice = State()
-    waiting_for_photo = State()
-    waiting_for_link = State()
-    waiting_for_confirm = State()
-
-class SaboteurPublisherStates(StatesGroup):
-    waiting_for_nick = State()
-    waiting_for_method = State()
-    waiting_for_friends = State()
-    waiting_for_link = State()
-    waiting_for_confirm = State()
-    waiting_for_delay = State()
-
-class MutatorPublisherStates(StatesGroup):
-    waiting_for_link = State()
-    waiting_for_confirm = State()
-
-class ResearcherPublisherStates(StatesGroup):
-    waiting_for_link = State()
-    waiting_for_confirm = State()
-    waiting_for_delay = State()
-
-class FarmPublisherStates(StatesGroup):
-    waiting_for_nick = State()
-    waiting_for_sections = State()
-    waiting_for_friends = State()
-    waiting_for_link = State()
-    waiting_for_effects = State()
-    waiting_for_confirm = State()
-    waiting_for_delay = State()
+class RecruitStates(StatesGroup):
+    answering = State()
 
 class ShopAdminStates(StatesGroup):
     new_title = State()
@@ -4236,7 +2865,6 @@ class ShopAdminStates(StatesGroup):
 class ShopUserStates(StatesGroup):
     waiting_promo = State()
     waiting_donate = State()
-    waiting_bl_nick = State()
 
 class RecruiterStates(StatesGroup):
     add_id = State()
@@ -4246,48 +2874,16 @@ class TesterStates(StatesGroup):
     add_id = State()
     del_id = State()
 
-class SecretAdminStates(StatesGroup):
-    add_publisher_id = State()
-    del_publisher_id = State()
-    add_type_name = State()
-    add_type_declined = State()
-    add_special_type_name = State()
-    set_timer = State()
-    template_active = State()
-    template_farm = State()
-    template_expired = State()
-    template_saboteur_active = State()
-    template_saboteur_item = State()
-    template_saboteur_closed = State()
-    template_farm_live_active = State()
-    template_farm_live_item = State()
-    template_farm_live_item_fx = State()
-    template_farm_live_closed = State()
-    template_mutator_active = State()
-    template_mutator_expired = State()
-    template_researcher_active = State()
-    template_researcher_expired = State()
-    prelink_add = State()
-    call_command = State()
-    test_channel = State()
-    prelink_duration = State()
-    test_tmpl_active = State()
-    test_tmpl_expired = State()
-
 # ----------------------------------------------------------------------
 # КЛАВИАТУРЫ
 # ----------------------------------------------------------------------
-BTN_COMPLAINT = "🚨 Жалоба на игрока"
-BTN_APPEAL = "😡 Обжалование бана"
-BTN_FRIENDS = "👯‍♀️ Добавление в друзья (VIP)"
 BTN_QUESTION = "❓ Задать вопрос"
-BTN_HELPER_APPLY = "📝 Подать заявку на хелпера"
-BTN_SECRET_APPLY = "🔍 Набор в искатели секреток"
+BTN_ACTOR_APPLY = "🎭 Набор: актёр"
+BTN_OPERATOR_APPLY = "🎥 Набор: оператор"
+BTN_HOST_APPLY = "🎤 Набор: проводящий"
 BTN_ADMIN_PANEL = "⚙ Админ-панель"
 BTN_REFRESH = "🔄 Перезагрузить меню"
-BTN_SECRETS = "🔮 Секретки"
 BTN_SHOP = "💎 Платные услуги"
-BTN_REF = "👥 Пригласить друзей"
 
 def btn_texts(btn: str) -> list:
     """Текст кнопки меню: с эмодзи и без (когда эмодзи вынесен в иконку кнопки)."""
@@ -4298,16 +2894,12 @@ def btn_texts(btn: str) -> list:
 
 async def main_keyboard(user_id: int):
     keyboard = [
-        [KB(text=BTN_COMPLAINT), KB(text=BTN_APPEAL)],
-        [KB(text=BTN_FRIENDS), KB(text=BTN_QUESTION)],
-        [KB(text=BTN_HELPER_APPLY), KB(text=BTN_SECRET_APPLY)]
+        [KB(text=BTN_QUESTION)],
+        [KB(text=BTN_ACTOR_APPLY), KB(text=BTN_OPERATOR_APPLY)],
+        [KB(text=BTN_HOST_APPLY)],
+        [KB(text=BTN_SHOP)],
+        [KB(text=BTN_REFRESH)],
     ]
-    
-    if await is_secret_publisher(user_id):
-        keyboard.append([KB(text=BTN_SECRETS)])
-
-    keyboard.append([KB(text=BTN_SHOP), KB(text=BTN_REF)] if _REF_CFG["ref"] else [KB(text=BTN_SHOP)])
-    keyboard.append([KB(text=BTN_REFRESH)])
 
     if await is_main_admin(user_id):
         keyboard.append([KB(text=BTN_ADMIN_PANEL)])
@@ -4317,21 +2909,15 @@ async def main_keyboard(user_id: int):
 async def admin_panel_kb():
     return InlineKeyboardMarkup(inline_keyboard=[
         [IB(text="📊 Статистика", callback_data="adm_stats"),
-         IB(text="🔮 Секретки", callback_data="adm_secret_panel")],
-        [IB(text="📋 Норматив секреток", callback_data="adm_norm"),
          IB(text="👥 Доступ", callback_data="adm_access")],
-        [IB(text="💎 Платное и рефералка", callback_data="adm_pay"),
+        [IB(text="💎 Платные услуги", callback_data="adm_pay"),
          IB(text="⚙️ Система", callback_data="adm_system")],
     ])
 
 def access_kb():
     return InlineKeyboardMarkup(inline_keyboard=[
-        [IB(text="👥 Публикаторы секреток", callback_data="sec_manage_pubs")],
-        [IB(text="🔔 Предссылки и личные пинги", callback_data="adm_sec_people")],
-        [IB(text="📝 Наборы и друзья", callback_data="adm_recruit")],
+        [IB(text="📝 Наборы", callback_data="adm_recruit")],
         [IB(text="🎯 Ответственные по наборам", callback_data="rec_manage")],
-        [IB(text="👁 Наблюдатели норматива", callback_data="nrmo")],
-        [IB(text="🏖 Отгулы от норматива", callback_data="nrme")],
         [IB(text="🧪 Тестеры", callback_data="tst_manage")],
         [IB(text="👑 Главные админы", callback_data="manage_main_admins")],
         [IB(text="🚫 Внести игрока в ЧС", callback_data="bl_add")],
@@ -4341,25 +2927,19 @@ def access_kb():
 def pay_kb():
     return InlineKeyboardMarkup(inline_keyboard=[
         [IB(text="💎 Платные услуги (Stars)", callback_data="shopa_menu")],
-        [IB(text="👥 Рефералка", callback_data="refa_menu")],
         [IB(text="🔙 Назад", callback_data="back_to_adm")],
     ])
 
 async def recruit_kb():
-    f_active = await get_setting("friend_active", "false")
-    h_active = await get_setting("helper_recruitment", "true")
-    s_active = await get_setting("secret_recruitment", "true")
     def _st(v):
-        return ("🟢", "Вкл") if v == "true" else ("🔴", "Выкл")
-    (fc, fw), (hc, hw), (sc, sw) = _st(f_active), _st(h_active), _st(s_active)
-    # кружок стоит первым: в таком случае он становится тгп-иконкой кнопки
-    return InlineKeyboardMarkup(inline_keyboard=[
-        [IB(text=f"{fc} Добавление в друзья: {fw}", callback_data="toggle_friend")],
-        [IB(text=f"{hc} Набор в хелперы: {hw}", callback_data="toggle_helper")],
-        [IB(text=f"{sc} Искатели секреток: {sw}", callback_data="toggle_secret")],
-        [IB(text="✏ Ник для друзей", callback_data="change_friend_nick")],
-        [IB(text="🔙 Назад", callback_data="adm_access")],
-    ])
+        return ("🟢", "открыт") if v == "true" else ("🔴", "закрыт")
+    rows = []
+    for kind, (setting, title, _go) in RECRUIT_KINDS.items():
+        ic, word = _st(await get_setting(setting, "false"))
+        # кружок стоит первым: в таком случае он становится тгп-иконкой кнопки
+        rows.append([IB(text=f"{ic} {title}: {word}", callback_data=f"toggle_recruit_{kind}")])
+    rows.append([IB(text="🔙 Назад", callback_data="adm_access")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
 
 async def system_kb():
     maint_icon, maint_word = ("🔴", "ВКЛЮЧЁН") if MAINTENANCE_ON else ("🟢", "Выкл")
@@ -4369,73 +2949,19 @@ async def system_kb():
         [IB(text=f"{'🟢' if ds_on else '🔴'} Ежедневная сводка: {'Вкл' if ds_on else 'Выкл'}", callback_data="toggle_daily_summary"),
          IB(text="📨 Сводка сейчас", callback_data="daily_summary_now")],
         [IB(text="👋 Приветствие бота", callback_data="adm_welcome")],
-        [IB(text="🧪 Тест (владелец)", callback_data="adm_test")],
         [IB(text="🔙 Назад", callback_data="back_to_adm")]
     ])
 
-def secret_admin_kb():
-    return InlineKeyboardMarkup(inline_keyboard=[
-        [IB(text="▶️ Возобновить публикацию" if PUBLISH_PAUSED else "⏸ Остановить публикацию", callback_data="toggle_publish_pause")],
-        [IB(text="📝 Шаблоны постов", callback_data="sec_templates")],
-        [IB(text="🧩 Типы секреток", callback_data="adm_sec_types")],
-        [IB(text="🛑 Закрыть чужие посты", callback_data="sec_close_menu")],
-        [IB(text="⏱ Таймер", callback_data="sec_set_timer")],
-        [IB(text="🔙 Назад в админку", callback_data="back_to_adm")]
-    ])
 
-async def sec_people_kb():
-    calldm = (await get_setting("call_dm", "false")) == "true"
-    return InlineKeyboardMarkup(inline_keyboard=[
-        [IB(text="🔔 Предссылки", callback_data="sec_prelinks")],
-        [IB(text=f"{'🟢' if calldm else '🔴'} Личные пинги стаффу: {'Вкл' if calldm else 'Выкл'}", callback_data="sec_toggle_calldm")],
-        [IB(text="📣 Команда для бота-зазывалы", callback_data="sec_call_cmd")],
-        [IB(text="🔙 Назад", callback_data="adm_access")]
-    ])
-
-SEC_TYPES_KB = InlineKeyboardMarkup(inline_keyboard=[
-    [IB(text="➕ Добавить обычный тип", callback_data="sec_add_type"),
-     IB(text="🗑 Удалить обычный тип", callback_data="sec_del_type")],
-    [IB(text="➕ Добавить особый тип", callback_data="sec_add_spec_type"),
-     IB(text="🗑 Удалить особый тип", callback_data="sec_del_spec_type")],
-    [IB(text="🔙 Назад", callback_data="adm_secret_panel")]
-])
-
-def publisher_my_kb():
-    return InlineKeyboardMarkup(inline_keyboard=[
-        [IB(text="📋 Мои секретки", callback_data="pub_my_posts")],
-        [IB(text="📋 Мои сервера саботера", callback_data="pub_my_saboteurs")],
-        [IB(text="📋 Мои сервера фарма", callback_data="pub_my_farms")],
-        [IB(text="📋 Мои бейджи мутатора", callback_data="pub_my_mutators")],
-        [IB(text="📋 Мои бейджи исследователя", callback_data="pub_my_researchers")],
-        [IB(text="🔙 Назад", callback_data="pub_menu_back")],
-    ])
-
-
-def publisher_menu_kb():
-    return InlineKeyboardMarkup(inline_keyboard=[
-        [IB(text="📥 Отправить секретку", callback_data="pub_send_secret")],
-        [IB(text="🕵️ Поиск саботера", callback_data="pub_send_saboteur")],
-        [IB(text="🌾 Фарм сервер", callback_data="pub_send_farm")],
-        [IB(text="🧬 Бейдж мутатор", callback_data="pub_send_mutator")],
-        [IB(text="🔍 Бейдж исследователь", callback_data="pub_send_researcher")],
-        [IB(text="📋 Мои сервера", callback_data="pub_my_menu")],
-        [IB(text="🚫 Внести игрока в ЧС", callback_data="bl_add")],
-        [IB(text="📢 Привязать канал", callback_data="pub_bind_channel")]
-    ])
-
-def take_ticket_kb(ticket_id: int, nopost: bool = False):
+def take_ticket_kb(ticket_id: int):
     rows = [[
         IB(text="🟢 Начать работу", style="success", callback_data=f"take_{ticket_id}"),
         IB(text="🔴 Отклонить тикет", style="danger", callback_data=f"reject_{ticket_id}")
     ]]
-    if nopost:
-        rows.append([IB(text="🟡 Нет такого поста", callback_data=f"nopost_{ticket_id}")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
-def close_ticket_kb(ticket_id: int, admin_id: int, nopost: bool = False):
+def close_ticket_kb(ticket_id: int, admin_id: int):
     rows = [[IB(text="🔒 Закрыть тикет", callback_data=f"close_{ticket_id}_{admin_id}")]]
-    if nopost:
-        rows.append([IB(text="🟡 Нет такого поста", callback_data=f"nopost_{ticket_id}")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 async def _ticket_nopost(ticket_id: int) -> bool:
@@ -4464,100 +2990,9 @@ def rating_kb(ticket_id: int):
         IB(text="⭐ 5", callback_data=f"rate_{ticket_id}_5"),
     ]])
 
-def helper_decision_kb(user_id: int):
-    return InlineKeyboardMarkup(inline_keyboard=[[
-        IB(text="🟢 Принять", callback_data=f"helper_accept_{user_id}"),
-        IB(text="🔴 Отклонить", callback_data=f"helper_reject_{user_id}")
-    ]])
-
-def secret_decision_kb(user_id: int):
-    return InlineKeyboardMarkup(inline_keyboard=[[
-        IB(text="🟢 Принять", callback_data=f"secret_accept_{user_id}"),
-        IB(text="🔴 Отклонить", callback_data=f"secret_reject_{user_id}")
-    ]])
-
-def skip_photo_kb(target: str):
-    return InlineKeyboardMarkup(inline_keyboard=[[
-        IB(text="⏩ Пропустить прикрепление фото", callback_data=f"skip_photo_{target}")
-    ]])
 
 SITE_URL = (os.getenv("SITE_URL") or "https://towerofsecrets.run.place").rstrip("/")
 
-# Правила по типам серверов (то же, что на странице сайта /rules)
-RULES_BY_TYPE = {
-    "secret": (
-        ["Не ускорять",
-         "Выйти с сервера после получения эффекта",
-         "Не покупать негативные мутаторы",
-         "Не подниматься выше уровня над секреткой и не идти к воротам ускорения"],
-        "Фарм-секретка: не ускорять; выйти с сервера после получения монеток (можно перезайти, но выйти нужно); не покупать негативные мутаторы."
-    ),
-    "saboteur": (
-        ["Снять все эффекты (сияние, нимбы, черепок, призрак, лапки, сердечки; эффекты без следов можно)",
-         "Не стоять в АФК больше 2 раундов",
-         "Не подниматься выше ворот",
-         "Не трогать рычаги, этим занимаются админы",
-         "Вход с карминовым и фиолетовым нимбом запрещён",
-         "Покупать при саботёре щит и прочее (плохие мутаторы нельзя)",
-         "Не играть в мини-игры, пока не прошли башню",
-         "Ускорение башни с саботёром или секреткой запрещено",
-         "Всегда ускорять башню из 4 уровней, не ждать других"],
-        ""
-    ),
-    "farm": (
-        ["Снять все эффекты (сияние, нимбы, черепок, призрак, лапки, сердечки; эффекты без следов можно)",
-         "Не стоять в АФК больше 2 раундов",
-         "Ускорять не раньше чем через 3 минуты от начала раунда",
-         "Не покупать негативные мутаторы",
-         "По возможности покупать положительные мутаторы"],
-        ""
-    ),
-    "researcher": (
-        ["Проходить башню",
-         "Не стоять в АФК",
-         "После получения бейджа сразу выйти",
-         "Не покупать негативные мутаторы"],
-        ""
-    ),
-    "mutator": (
-        ["Не проходить башню",
-         "Не стоять в АФК",
-         "После получения бейджа сразу выйти"],
-        ""
-    ),
-}
-
-def _rules_hint(key: str, kind: str) -> str:
-    """Свёрнутая цитата с правилами выбранного типа сервера (для жалобы или обжалования)."""
-    sec = RULES_BY_TYPE.get(key)
-    if not sec:
-        return ""
-    rules, extra = sec
-    body = "\n".join(f"{i}. {html.escape(r)}" for i, r in enumerate(rules, 1))
-    if extra:
-        body += "\n\n" + html.escape(extra)
-    head = ("Проверьте, что нарушение есть в правилах этого типа:" if kind == "complaint"
-            else "Правила этого типа, по ним обычно выдают бан:")
-    return (f"\n\n📜 <b>{head}</b>\n<blockquote expandable>{body}</blockquote>\n"
-            f'<a href="{SITE_URL}/rules#{key}">Полные правила на сайте</a>')
-
-def complaint_servers_kb():
-    return InlineKeyboardMarkup(inline_keyboard=[
-        [IB(text="🌐 Сервер с секреткой", callback_data="cmp_srv_secret")],
-        [IB(text="🕵 Поиск саботера", callback_data="cmp_srv_saboteur")],
-        [IB(text="🌾 Фарм сервер", callback_data="cmp_srv_farm")],
-        [IB(text="🔎 Бейдж исследователь", callback_data="cmp_srv_researcher")],
-        [IB(text="🧬 Бейдж мутатор", callback_data="cmp_srv_mutator")]
-    ])
-
-def appeal_servers_kb():
-    return InlineKeyboardMarkup(inline_keyboard=[
-        [IB(text="🌐 Сервер с секреткой", callback_data="app_srv_secret")],
-        [IB(text="🕵️ Поиск саботера", callback_data="app_srv_saboteur")],
-        [IB(text="🌾 Фарм сервер", callback_data="app_srv_farm")],
-        [IB(text="🔎 Бейдж исследователь", callback_data="app_srv_researcher")],
-        [IB(text="🧬 Бейдж мутатор", callback_data="app_srv_mutator")]
-    ])
 
 # ----------------------------------------------------------------------
 # ОТПРАВКА БИЛЕТА С МЕДИА (В ТЕМУ ПОДДЕРЖКИ)
@@ -4566,10 +3001,7 @@ async def dispatch_ticket_to_admin(user_id: int, user, category: str, text: str,
     user_mention = get_user_mention(user)
 
     cat_titles = {
-        "complaint": "🚨 #Жалоба",
-        "appeal": "😡 #Обжалование",
         "question": "❓ #Вопрос",
-        "friends": "👯‍♀️ #Друзья"
     }
     title = cat_titles.get(category, "📩 #Заявка")
     
@@ -4582,29 +3014,9 @@ async def dispatch_ticket_to_admin(user_id: int, user, category: str, text: str,
         joined = "\n".join(lines)
         notes_header = f"📌 <b>Постоянные заметки:</b>\n{joined}\n━━━━━━━━━━━━━━━━━━━━\n"
 
-    rep_line, targets = "", []
-    if category == "complaint":
-        try:
-            targets = _complaint_targets(text)
-            rep_line = await _complaint_history_line(targets)
-        except Exception as e:
-            logging.warning(f"Не удалось проверить повторные жалобы: {e}")
-            rep_line, targets = "", []
-
     ticket_id = await create_ticket(user_id, category, "")
-    nopost = bool(post_info and post_info.get("nopost"))
-    take_kb = take_ticket_kb(ticket_id, nopost=nopost)
-    if nopost:
-        try:
-            await _db_exec("UPDATE tickets SET nopost = TRUE WHERE ticket_id = %s", (ticket_id,))
-        except Exception as e:
-            logging.warning(f"Тикет #{ticket_id}: не записан признак «поста нет»: {e}")
-    if targets:
-        try:
-            await _record_complaint_targets(ticket_id, user_id, targets)
-        except Exception as e:
-            logging.warning(f"Тикет #{ticket_id}: не удалось записать нарушителей жалобы: {e}")
-    admin_card_text = f"{notes_header}{title} | <b>Заявка №{ticket_id}</b>\n👤 От: {user_mention} | ID: <code>{user_id}</code>\n\n{rep_line}{text}"
+    take_kb = take_ticket_kb(ticket_id)
+    admin_card_text = f"{notes_header}{title} | <b>Заявка №{ticket_id}</b>\n👤 От: {user_mention} | ID: <code>{user_id}</code>\n\n{text}"
 
     def _save_card_txt():
         with get_db() as conn:
@@ -4706,18 +3118,6 @@ async def dispatch_ticket_to_admin(user_id: int, user, category: str, text: str,
     except Exception as e:
         logging.error(f"Тикет #{ticket_id}: не удалось сохранить ссылку на карточку: {e}")
 
-    ping_uid = (post_info or {}).get("ping")
-    if ping_uid and int(ping_uid) != int(user_id) and not TEST_MODE_ON:
-        try:   # публикатор найденного поста: отмечаем, чтобы было видно, чья это жалоба или обжалование
-            kind_txt = "жалоба" if category == "complaint" else "обжалование"
-            await bot.send_message(
-                ADMIN_CHAT_ID,
-                f"🔔 {await _mention_html(int(ping_uid))}, на ваш пост поступило: <b>{kind_txt}</b> №{ticket_id}. "
-                f'<a href="{_ticket_url(_link_msg)}">Открыть заявку</a>',
-                message_thread_id=TOPIC_SUPPORT_ID, parse_mode="HTML", link_preview_options=LinkPreviewOptions(is_disabled=True))
-        except Exception as e:
-            logging.warning(f"Тикет #{ticket_id}: не удалось отметить публикатора: {e}")
-
     return ticket_id
 
 # ----------------------------------------------------------------------
@@ -4730,9 +3130,6 @@ async def start_cmd(message: Message, state: FSMContext, command: CommandObject)
     if payload.lower().startswith("login_"):
         await _web_login_prompt(message, payload[6:])
         return
-    # реферальная ссылка t.me/бот?start=ref_ID: записываем до проверки подписки
-    if payload.lower().startswith("ref_"):
-        await _ref_register(message.from_user.id, payload[4:])
     # ссылка с сайта t.me/бот?start=go_question: запоминаем, куда человек шёл, до проверки подписки
     go_key = _go_key(payload)
     if go_key:
@@ -4758,13 +3155,13 @@ async def start_cmd(message: Message, state: FSMContext, command: CommandObject)
 # а после «Я подписался» сам запускает ту же анкету (раздел запоминается на час).
 _GO_TITLES = {
     "shop": "Платные услуги",
-    "helper": "Заявка в хелперы",
-    "seeker": "Заявка в искатели секреток",
-    "complaint": "Жалоба на игрока",
-    "appeal": "Обжалование бана",
+    "actor": "Набор: актёр",
+    "operator": "Набор: оператор",
+    "host": "Набор: проводящий",
     "question": "Вопрос поддержке",
-    "notify_helpers": "Уведомление о наборе в хелперы",
-    "notify_seekers": "Уведомление о наборе в искатели секреток",
+    "notify_actors": "Уведомление о наборе актёров",
+    "notify_operators": "Уведомление о наборе операторов",
+    "notify_hosts": "Уведомление о наборе проводящих",
 }
 _GO_PENDING: Dict[int, tuple] = {}
 _GO_TTL = 3600
@@ -4786,10 +3183,9 @@ def _go_remember(uid: int, key: str):
 def _go_starter(key: str):
     # функции анкет определены ниже по файлу, поэтому берём их в момент вызова
     return {
-        "helper": start_helper_apply,
-        "seeker": start_secret_apply,
-        "complaint": start_complaint,
-        "appeal": start_appeal,
+        "actor": start_actor_apply,
+        "operator": start_operator_apply,
+        "host": start_host_apply,
         "question": start_question,
     }.get(key)
 
@@ -4825,10 +3221,10 @@ async def _go_run(message: Message, state: FSMContext, key: str):
         return
     if key in RECRUIT_NOTIFY_KEYS:
         kind = RECRUIT_NOTIFY_KEYS[key]
-        if await get_setting(RECRUIT_KINDS[kind][0], "true") == "true":
+        if await get_setting(RECRUIT_KINDS[kind][0], "false") == "true":
             # набор уже открыт: подписка не нужна, сразу ведём в анкету
             await message.answer("🟢 Набор уже открыт, вот анкета.")
-            await (start_helper_apply if kind == "helper" else start_secret_apply)(message, state)
+            await _RECRUIT_STARTERS[kind](message, state)
             return
         await recruit_sub_set(uid, kind, True)
         await message.answer(
@@ -5078,8 +3474,8 @@ async def back_to_admin_panel(call: CallbackQuery):
 async def adm_recruit_screen(call: CallbackQuery):
     if not await is_main_admin(call.from_user.id): return
     await call.message.edit_text(
-        "📝 <b>Наборы и друзья</b>\n\nВключайте и выключайте приём заявок. 🟢 открыт, 🔴 закрыт.\n"
-        f"🔔 Ждут открытия: хелперы {await recruit_sub_count('helper')}, искатели {await recruit_sub_count('secret')}. "
+        "📝 <b>Наборы</b>\n\nВключайте и выключайте приём заявок. 🟢 открыт, 🔴 закрыт.\n"
+        f"🔔 Ждут открытия: актёры {await recruit_sub_count('actor')}, операторы {await recruit_sub_count('operator')}, проводящие {await recruit_sub_count('host')}. "
         "Когда включите набор, им уйдёт разовое уведомление.",
         reply_markup=await recruit_kb(), parse_mode="HTML"
     )
@@ -5181,356 +3577,10 @@ async def process_del_main_admin(message: Message, state: FSMContext):
     except ValueError:
         await message.answer(f"{ICON_CROSS} " + USER_NOT_FOUND_TEXT, parse_mode="HTML")
 
-async def run_selfcheck() -> str:
-    """Мини-тест систем бота. Каждая проверка независима: сбой одной не мешает остальным."""
-    results = []   # (иконка, текст)
-    def ok(t): results.append(("✅", t))
-    def warn(t): results.append(("⚠️", t))
-    def bad(t): results.append(("❌", t))
-
-    # 1. База данных
-    try:
-        t0 = time.time()
-        def _db():
-            with get_db() as conn:
-                with conn.cursor() as cur:
-                    cur.execute("SELECT 1")
-                    for tbl in ("tickets", "secret_posts", "saboteur_posts", "farm_posts", "mutator_badges", "prelink_users", "settings"):
-                        cur.execute(f"SELECT 1 FROM {tbl} LIMIT 1")
-        await asyncio.to_thread(_db)
-        ok(f"База данных отвечает ({int((time.time() - t0) * 1000)} мс), ключевые таблицы на месте")
-    except Exception as e:
-        bad(f"База данных: {html.escape(str(e))[:150]}")
-
-    # 2. Бот и админ-группа
-    try:
-        me = await bot.get_me()
-        ok(f"Бот на связи: @{me.username}")
-        try:
-            m = await bot.get_chat_member(ADMIN_CHAT_ID, bot.id)
-            if m.status in ("administrator", "creator"):
-                ok("Бот — админ в группе админов")
-            else:
-                bad(f"Бот не админ в группе админов (статус: {m.status})")
-        except Exception as e:
-            bad(f"Группа админов недоступна: {html.escape(str(e))[:150]}")
-    except Exception as e:
-        bad(f"Бот: {html.escape(str(e))[:150]}")
-
-    # 3. Юзербот
-    ub_ok = False
-    if not userbot:
-        bad("Юзербот не настроен (нет USER_SESSION_STRING / TELEGRAM_API_ID / TELEGRAM_API_HASH): фарм и публикации через Premium не заработают")
-    else:
-        try:
-            if not userbot.is_connected():
-                await userbot.connect()
-            if await userbot.is_user_authorized():
-                u = await userbot.get_me()
-                ub_ok = True
-                ok(f"Юзербот авторизован: {html.escape(u.first_name or '')} (@{u.username or '—'})")
-                if not getattr(u, "premium", False):
-                    warn("У аккаунта юзербота нет Premium: кастомные эмодзи могут не отображаться")
-            else:
-                bad("Сессия юзербота недействительна, нужна новая строка сессии")
-        except Exception as e:
-            bad(f"Юзербот: {html.escape(str(e))[:150]}")
-
-    # 4. Тест-канал
-    if not TEST_CHANNEL_ID:
-        bad("Тест-канал не задан")
-    else:
-        try:
-            bm = await bot.get_chat_member(int(TEST_CHANNEL_ID), bot.id)
-            if bm.status == "creator" or (bm.status == "administrator" and getattr(bm, "can_post_messages", True)):
-                ok("Бот — админ тест-канала с правом публикации")
-            else:
-                bad(f"У бота нет права публиковать в тест-канале (статус: {bm.status})")
-        except Exception as e:
-            bad(f"Тест-канал (бот): {html.escape(str(e))[:150]}")
-        if ub_ok:
-            try:
-                perms = await userbot.get_permissions(int(TEST_CHANNEL_ID), "me")
-                if getattr(perms, "is_creator", False) or (perms.is_admin and getattr(perms, "post_messages", True)):
-                    ok("Юзербот может публиковать в тест-канале")
-                else:
-                    bad("Юзербот не может публиковать в тест-канале (нужен админ с правом публикации)")
-            except Exception as e:
-                bad(f"Тест-канал (юзербот): {html.escape(str(e))[:150]}")
-
-    # 5. Файлы
-    for fn in ("mutator.jpg", RESEARCHER_PHOTO, PHOTO_FILENAME):
-        if os.path.exists(fn):
-            ok(f"Файл {fn} найден ({os.path.getsize(fn) // 1024} КБ)")
-        else:
-            warn(f"Файл {fn} не найден рядом с ботом")
-
-    # 6. Шаблоны
-    try:
-        checks = [
-            ("template_active", "Обычный активный пост", ["[Ссылка]"], 1024),
-            ("template_farm", "Фарм-секретка", ["[Ссылка]"], 1024),
-            ("template_expired", "Истекший пост", [], 1024),
-            ("template_saboteur_active", "Саботёр: активный пост", ["[Список_Серверов]"], 4096),
-            ("template_saboteur_item", "Саботёр: блок сервера", [], 4096),
-            ("template_saboteur_closed", "Саботёр: закрытый пост", [], 4096),
-            ("template_farm_live_active", "Фарм: активный пост", ["[Список_Серверов]"], 4096),
-            ("template_farm_live_item", "Фарм: блок сервера", [], 4096),
-            ("template_farm_live_item_fx", "Фарм: блок сервера (с эффектами)", [], 4096),
-            ("template_farm_live_closed", "Фарм: закрытый пост", [], 4096),
-            ("template_mutator_active", "Мутатор: активный пост", ["[Ссылка]"], 1024),
-            ("template_mutator_expired", "Мутатор: истекший пост", [], 1024),
-            ("template_researcher_active", "Исследователь: активный пост", ["[Ссылка]"], 1024),
-            ("template_researcher_expired", "Исследователь: закрытый пост", [], 1024),
-        ]
-        problems = []
-        for key, title, req, limit in checks:
-            val = strip_nt(await get_setting(key, ""))
-            if not val.strip():
-                problems.append(f"{title}: пустой")
-                continue
-            for tag in req:
-                if tag not in val:
-                    problems.append(f"{title}: нет тега {tag}")
-            if limit == 1024 and userbot:
-                limit = 2048   # подпись к фото у Premium-аккаунта юзербота
-            vis = html_visible_len(val)   # видимые символы, без тегов и ID эмодзи
-            if vis > limit - 100:
-                problems.append(f"{title}: длинный ({vis} симв., лимит {limit})")
-        if problems:
-            warn("Шаблоны: " + "; ".join(problems))
-        else:
-            ok(f"Все {len(checks)} шаблонов заполнены, обязательные теги на месте, длина в пределах")
-    except Exception as e:
-        bad(f"Шаблоны: {html.escape(str(e))[:150]}")
-
-    # 7. Фоновые воркеры
-    try:
-        alive = {t.get_coro().__name__ for t in asyncio.all_tasks() if not t.done() and hasattr(t.get_coro(), "__name__")}
-        need = {"secret_timer_worker": "таймер секреток", "mutator_timer_worker": "таймер мутатора",
-                "reminder_worker": "напоминания", "prelink_expiry_worker": "срок предссылок",
-                "userbot_watchdog_worker": "сторож юзербота", "promo_hold_worker": "закрепление промокодов",
-                "health_watchdog_worker": "сторож здоровья бота",
-                "prelink_renew_reminder_worker": "напоминания о продлении",
-                "referral_worker": "рефералка", "userbot_keepalive_worker": "keepalive юзербота"}
-        missing = [name for fn, name in need.items() if fn not in alive]
-        if missing:
-            bad("Не работают фоновые процессы: " + ", ".join(missing))
-        else:
-            ok("Фоновые процессы работают (таймеры, напоминания, предссылки)")
-    except Exception as e:
-        warn(f"Не удалось проверить фоновые процессы: {html.escape(str(e))[:100]}")
-
-    # 8. Roblox API
-    try:
-        st, _n, _info = await lookup_roblox("Roblox")
-        if st == "ok":
-            ok("Roblox API отвечает (проверка ников работает)")
-        else:
-            warn("Roblox API сейчас не отвечает: ники будут приниматься без проверки")
-    except Exception as e:
-        warn(f"Roblox API: {html.escape(str(e))[:100]}")
-
-    # 9. Стафф и предссылки
-    try:
-        staff = await get_staff_ids()
-        pre = await get_prelink_user_ids()
-        ok(f"Стаффа в группе для созыва: {len(staff)}; пользователей с предссылками: {len(pre)}")
-    except Exception as e:
-        warn(f"Стафф/предссылки: {html.escape(str(e))[:100]}")
-
-    # 10. Тгп-эмодзи
-    off = [n for n, flag in (("в текстах", TEXT_EMOJI_ON), ("на кнопках", BUTTON_ICONS_ON)) if not flag]
-    if off:
-        warn("Тгп-эмодзи отключены " + " и ".join(off) + " (Telegram не принял их, подробности в логах; нужен Premium у владельца бота)")
-    else:
-        ok("Тгп-эмодзи включены: в текстах и на кнопках")
-
-    n_bad = sum(1 for i, _ in results if i == "❌")
-    n_warn = sum(1 for i, _ in results if i == "⚠️")
-    head = "🧪 <b>Самопроверка систем при включении тест-режима</b>\n\n"
-    body = "\n".join(f"{i} {t}" for i, t in results)
-    if n_bad:
-        tail = f"\n\n🚨 <b>Критичных проблем: {n_bad}</b>" + (f", предупреждений: {n_warn}" if n_warn else "") + ". Лучше исправить до тестирования."
-    elif n_warn:
-        tail = f"\n\n⚠️ Предупреждений: {n_warn}. Тестировать можно."
-    else:
-        tail = "\n\n🟢 Всё в порядке, можно тестировать."
-    return head + body + tail
-
-async def build_test_summary(started_at) -> str:
-    """Итоги тест-режима: что опубликовано в тест-канале, что истекло, какие были ошибки."""
-    ch = TEST_CHANNEL_ID
-    def _q():
-        with get_db() as conn:
-            with conn.cursor() as cur:
-                cur.execute("SELECT secret_type, is_expired FROM secret_posts WHERE channel_id = %s AND created_at >= %s", (ch, started_at))
-                sec = cur.fetchall()
-                cur.execute("""
-                    SELECT COUNT(*), COALESCE(SUM(CASE WHEN s.is_active THEN 1 ELSE 0 END), 0)
-                    FROM saboteur_servers s JOIN saboteur_posts p ON s.post_id = p.id
-                    WHERE p.channel_id = %s AND s.created_at >= %s
-                """, (ch, started_at))
-                sab = cur.fetchone()
-                cur.execute("SELECT COUNT(*) FROM saboteur_posts WHERE channel_id = %s AND created_at >= %s", (ch, started_at))
-                sab_posts = cur.fetchone()[0]
-                cur.execute("""
-                    SELECT COUNT(*), COALESCE(SUM(CASE WHEN s.is_active THEN 1 ELSE 0 END), 0)
-                    FROM farm_servers s JOIN farm_posts p ON s.post_id = p.id
-                    WHERE p.channel_id = %s AND s.created_at >= %s
-                """, (ch, started_at))
-                farm = cur.fetchone()
-                cur.execute("SELECT COUNT(*) FROM farm_posts WHERE channel_id = %s AND created_at >= %s", (ch, started_at))
-                farm_posts = cur.fetchone()[0]
-                cur.execute("SELECT COUNT(*), COALESCE(SUM(CASE WHEN is_expired THEN 1 ELSE 0 END), 0) FROM mutator_badges WHERE channel_id = %s AND created_at >= %s", (ch, started_at))
-                mut = cur.fetchone()
-                cur.execute("SELECT COUNT(*), COALESCE(SUM(CASE WHEN is_closed THEN 1 ELSE 0 END), 0) FROM researcher_badges WHERE channel_id = %s AND created_at >= %s", (ch, started_at))
-                res = cur.fetchone()
-                return sec, sab, sab_posts, farm, farm_posts, mut, res
-    try:
-        sec, sab, sab_posts, farm, farm_posts, mut, res = await asyncio.to_thread(_q)
-    except Exception as e:
-        return f"🧪 <b>Сводка теста</b>\n\nНе удалось собрать данные: {html.escape(str(e))}"
-
-    now = datetime.now(timezone.utc)
-    dur = int((now - started_at).total_seconds())
-    dur_s = f"{dur // 3600} ч. {(dur % 3600) // 60} мин." if dur >= 3600 else f"{dur // 60} мин. {dur % 60} сек."
-
-    sec_exp = sum(1 for _, e in sec if e)
-    types = {}
-    for t, _e in sec:
-        types[t] = types.get(t, 0) + 1
-    types_s = ", ".join(f"{html.escape(str(t))}: {n}" for t, n in types.items()) or "—"
-
-    errs = list(test_error_collector.records)
-    lines = [
-        "🧪 <b>Сводка тест-режима</b>",
-        f"⏱ Длительность: <b>{dur_s}</b>",
-        "",
-        f"🔮 Секретки: <b>{len(sec)}</b> (истекло: {sec_exp}, ещё активны: {len(sec) - sec_exp})",
-        f"   Типы: {types_s}",
-        f"🕵️ Саботёр: постов <b>{sab_posts}</b>, серверов <b>{sab[0]}</b> (ещё активны: {int(sab[1])})",
-        f"🌾 Фарм: постов <b>{farm_posts}</b>, серверов <b>{farm[0]}</b> (ещё активны: {int(farm[1])})",
-        f"🧬 Мутатор: <b>{mut[0]}</b> (истекло по таймеру: {int(mut[1])}, ещё активны: {mut[0] - int(mut[1])})",
-        f"🔍 Исследователь: <b>{res[0]}</b> (закрыто: {int(res[1])}, ещё активны: {res[0] - int(res[1])})",
-        "",
-    ]
-    if errs:
-        lines.append(f"⚠️ <b>Ошибок в логе за тест: {len(errs)}</b>")
-        for e in errs[:5]:
-            lines.append(f"• <code>{html.escape(e)}</code>")
-        if len(errs) > 5:
-            lines.append(f"…и ещё {len(errs) - 5}")
-    else:
-        lines.append("✅ Ошибок публикации и таймеров в логе не было.")
-    lines.append("\n<i>Незавершённые посты в тест-канале остаются, пока не истекут или не будут сняты.</i>")
-    return "\n".join(lines)
 
 def _is_owner(uid: int) -> bool:
     return bool(OWNER_ID) and uid == OWNER_ID
 
-@router.callback_query(F.data == "set_test_channel")
-async def set_test_channel_prompt(call: CallbackQuery, state: FSMContext):
-    if not _is_owner(call.from_user.id):
-        await call.answer("❌ Канал тест-режима может задавать только создатель бота!", show_alert=True)
-        return
-    await state.set_state(SecretAdminStates.test_channel)
-    kb = InlineKeyboardMarkup(inline_keyboard=[[IB(style="danger", text="❌ Отменить", callback_data="sec_tmpl_cancel")]])
-    cur_ch = TEST_CHANNEL_ID or "не задан"
-    await call.message.answer(
-        "📡 <b>Канал тест-режима</b>\n\n"
-        f"Сейчас: <code>{html.escape(cur_ch)}</code>\n\n"
-        "Отправьте <b>@username</b> тестового канала (бот должен быть там админом с правом публикации). "
-        "Это должен быть отдельный канал, не рабочий.",
-        reply_markup=kb, parse_mode="HTML"
-    )
-    await call.answer()
-
-@router.message(SecretAdminStates.test_channel, F.text)
-async def set_test_channel_proc(message: Message, state: FSMContext):
-    global TEST_CHANNEL_ID
-    if not _is_owner(message.from_user.id): return
-    raw = message.text.strip()
-    try:
-        chat = await bot.get_chat(int(raw) if re.fullmatch(r"-?\d+", raw) else raw)
-        b_mem = await bot.get_chat_member(chat_id=chat.id, user_id=bot.id)
-        if b_mem.status not in ("administrator", "creator"):
-            await message.answer(f"{ICON_CROSS} Бот не админ в этом канале. Сделайте его админом и отправьте ещё раз.", parse_mode="HTML")
-            return
-    except Exception as e:
-        await message.answer(f"{ICON_CROSS} Не удалось проверить канал: {html.escape(str(e))}", parse_mode="HTML")
-        return
-    new_id = str(chat.id)
-
-    # защита: тест-канал не должен быть рабочим
-    def _bound():
-        with get_db() as conn:
-            with conn.cursor() as cur:
-                cur.execute("SELECT DISTINCT channel_id FROM secret_channels")
-                return [r[0] for r in cur.fetchall()]
-    for ch in await asyncio.to_thread(_bound):
-        if await resolve_channel_id(ch) == new_id:
-            await message.answer(f"{ICON_CROSS} Это рабочий канал публикаторов. Для теста нужен другой канал.", parse_mode="HTML")
-            return
-
-    TEST_CHANNEL_ID = new_id
-    await set_setting("test_channel_id", new_id)
-    await state.clear()
-    await message.answer(f"{ICON_CHECK} Канал тест-режима сохранён: <b>{html.escape(chat.title or raw)}</b> (<code>{new_id}</code>)", parse_mode="HTML",
-                         reply_markup=InlineKeyboardMarkup(inline_keyboard=[[IB(text="🧪 К тесту", callback_data="adm_test")]]))
-
-@router.callback_query(F.data == "toggle_testmode")
-async def toggle_testmode_callback(call: CallbackQuery):
-    global TEST_MODE_ON, MAINTENANCE_ON, TEST_STARTED_AT
-    if not _is_owner(call.from_user.id):
-        await call.answer("❌ Тест режим может включать только создатель бота!", show_alert=True)
-        return
-    summary_text = None
-    if not TEST_MODE_ON:
-        if not TEST_CHANNEL_ID:
-            await call.answer("❌ Сначала добавьте канал тест-режима (кнопка «📡 Канал тест-режима»).", show_alert=True)
-            return
-        TEST_MODE_ON = True
-        MAINTENANCE_ON = True
-        TEST_STARTED_AT = datetime.now(timezone.utc)
-        test_error_collector.records.clear()
-        await set_setting("test_started_at", TEST_STARTED_AT.isoformat())
-        msg = "🧪 Тест режим ВКЛЮЧЁН. Публикации идут в тест-канал, бот закрыт для всех кроме вас. Самопроверка придёт в ЛС."
-    else:
-        started = TEST_STARTED_AT or (datetime.now(timezone.utc) - timedelta(hours=1))
-        summary_text = await build_test_summary(started)   # собираем до сброса флага, чтобы поймать ошибки
-        TEST_MODE_ON = False
-        MAINTENANCE_ON = False
-        TEST_STARTED_AT = None
-        msg = "🟢 Тест режим выключен. Тех. перерыв снят, бот снова работает для всех. Сводка отправлена вам в личные сообщения."
-    await set_setting("test_mode", "true" if TEST_MODE_ON else "false")
-    await set_setting("maintenance_mode", "true" if MAINTENANCE_ON else "false")
-    await alog(call.from_user.id, "testmode", "", "включён" if TEST_MODE_ON else "выключен")
-    logging.warning(f"Тест режим {'ВКЛЮЧЁН' if TEST_MODE_ON else 'выключен'} пользователем {call.from_user.id}")
-    await call.answer(msg[:200], show_alert=True)
-    try:
-        if (call.message.text or "").startswith("🧪 Тест"):
-            await _test_show(call)
-        else:
-            await call.message.edit_reply_markup(reply_markup=await system_kb())
-    except Exception:
-        pass
-    if summary_text:
-        try:
-            await bot.send_message(call.from_user.id, summary_text, parse_mode="HTML")
-        except Exception as e:
-            logging.warning(f"Не удалось отправить сводку теста владельцу: {e}")
-    if TEST_MODE_ON:
-        async def _selfcheck_and_send(uid: int):
-            try:
-                report = await run_selfcheck()
-            except Exception as e:
-                report = f"🧪 Самопроверка не удалась: {html.escape(str(e))[:300]}"
-            try:
-                await bot.send_message(uid, report, parse_mode="HTML")
-            except Exception as e:
-                logging.warning(f"Не удалось отправить результат самопроверки: {e}")
-        spawn(_selfcheck_and_send(call.from_user.id))
 
 @router.callback_query(F.data == "toggle_maintenance")
 async def toggle_maintenance_callback(call: CallbackQuery):
@@ -5555,208 +3605,6 @@ async def toggle_maintenance_callback(call: CallbackQuery):
     except Exception:
         pass
 
-@router.callback_query(F.data == "toggle_friend")
-async def toggle_friend_callback(call: CallbackQuery):
-    if not await is_main_admin(call.from_user.id): return
-    current = await get_setting("friend_active", "false")
-    new_val = "false" if current == "true" else "true"
-    await set_setting("friend_active", new_val)
-    await alog(call.from_user.id, "friend_toggle", "", "включено" if new_val == "true" else "выключено")
-    await call.answer("Статус изменен")
-    kb = await recruit_kb()
-    await call.message.edit_reply_markup(reply_markup=kb)
-
-@router.callback_query(F.data == "toggle_helper")
-async def toggle_helper_callback(call: CallbackQuery):
-    if not await is_main_admin(call.from_user.id): return
-    current = await get_setting("helper_recruitment", "true")
-    new_val = "false" if current == "true" else "true"
-    await set_setting("helper_recruitment", new_val)
-    await alog(call.from_user.id, "recruit_helper", "", "открыт" if new_val == "true" else "закрыт")
-    if new_val == "true":
-        spawn(notify_recruit_open("helper", call.from_user.id))
-    await call.answer("Статус набора хелперов изменен")
-    kb = await recruit_kb()
-    await call.message.edit_reply_markup(reply_markup=kb)
-
-@router.callback_query(F.data == "toggle_secret")
-async def toggle_secret_callback(call: CallbackQuery):
-    if not await is_main_admin(call.from_user.id): return
-    current = await get_setting("secret_recruitment", "true")
-    new_val = "false" if current == "true" else "true"
-    await set_setting("secret_recruitment", new_val)
-    if new_val == "true":
-        # новый открытый набор: у всех снова 3 попытки
-        try:
-            ep = int((await get_setting("secret_recruit_epoch", "0")) or 0)
-        except ValueError:
-            ep = 0
-        await set_setting("secret_recruit_epoch", str(ep + 1))
-        spawn(notify_recruit_open("secret", call.from_user.id))
-    await alog(call.from_user.id, "recruit_secret", "", "открыт" if new_val == "true" else "закрыт")
-    await call.answer("Статус набора в искатели изменен")
-    kb = await recruit_kb()
-    await call.message.edit_reply_markup(reply_markup=kb)
-
-@router.callback_query(F.data == "change_friend_nick")
-async def change_friend_nick_callback(call: CallbackQuery, state: FSMContext):
-    if not await is_main_admin(call.from_user.id): return
-    await state.set_state(Form.set_friend_nick)
-    current_nick = await get_setting("friend_nickname", "Не задан")
-    await call.message.answer(f"{ICON_PENCIL} Введите новый ник для друзей. Текущий: <code>{html.escape(current_nick)}</code>", parse_mode="HTML")
-    await call.answer()
-
-@router.message(Form.set_friend_nick)
-async def save_friend_nick(message: Message, state: FSMContext):
-    if not await is_main_admin(message.from_user.id): return
-    await set_setting("friend_nickname", message.text.strip())
-    await state.clear()
-    kb = await main_keyboard(message.from_user.id)
-    await message.answer(f"{ICON_CHECK} Ник успешно изменен!", reply_markup=kb, parse_mode="HTML")
-
-# ----------------------------------------------------------------------
-# АДМИН-ПАНЕЛЬ: УПРАВЛЕНИЕ СЕКРЕТКАМИ
-# ----------------------------------------------------------------------
-async def _secret_panel_text() -> str:
-    dur = await get_setting("timer_seconds", "510")
-    dur_int = int(dur) if dur.isdigit() else 510
-    m, s = dur_int // 60, dur_int % 60
-    if PUBLISH_PAUSED:
-        since = datetime.fromtimestamp(PUBLISH_PAUSED_SINCE, MSK_TZ).strftime("%d.%m %H:%M") if PUBLISH_PAUSED_SINCE else "?"
-        state = (f"🔴 <b>Публикации в канал ОСТАНОВЛЕНЫ</b> (с {since} МСК). Новые секретки, саботёр, фарм и бейджи не выходят, "
-                 "поддержка работает. Посты, которые уже в канале, можно закрывать.")
-    else:
-        state = "🟢 Публикации в канал идут. Кнопка «Остановить публикацию» блокирует любые новые сообщения бота в канале, например на время рекламы."
-    return (
-        f"{ICON_BALL} <b>Панель управления секретками</b>\n\n"
-        f"{state}\n\n"
-        f"{ICON_TIMER} Таймер удаления ссылки: <b>{m} мин. {s} сек.</b> (<code>{dur_int}</code> сек.)\n"
-        f"Настройте нужные параметры ниже:"
-    )
-
-@router.callback_query(F.data == "adm_secret_panel")
-async def adm_secret_panel(call: CallbackQuery):
-    if not await is_main_admin(call.from_user.id): return
-    await call.message.edit_text(await _secret_panel_text(), reply_markup=secret_admin_kb(), parse_mode="HTML")
-    await call.answer()
-
-@router.callback_query(F.data == "toggle_publish_pause")
-async def toggle_publish_pause(call: CallbackQuery):
-    global PUBLISH_PAUSED, PUBLISH_PAUSED_SINCE
-    if not await is_main_admin(call.from_user.id): return
-    new_state = not PUBLISH_PAUSED
-    since = time.time() if new_state else 0.0
-    try:
-        await set_setting("publish_paused", "true" if new_state else "false")
-        await set_setting("publish_paused_since", str(int(since)))
-    except Exception as e:
-        logging.error(f"Не удалось сохранить остановку публикаций: {e}")
-        await call.answer("❌ Не удалось сохранить настройку (база не отвечает). Попробуйте ещё раз.", show_alert=True)
-        return
-    PUBLISH_PAUSED, PUBLISH_PAUSED_SINCE = new_state, since
-    _PAUSE_REMIND["t"] = 0.0
-    await alog(call.from_user.id, "publish_pause", "", "остановлены" if new_state else "возобновлены")
-    logging.warning(f"Публикации в канал {'ОСТАНОВЛЕНЫ' if new_state else 'возобновлены'} пользователем {call.from_user.id}")
-    spawn(_notify_pause_change(call.from_user, new_state))
-    try:
-        await call.message.edit_text(await _secret_panel_text(), reply_markup=secret_admin_kb(), parse_mode="HTML")
-    except Exception:
-        pass
-    await call.answer("⏸ Публикации остановлены. Новые посты в канал не выйдут." if new_state else "▶️ Публикации возобновлены.", show_alert=True)
-
-@router.callback_query(F.data == "adm_sec_people")
-async def adm_sec_people(call: CallbackQuery):
-    if not await is_main_admin(call.from_user.id): return
-    await call.message.edit_text(
-        "🔔 <b>Предссылки и уведомления</b>\n\nДоступ к Предссылкам и уведомления стаффа.",
-        reply_markup=await sec_people_kb(), parse_mode="HTML"
-    )
-    await call.answer()
-
-@router.callback_query(F.data == "adm_sec_types")
-async def adm_sec_types(call: CallbackQuery):
-    if not await is_main_admin(call.from_user.id): return
-    await call.message.edit_text(
-        "🧩 <b>Типы секреток</b>\n\nОбычные и особые типы, из которых публикаторы выбирают при отправке поста.",
-        reply_markup=SEC_TYPES_KB, parse_mode="HTML"
-    )
-    await call.answer()
-
-@router.callback_query(F.data == "sec_manage_pubs")
-async def sec_manage_pubs(call: CallbackQuery):
-    if not await is_main_admin(call.from_user.id): return
-    def _query():
-        with get_db() as conn:
-            with conn.cursor() as cur:
-                cur.execute("SELECT user_id FROM secret_publishers ORDER BY user_id")
-                return [r[0] for r in cur.fetchall()]
-    pubs = await asyncio.to_thread(_query)
-    text = f"{ICON_USERS} <b>Список публикаторов секреток:</b>\n\n"
-    if pubs:
-        names = await asyncio.gather(*[_plain_name(int(p)) for p in pubs], return_exceptions=True)
-        for idx, (p_id, nm) in enumerate(zip(pubs, names), 1):
-            name_display = html.escape(nm) if isinstance(nm, str) else "Неизвестно"
-            text += f"{idx}. <a href='tg://openmessage?user_id={p_id}'>{p_id}</a> - {name_display}\n"
-    else:
-        text += "<i>Список пуст (кнопка 'Секретки' никому не видна).</i>\n"
-
-    kb = InlineKeyboardMarkup(inline_keyboard=[
-        [IB(text="➕ Добавить публикатора", callback_data="sec_add_pub")],
-        [IB(text="➖ Удалить публикатора", callback_data="sec_del_pub")],
-        [IB(text="🔙 Назад", callback_data="adm_access")]
-    ])
-    await call.message.edit_text(text, reply_markup=kb, parse_mode="HTML", link_preview_options=LinkPreviewOptions(is_disabled=True))
-    await call.answer()
-
-@router.callback_query(F.data == "sec_add_pub")
-async def sec_add_pub_prompt(call: CallbackQuery, state: FSMContext):
-    if not await is_main_admin(call.from_user.id): return
-    await state.set_state(SecretAdminStates.add_publisher_id)
-    await call.message.answer(f"{ICON_USERS} Введите <b>ID или @юзернейм</b> пользователя, которому хотите выдать доступ к секреткам:", parse_mode="HTML")
-    await call.answer()
-
-@router.message(SecretAdminStates.add_publisher_id)
-async def sec_add_pub_proc(message: Message, state: FSMContext):
-    if not await is_main_admin(message.from_user.id): return
-    try:
-        t_id = await resolve_user_one(message.text)
-        def _q():
-            with get_db() as conn:
-                with conn.cursor() as cur:
-                    cur.execute("INSERT INTO secret_publishers (user_id) VALUES (%s) ON CONFLICT (user_id) DO NOTHING", (t_id,))
-        await asyncio.to_thread(_q)
-        invalidate_roles()
-        await alog(message.from_user.id, "pub_add", f"ID {t_id}")
-        await state.clear()
-        kb = await main_keyboard(message.from_user.id)
-        await message.answer(f"{ICON_CHECK} Пользователь <code>{t_id}</code> добавлен в публикаторы! У него появится кнопка '🔮 Секретки'.", reply_markup=kb, parse_mode="HTML")
-    except ValueError:
-        await message.answer(f"{ICON_CROSS} " + USER_NOT_FOUND_TEXT, parse_mode="HTML")
-
-@router.callback_query(F.data == "sec_del_pub")
-async def sec_del_pub_prompt(call: CallbackQuery, state: FSMContext):
-    if not await is_main_admin(call.from_user.id): return
-    await state.set_state(SecretAdminStates.del_publisher_id)
-    await call.message.answer(f"{ICON_USERS} Введите <b>ID или @юзернейм</b> пользователя для отзыва прав публикатора:", parse_mode="HTML")
-    await call.answer()
-
-@router.message(SecretAdminStates.del_publisher_id)
-async def sec_del_pub_proc(message: Message, state: FSMContext):
-    if not await is_main_admin(message.from_user.id): return
-    try:
-        t_id = await resolve_user_one(message.text)
-        def _q():
-            with get_db() as conn:
-                with conn.cursor() as cur:
-                    cur.execute("DELETE FROM secret_publishers WHERE user_id = %s", (t_id,))
-        await asyncio.to_thread(_q)
-        invalidate_roles()
-        await alog(message.from_user.id, "pub_del", f"ID {t_id}")
-        await state.clear()
-        kb = await main_keyboard(message.from_user.id)
-        await message.answer(f"{ICON_CHECK} Пользователь <code>{t_id}</code> удален из публикаторов.", reply_markup=kb, parse_mode="HTML")
-    except ValueError:
-        await message.answer(f"{ICON_CROSS} " + USER_NOT_FOUND_TEXT, parse_mode="HTML")
 
 @router.callback_query(F.data == "rec_manage")
 async def rec_manage(call: CallbackQuery):
@@ -5839,7 +3687,7 @@ async def tst_manage(call: CallbackQuery):
         return
     ids = [r[0] for r in await _db_all("SELECT user_id FROM testers ORDER BY user_id")]
     text = ("🧪 <b>Тестеры</b>\n\nМогут пользоваться тестовыми командами в личке с ботом: "
-            "<code>/wpanel</code> (админ-панель-виджет) и <code>/htmltest</code>. Остальных возможностей админов у них нет.\n\n")
+            "<code>/htmltest</code>. Остальных возможностей админов у них нет.\n\n")
     if ids:
         names = await asyncio.gather(*[_plain_name(int(i)) for i in ids], return_exceptions=True)
         for idx, (uid, nm) in enumerate(zip(ids, names), 1):
@@ -5877,7 +3725,7 @@ async def tst_add_proc(message: Message, state: FSMContext):
     await message.answer(f"{ICON_CHECK} Пользователь <code>{t_id}</code> теперь тестер.",
                          reply_markup=await main_keyboard(message.from_user.id), parse_mode="HTML")
     try:
-        await bot.send_message(t_id, "🧪 Вас добавили в тестеры. В личке с ботом доступны тестовые команды: /wpanel (админ-панель-виджет) и /htmltest.", parse_mode="HTML")
+        await bot.send_message(t_id, "🧪 Вас добавили в тестеры. В личке с ботом доступны тестовая команда /htmltest.", parse_mode="HTML")
     except Exception:
         pass
 
@@ -5903,3025 +3751,6 @@ async def tst_del_proc(message: Message, state: FSMContext):
     await message.answer(f"{ICON_CHECK} Пользователь <code>{t_id}</code> больше не тестер.",
                          reply_markup=await main_keyboard(message.from_user.id), parse_mode="HTML")
 
-@router.callback_query(F.data == "sec_set_timer")
-async def sec_set_timer(call: CallbackQuery, state: FSMContext):
-    if not await is_main_admin(call.from_user.id): return
-    await state.set_state(SecretAdminStates.set_timer)
-    await call.message.answer(f"{ICON_TIMER} Введите новое время таймера <b>в секундах</b> (например, <code>510</code> для 8.5 минут):", parse_mode="HTML")
-    await call.answer()
-
-@router.message(SecretAdminStates.set_timer)
-async def sec_set_timer_proc(message: Message, state: FSMContext):
-    if not await is_main_admin(message.from_user.id): return
-    if not message.text.isdigit():
-        await message.answer(f"{ICON_CROSS} Введите число секунд:", parse_mode="HTML")
-        return
-    await set_setting("timer_seconds", message.text.strip())
-    await state.clear()
-    kb = await main_keyboard(message.from_user.id)
-    await message.answer(f"{ICON_CHECK} Время таймера установлено на <code>{message.text.strip()}</code> сек!", reply_markup=kb, parse_mode="HTML")
-
-TMPL_GROUPS = {
-    "sec": ("🔮 Секретки и особые", [
-        ("✏️ Обычный активный пост", "sec_tmpl_act"),
-        ("🌾 Шаблон фарм-секретки", "sec_tmpl_farm"),
-        ("✏ Истекший пост", "sec_tmpl_exp"),
-    ]),
-    "sab": ("🕵️ Саботёр", [
-        ("🕵️ Активный пост", "sec_tmpl_sab_act"),
-        ("🔹 Блок сервера", "sec_tmpl_sab_item"),
-        ("🔒 Закрытый пост", "sec_tmpl_sab_close"),
-    ]),
-    "farm": ("🌾 Фарм", [
-        ("🌾 Активный пост", "sec_tmpl_flive_act"),
-        ("🔹 Блок сервера", "sec_tmpl_flive_item"),
-        ("✨ Блок сервера (с эффектами)", "sec_tmpl_flive_itemfx"),
-        ("🔒 Закрытый пост", "sec_tmpl_flive_close"),
-    ]),
-    "mut": ("🧬 Мутатор", [
-        ("🧬 Активный пост", "sec_tmpl_mut_act"),
-        ("🧬 Истекший пост", "sec_tmpl_mut_exp"),
-    ]),
-    "res": ("🔍 Исследователь", [
-        ("🔍 Активный пост", "sec_tmpl_res_act"),
-        ("🔍 Закрытый пост", "sec_tmpl_res_exp"),
-    ]),
-}
-
-@router.callback_query(F.data == "sec_templates")
-async def sec_templates(call: CallbackQuery):
-    if not await is_main_admin(call.from_user.id): return
-    rows = [[IB(text="👁 Посмотреть используемые шаблоны", callback_data="sec_tmpl_view")]]
-    for key, (title, _items) in TMPL_GROUPS.items():
-        rows.append([IB(text=title, callback_data=f"sec_tg_{key}")])
-    rows.append([IB(text="🔙 Назад", callback_data="adm_secret_panel")])
-    await call.message.edit_text(
-        f"{ICON_PENCIL} <b>Шаблоны постов</b>\n\nВыберите раздел:",
-        reply_markup=InlineKeyboardMarkup(inline_keyboard=rows), parse_mode="HTML"
-    )
-    await call.answer()
-
-@router.callback_query(F.data.startswith("sec_tg_"))
-async def sec_templates_group(call: CallbackQuery, state: FSMContext):
-    if not await is_main_admin(call.from_user.id): return
-    await state.clear()
-    key = call.data[len("sec_tg_"):]
-    grp = TMPL_GROUPS.get(key)
-    if not grp:
-        await call.answer()
-        return
-    title, items = grp
-    rows = [[IB(text=t, callback_data=cb)] for t, cb in items]
-    rows.append([IB(text="🔙 К шаблонам", callback_data="sec_templates")])
-    await call.message.edit_text(
-        f"{ICON_PENCIL} <b>{title}</b>\n\nКакой шаблон изменить?",
-        reply_markup=InlineKeyboardMarkup(inline_keyboard=rows), parse_mode="HTML"
-    )
-    await call.answer()
-
-@router.callback_query(F.data == "sec_tmpl_act")
-async def sec_tmpl_act(call: CallbackQuery, state: FSMContext):
-    if not await is_main_admin(call.from_user.id): return
-    tmpl = await get_setting("template_active")
-    await state.set_state(SecretAdminStates.template_active)
-    await call.message.answer(f"{ICON_PENCIL} <b>Текущий шаблон активного поста:</b>\n\n{tmpl}\n\nОтправьте новый текст (доступны теги <code>[Тип_Секретки]</code>, <code>[Склоненный_Тип]</code>, <code>[Ссылка]</code>). Бот сохранит любые цитаты, форматирование и кастомные эмодзи:", parse_mode="HTML", reply_markup=TMPL_CANCEL_KB)
-    await call.answer()
-
-@router.message(SecretAdminStates.template_active)
-async def sec_tmpl_act_proc(message: Message, state: FSMContext):
-    if not await is_main_admin(message.from_user.id): return
-    saved_text = extract_text_with_custom_emojis(message)
-    await set_setting("template_active", saved_text)
-    await state.clear()
-    kb = await main_keyboard(message.from_user.id)
-    await message.answer(f"{ICON_CHECK} Шаблон активного поста обновлен со всем форматированием!", reply_markup=kb, parse_mode="HTML")
-
-@router.callback_query(F.data == "sec_tmpl_farm")
-async def sec_tmpl_farm(call: CallbackQuery, state: FSMContext):
-    if not await is_main_admin(call.from_user.id): return
-    tmpl = await get_setting("template_farm")
-    await state.set_state(SecretAdminStates.template_farm)
-    await call.message.answer(f"{ICON_PENCIL} <b>Текущий шаблон фарм-секретки:</b>\n\n{tmpl}\n\nОтправьте новый текст (доступны теги <code>[Тип_Особенной_Секретки]</code>, <code>[Ссылка]</code>). Бот сохранит любые цитаты, форматирование и кастомные эмодзи:", parse_mode="HTML", reply_markup=TMPL_CANCEL_KB)
-    await call.answer()
-
-@router.message(SecretAdminStates.template_farm)
-async def sec_tmpl_farm_proc(message: Message, state: FSMContext):
-    if not await is_main_admin(message.from_user.id): return
-    saved_text = extract_text_with_custom_emojis(message)
-    await set_setting("template_farm", saved_text)
-    await state.clear()
-    kb = await main_keyboard(message.from_user.id)
-    await message.answer(f"{ICON_CHECK} Шаблон фарм-секретки обновлен со всем форматированием!", reply_markup=kb, parse_mode="HTML")
-
-@router.callback_query(F.data == "sec_tmpl_exp")
-async def sec_tmpl_exp(call: CallbackQuery, state: FSMContext):
-    if not await is_main_admin(call.from_user.id): return
-    tmpl = await get_setting("template_expired")
-    await state.set_state(SecretAdminStates.template_expired)
-    await call.message.answer(f"{ICON_PENCIL} <b>Текущий шаблон истекшего поста:</b>\n\n{tmpl}\n\nОтправьте новый текст (доступен тег <code>[Тип_Секретки]</code>). Бот сохранит любые цитаты, форматирование и кастомные эмодзи:", parse_mode="HTML", reply_markup=TMPL_CANCEL_KB)
-    await call.answer()
-
-@router.message(SecretAdminStates.template_expired)
-async def sec_tmpl_exp_proc(message: Message, state: FSMContext):
-    if not await is_main_admin(message.from_user.id): return
-    saved_text = extract_text_with_custom_emojis(message)
-    await set_setting("template_expired", saved_text)
-    await state.clear()
-    kb = await main_keyboard(message.from_user.id)
-    await message.answer(f"{ICON_CHECK} Шаблон истекшего поста обновлен со всем форматированием!", reply_markup=kb, parse_mode="HTML")
-
-# Шаблоны саботера в админ-панели
-@router.callback_query(F.data == "sec_tmpl_sab_act")
-async def sec_tmpl_sab_act(call: CallbackQuery, state: FSMContext):
-    if not await is_main_admin(call.from_user.id): return
-    tmpl = await get_setting("template_saboteur_active", "Шаблон пока пуст.")
-    await state.set_state(SecretAdminStates.template_saboteur_active)
-    await call.message.answer(f"{ICON_PENCIL} <b>Текущий шаблон активного поста саботера:</b>\n\n{tmpl}\n\nОтправьте новый текст (обязателен тег <code>[Список_Серверов]</code>). Поддерживаются цитаты, жирный шрифт и Premium-эмодзи:", parse_mode="HTML", reply_markup=TMPL_CANCEL_KB)
-    await call.answer()
-
-@router.message(SecretAdminStates.template_saboteur_active)
-async def sec_tmpl_sab_act_proc(message: Message, state: FSMContext):
-    if not await is_main_admin(message.from_user.id): return
-    saved_text = extract_text_with_custom_emojis(message)
-    await set_setting("template_saboteur_active", saved_text)
-    await state.clear()
-    kb = await main_keyboard(message.from_user.id)
-    await message.answer(f"{ICON_CHECK} Шаблон активного поста саботера сохранён!", reply_markup=kb, parse_mode="HTML")
-
-@router.callback_query(F.data == "sec_tmpl_sab_item")
-async def sec_tmpl_sab_item(call: CallbackQuery, state: FSMContext):
-    if not await is_main_admin(call.from_user.id): return
-    tmpl = await get_setting("template_saboteur_item", "Шаблон пока пуст.")
-    await state.set_state(SecretAdminStates.template_saboteur_item)
-    await call.message.answer(
-        f"{ICON_PENCIL} <b>Текущий шаблон одного блока сервера саботера:</b>\n\n{tmpl}\n\n"
-        "Отправьте новый текст (доступны теги: <code>[Номер_Сервера]</code>, <code>[Ник_Роблокс]</code>, <code>[Искатель]</code>, <code>[Метод]</code>, <code>[Друзья]</code>, <code>[Ссылка]</code>):",
-        parse_mode="HTML", reply_markup=TMPL_CANCEL_KB
-    )
-    await call.answer()
-
-@router.message(SecretAdminStates.template_saboteur_item)
-async def sec_tmpl_sab_item_proc(message: Message, state: FSMContext):
-    if not await is_main_admin(message.from_user.id): return
-    saved_text = extract_text_with_custom_emojis(message)
-    await set_setting("template_saboteur_item", saved_text)
-    await state.clear()
-    kb = await main_keyboard(message.from_user.id)
-    await message.answer(f"{ICON_CHECK} Шаблон блока сервера саботера сохранён!", reply_markup=kb, parse_mode="HTML")
-
-@router.callback_query(F.data == "sec_tmpl_sab_close")
-async def sec_tmpl_sab_close(call: CallbackQuery, state: FSMContext):
-    if not await is_main_admin(call.from_user.id): return
-    tmpl = await get_setting("template_saboteur_closed", "Шаблон пока пуст.")
-    await state.set_state(SecretAdminStates.template_saboteur_closed)
-    await call.message.answer(f"{ICON_PENCIL} <b>Текущий шаблон закрытого поста саботера:</b>\n\n{tmpl}\n\nОтправьте новый текст (сообщение, на которое отредактируется пост после завершения всех серверов):", parse_mode="HTML", reply_markup=TMPL_CANCEL_KB)
-    await call.answer()
-
-@router.message(SecretAdminStates.template_saboteur_closed)
-async def sec_tmpl_sab_close_proc(message: Message, state: FSMContext):
-    if not await is_main_admin(message.from_user.id): return
-    saved_text = extract_text_with_custom_emojis(message)
-    await set_setting("template_saboteur_closed", saved_text)
-    await state.clear()
-    kb = await main_keyboard(message.from_user.id)
-    await message.answer(f"{ICON_CHECK} Шаблон закрытого поста саботера сохранён!", reply_markup=kb, parse_mode="HTML")
-
-@router.callback_query(F.data == "sec_tmpl_flive_act")
-async def sec_tmpl_flive_act(call: CallbackQuery, state: FSMContext):
-    if not await is_main_admin(call.from_user.id): return
-    tmpl = await get_setting("template_farm_live_active", DEFAULT_FARM_LIVE_ACTIVE)
-    await state.set_state(SecretAdminStates.template_farm_live_active)
-    await call.message.answer(
-        f"{ICON_PENCIL} <b>Текущий шаблон активного поста фарма:</b>\n\n{tmpl}\n\n"
-        "Отправьте новый текст (обязателен тег <code>[Список_Серверов]</code>). Поддерживаются цитаты, жирный шрифт и Premium-эмодзи:",
-        parse_mode="HTML", reply_markup=TMPL_CANCEL_KB
-    )
-    await call.answer()
-
-@router.message(SecretAdminStates.template_farm_live_active)
-async def sec_tmpl_flive_act_proc(message: Message, state: FSMContext):
-    if not await is_main_admin(message.from_user.id): return
-    await set_setting("template_farm_live_active", extract_text_with_custom_emojis(message))
-    await state.clear()
-    kb = await main_keyboard(message.from_user.id)
-    await message.answer(f"{ICON_CHECK} Шаблон активного поста фарма сохранён!", reply_markup=kb, parse_mode="HTML")
-
-@router.callback_query(F.data == "sec_tmpl_flive_item")
-async def sec_tmpl_flive_item(call: CallbackQuery, state: FSMContext):
-    if not await is_main_admin(call.from_user.id): return
-    tmpl = await get_setting("template_farm_live_item", DEFAULT_FARM_LIVE_ITEM)
-    await state.set_state(SecretAdminStates.template_farm_live_item)
-    await call.message.answer(
-        f"{ICON_PENCIL} <b>Текущий шаблон блока сервера фарма:</b>\n\n{tmpl}\n\n"
-        "Отправьте новый текст (доступны теги: <code>[Номер_Сервера]</code>, <code>[Ник_Роблокс]</code>, "
-        "<code>[Искатель]</code>, <code>[Секции]</code>, <code>[Друзья]</code>, <code>[Ссылка]</code>):",
-        parse_mode="HTML", reply_markup=TMPL_CANCEL_KB
-    )
-    await call.answer()
-
-@router.message(SecretAdminStates.template_farm_live_item)
-async def sec_tmpl_flive_item_proc(message: Message, state: FSMContext):
-    if not await is_main_admin(message.from_user.id): return
-    await set_setting("template_farm_live_item", extract_text_with_custom_emojis(message))
-    await state.clear()
-    kb = await main_keyboard(message.from_user.id)
-    await message.answer(f"{ICON_CHECK} Шаблон блока сервера фарма сохранён!", reply_markup=kb, parse_mode="HTML")
-
-@router.callback_query(F.data == "sec_tmpl_flive_itemfx")
-async def sec_tmpl_flive_itemfx(call: CallbackQuery, state: FSMContext):
-    if not await is_main_admin(call.from_user.id): return
-    tmpl = await get_setting("template_farm_live_item_fx", DEFAULT_FARM_LIVE_ITEM_FX)
-    await state.set_state(SecretAdminStates.template_farm_live_item_fx)
-    await call.message.answer(
-        f"{ICON_PENCIL} <b>Текущий шаблон блока сервера фарма С ЭФФЕКТАМИ:</b>\n\n{tmpl}\n\n"
-        "Этот блок используется, когда публикатор ответил «Да» на вопрос про эффекты. Если ответил «Нет», берётся обычный блок сервера. "
-        "Теги те же: <code>[Номер_Сервера]</code>, <code>[Ник_Роблокс]</code>, <code>[Искатель]</code>, "
-        "<code>[Секции]</code>, <code>[Друзья]</code>, <code>[Ссылка]</code>. Отправьте новый текст:",
-        parse_mode="HTML", reply_markup=TMPL_CANCEL_KB
-    )
-    await call.answer()
-
-@router.message(SecretAdminStates.template_farm_live_item_fx)
-async def sec_tmpl_flive_itemfx_proc(message: Message, state: FSMContext):
-    if not await is_main_admin(message.from_user.id): return
-    await set_setting("template_farm_live_item_fx", extract_text_with_custom_emojis(message))
-    await state.clear()
-    kb = await main_keyboard(message.from_user.id)
-    await message.answer(f"{ICON_CHECK} Шаблон блока сервера фарма с эффектами сохранён!", reply_markup=kb, parse_mode="HTML")
-
-@router.callback_query(F.data == "sec_tmpl_flive_close")
-async def sec_tmpl_flive_close(call: CallbackQuery, state: FSMContext):
-    if not await is_main_admin(call.from_user.id): return
-    tmpl = await get_setting("template_farm_live_closed", DEFAULT_FARM_LIVE_CLOSED)
-    await state.set_state(SecretAdminStates.template_farm_live_closed)
-    await call.message.answer(
-        f"{ICON_PENCIL} <b>Текущий шаблон закрытого поста фарма:</b>\n\n{tmpl}\n\n"
-        "Отправьте новый текст (на него отредактируется пост, когда все фарм серверы сняты):",
-        parse_mode="HTML", reply_markup=TMPL_CANCEL_KB
-    )
-    await call.answer()
-
-@router.message(SecretAdminStates.template_farm_live_closed)
-async def sec_tmpl_flive_close_proc(message: Message, state: FSMContext):
-    if not await is_main_admin(message.from_user.id): return
-    await set_setting("template_farm_live_closed", extract_text_with_custom_emojis(message))
-    await state.clear()
-    kb = await main_keyboard(message.from_user.id)
-    await message.answer(f"{ICON_CHECK} Шаблон закрытого поста фарма сохранён!", reply_markup=kb, parse_mode="HTML")
-
-TMPL_CANCEL_KB = InlineKeyboardMarkup(inline_keyboard=[
-    [IB(style="danger", text="❌ Отменить", callback_data="sec_tmpl_cancel")]
-])
-
-@router.callback_query(F.data == "sec_tmpl_cancel")
-async def sec_tmpl_cancel(call: CallbackQuery, state: FSMContext):
-    if not await is_main_admin(call.from_user.id): return
-    await state.clear()
-    kb = InlineKeyboardMarkup(inline_keyboard=[[IB(text="🔙 К шаблонам", callback_data="sec_templates")]])
-    try:
-        await call.message.edit_text(f"{ICON_CROSS} Редактирование отменено, шаблон не изменён.", reply_markup=kb, parse_mode="HTML")
-    except Exception:
-        await call.message.answer(f"{ICON_CROSS} Редактирование отменено, шаблон не изменён.", reply_markup=kb, parse_mode="HTML")
-    await call.answer("Отменено")
-
-@router.callback_query(F.data == "sec_tmpl_view")
-async def sec_tmpl_view(call: CallbackQuery):
-    if not await is_main_admin(call.from_user.id): return
-    await call.answer()
-    groups = [
-        ("1/5 🔮 Секретки и особые", [
-            ("Обычный активный пост", "template_active", ""),
-            ("Шаблон фарм-секретки", "template_farm", ""),
-            ("Истекший пост", "template_expired", ""),
-        ]),
-        ("2/5 🕵️ Саботер", [
-            ("Активный пост", "template_saboteur_active", ""),
-            ("Блок сервера", "template_saboteur_item", ""),
-            ("Закрытый пост", "template_saboteur_closed", ""),
-        ]),
-        ("3/5 🌾 Фарм", [
-            ("Активный пост", "template_farm_live_active", DEFAULT_FARM_LIVE_ACTIVE),
-            ("Блок сервера", "template_farm_live_item", DEFAULT_FARM_LIVE_ITEM),
-            ("Блок сервера (с эффектами)", "template_farm_live_item_fx", DEFAULT_FARM_LIVE_ITEM_FX),
-            ("Закрытый пост", "template_farm_live_closed", DEFAULT_FARM_LIVE_CLOSED),
-        ]),
-        ("4/5 🧬 Мутатор", [
-            ("Активный пост", "template_mutator_active", DEFAULT_MUTATOR_ACTIVE),
-            ("Истекший пост", "template_mutator_expired", DEFAULT_MUTATOR_EXPIRED),
-        ]),
-        ("5/5 🔍 Исследователь", [
-            ("Активный пост", "template_researcher_active", DEFAULT_RESEARCHER_ACTIVE),
-            ("Закрытый пост", "template_researcher_expired", DEFAULT_RESEARCHER_EXPIRED),
-        ]),
-    ]
-    back_kb = InlineKeyboardMarkup(inline_keyboard=[[IB(text="🔙 К шаблонам", callback_data="sec_templates")]])
-    for gi, (title, items) in enumerate(groups):
-        parts = []
-        for name, key, default in items:
-            val = (await get_setting(key, default)) or NT(default)
-            parts.append(f"<b>▫️ {name}:</b>\n{val if strip_nt(val).strip() else '<i>— пусто —</i>'}")
-        sep = "\n\n━━━━━━━━━━\n\n"
-        full = f"<b>{title}</b>\n\n" + sep.join(parts)
-        chunks = [full] if len(full) <= 4000 else [f"<b>{title}</b>\n\n{p}" for p in parts]
-        for ci, chunk in enumerate(chunks):
-            markup = back_kb if (gi == len(groups) - 1 and ci == len(chunks) - 1) else None
-            try:
-                await call.message.answer(chunk, parse_mode="HTML", reply_markup=markup, link_preview_options=LinkPreviewOptions(is_disabled=True))
-            except Exception:
-                await call.message.answer(html.escape(chunk[:3900]), parse_mode="HTML", reply_markup=markup)
-
-@router.callback_query(F.data == "sec_tmpl_mut_act")
-async def sec_tmpl_mut_act(call: CallbackQuery, state: FSMContext):
-    if not await is_main_admin(call.from_user.id): return
-    tmpl = await get_setting("template_mutator_active", DEFAULT_MUTATOR_ACTIVE)
-    await state.set_state(SecretAdminStates.template_mutator_active)
-    await call.message.answer(
-        f"{ICON_PENCIL} <b>Текущий шаблон активного поста мутатора:</b>\n\n{tmpl}\n\n"
-        "Отправьте новый текст (обязателен тег <code>[Ссылка]</code>). Поддерживаются цитаты, жирный шрифт и Premium-эмодзи:",
-        parse_mode="HTML", reply_markup=TMPL_CANCEL_KB
-    )
-    await call.answer()
-
-@router.message(SecretAdminStates.template_mutator_active)
-async def sec_tmpl_mut_act_proc(message: Message, state: FSMContext):
-    if not await is_main_admin(message.from_user.id): return
-    saved_text = extract_text_with_custom_emojis(message)
-    if "[Ссылка]" not in saved_text:
-        await message.answer(f"{ICON_CROSS} В шаблоне нет тега <code>[Ссылка]</code>. Отправьте текст ещё раз или нажмите «Отменить».", parse_mode="HTML", reply_markup=TMPL_CANCEL_KB)
-        return
-    await set_setting("template_mutator_active", saved_text)
-    await state.clear()
-    kb = await main_keyboard(message.from_user.id)
-    await message.answer(f"{ICON_CHECK} Шаблон активного поста мутатора сохранён!", reply_markup=kb, parse_mode="HTML")
-
-@router.callback_query(F.data == "sec_tmpl_mut_exp")
-async def sec_tmpl_mut_exp(call: CallbackQuery, state: FSMContext):
-    if not await is_main_admin(call.from_user.id): return
-    tmpl = await get_setting("template_mutator_expired", DEFAULT_MUTATOR_EXPIRED)
-    await state.set_state(SecretAdminStates.template_mutator_expired)
-    await call.message.answer(
-        f"{ICON_PENCIL} <b>Текущий шаблон истекшего поста мутатора:</b>\n\n{tmpl}\n\n"
-        "Отправьте новый текст (на него пост изменится через 8:10). Поддерживаются цитаты, жирный шрифт и Premium-эмодзи:",
-        parse_mode="HTML", reply_markup=TMPL_CANCEL_KB
-    )
-    await call.answer()
-
-@router.message(SecretAdminStates.template_mutator_expired)
-async def sec_tmpl_mut_exp_proc(message: Message, state: FSMContext):
-    if not await is_main_admin(message.from_user.id): return
-    saved_text = extract_text_with_custom_emojis(message)
-    await set_setting("template_mutator_expired", saved_text)
-    await state.clear()
-    kb = await main_keyboard(message.from_user.id)
-    await message.answer(f"{ICON_CHECK} Шаблон истекшего поста мутатора сохранён!", reply_markup=kb, parse_mode="HTML")
-
-@router.callback_query(F.data == "sec_tmpl_res_act")
-async def sec_tmpl_res_act(call: CallbackQuery, state: FSMContext):
-    if not await is_main_admin(call.from_user.id): return
-    tmpl = await get_setting("template_researcher_active", DEFAULT_RESEARCHER_ACTIVE)
-    await state.set_state(SecretAdminStates.template_researcher_active)
-    await call.message.answer(
-        f"{ICON_PENCIL} <b>Текущий шаблон активного поста исследователя:</b>\n\n{tmpl}\n\n"
-        "Отправьте новый текст (обязателен тег <code>[Ссылка]</code>). Поддерживаются цитаты, жирный шрифт и Premium-эмодзи:",
-        parse_mode="HTML", reply_markup=TMPL_CANCEL_KB
-    )
-    await call.answer()
-
-@router.message(SecretAdminStates.template_researcher_active)
-async def sec_tmpl_res_act_proc(message: Message, state: FSMContext):
-    if not await is_main_admin(message.from_user.id): return
-    saved_text = extract_text_with_custom_emojis(message)
-    if "[Ссылка]" not in saved_text:
-        await message.answer(f"{ICON_CROSS} В шаблоне нет тега <code>[Ссылка]</code>. Отправьте текст ещё раз или нажмите «Отменить».", parse_mode="HTML", reply_markup=TMPL_CANCEL_KB)
-        return
-    await set_setting("template_researcher_active", saved_text)
-    await state.clear()
-    kb = await main_keyboard(message.from_user.id)
-    await message.answer(f"{ICON_CHECK} Шаблон активного поста исследователя сохранён!", reply_markup=kb, parse_mode="HTML")
-
-@router.callback_query(F.data == "sec_tmpl_res_exp")
-async def sec_tmpl_res_exp(call: CallbackQuery, state: FSMContext):
-    if not await is_main_admin(call.from_user.id): return
-    tmpl = await get_setting("template_researcher_expired", DEFAULT_RESEARCHER_EXPIRED)
-    await state.set_state(SecretAdminStates.template_researcher_expired)
-    await call.message.answer(
-        f"{ICON_PENCIL} <b>Текущий шаблон закрытого поста исследователя:</b>\n\n{tmpl}\n\n"
-        "Отправьте новый текст (на него пост изменится, когда искатель нажмёт «Закрыть пост»). Поддерживаются цитаты, жирный шрифт и Premium-эмодзи:",
-        parse_mode="HTML", reply_markup=TMPL_CANCEL_KB
-    )
-    await call.answer()
-
-@router.message(SecretAdminStates.template_researcher_expired)
-async def sec_tmpl_res_exp_proc(message: Message, state: FSMContext):
-    if not await is_main_admin(message.from_user.id): return
-    saved_text = extract_text_with_custom_emojis(message)
-    await set_setting("template_researcher_expired", saved_text)
-    await state.clear()
-    kb = await main_keyboard(message.from_user.id)
-    await message.answer(f"{ICON_CHECK} Шаблон закрытого поста исследователя сохранён!", reply_markup=kb, parse_mode="HTML")
-
-# ----------------------------------------------------------------------
-# ПРЕДССЫЛКИ: АДМИН-ПАНЕЛЬ
-# ----------------------------------------------------------------------
-async def _prelinks_screen():
-    ids = await get_prelink_user_ids()
-    labels = {uid: await get_user_label(uid) for uid in ids}
-    expiry = await get_prelink_expiry_map()
-    rows = []
-    for uid in ids:
-        plain = re.sub(r"<[^>]+>", "", html.unescape(labels[uid]))
-        rows.append([IB(text=f"🗑 {plain} ({uid})"[:60], callback_data=f"sec_prelink_del_{uid}")])
-    rows.append([IB(text="➕ Добавить ID", callback_data="sec_prelink_add")])
-    rows.append([IB(text="🔙 Назад", callback_data="adm_secret_panel")])
-    if ids:
-        lst = "\n".join(f"• <a href='tg://openmessage?user_id={u}'>{u}</a> - {labels[u]} ({fmt_prelink_until(expiry.get(u))})" for u in ids)
-    else:
-        lst = "<i>— список пуст —</i>"
-    text = (
-        "🔔 <b>Предссылки</b>\n\n"
-        f"Эти пользователи получают в личку ссылку одновременно со стаффом, раньше канала "
-        f"(секретки, саботер, фарм сервер), в том числе когда публикуют сами. Бейдж мутатор выходит сразу, без форы.\n\n"
-        f"{lst}\n\n"
-        "<i>Чтобы убрать пользователя, нажмите на его ID. Пользователь должен хотя бы раз запустить бота.</i>"
-    )
-    return text, InlineKeyboardMarkup(inline_keyboard=rows)
-
-@router.callback_query(F.data == "sec_prelinks")
-async def sec_prelinks(call: CallbackQuery, state: FSMContext):
-    if not await is_main_admin(call.from_user.id): return
-    await state.clear()
-    text, kb = await _prelinks_screen()
-    await call.message.edit_text(text, reply_markup=kb, parse_mode="HTML")
-    await call.answer()
-
-@router.callback_query(F.data == "sec_prelink_add")
-async def sec_prelink_add(call: CallbackQuery, state: FSMContext):
-    if not await is_main_admin(call.from_user.id): return
-    await state.set_state(SecretAdminStates.prelink_add)
-    kb = InlineKeyboardMarkup(inline_keyboard=[[IB(style="danger", text="❌ Отменить", callback_data="sec_prelinks")]])
-    await call.message.answer(
-        "➕ Отправьте <b>ID или @юзернейм</b> пользователя (можно несколько через пробел или с новой строки):",
-        reply_markup=kb, parse_mode="HTML"
-    )
-    await call.answer()
-
-@router.message(SecretAdminStates.prelink_add, F.text)
-async def sec_prelink_add_proc(message: Message, state: FSMContext):
-    if not await is_main_admin(message.from_user.id): return
-    ids, failed = await resolve_user_refs(message.text)
-    if not ids:
-        await message.answer(f"{ICON_CROSS} Не нашёл ни одного пользователя. Отправьте числовой ID или @юзернейм, либо нажмите «Отменить».", parse_mode="HTML")
-        return
-    await state.update_data(prelink_ids=ids)
-    await state.set_state(SecretAdminStates.prelink_duration)
-    dur_rows = [
-        [IB(text="📅 Неделя", callback_data="sec_prelink_dur_week"),
-         IB(text="🗓 Месяц", callback_data="sec_prelink_dur_month"),
-         IB(text="♾ Навсегда", callback_data="sec_prelink_dur_forever")],
-    ]
-    dur_rows.append([IB(style="danger", text="❌ Отменить", callback_data="sec_prelinks")])
-    kb = InlineKeyboardMarkup(inline_keyboard=dur_rows)
-    labels = [f"{u} - {await get_user_label(u)}" for u in ids]
-    miss = ("\n\n⚠️ Не нашёл: " + ", ".join(html.escape(x) for x in failed) + ". Их не добавлю.") if failed else ""
-    await message.answer(
-        "⏳ <b>На какой срок выдать предссылки?</b>\n\n" + "\n".join(f"• {l}" for l in labels) + miss,
-        reply_markup=kb, parse_mode="HTML"
-    )
-
-@router.callback_query(SecretAdminStates.prelink_duration, F.data.startswith("sec_prelink_dur_"))
-async def sec_prelink_duration_proc(call: CallbackQuery, state: FSMContext):
-    if not await is_main_admin(call.from_user.id): return
-    mode = call.data.split("_")[-1]
-    if mode == "test" and call.from_user.id != OWNER_ID:
-        await call.answer("❌ Тестовый режим доступен только создателю бота.", show_alert=True)
-        return
-    data = await state.get_data()
-    ids = data.get("prelink_ids") or []
-    await state.clear()
-    if not ids:
-        await call.answer()
-        return
-
-    now = datetime.now(timezone.utc)
-    if mode == "week":
-        expires = now + timedelta(days=7)
-    elif mode == "month":
-        expires = now + timedelta(days=30)
-    elif mode == "test":
-        expires = now + timedelta(minutes=1)
-    else:
-        expires = None
-
-    def _add():
-        with get_db() as conn:
-            with conn.cursor() as cur:
-                for uid in ids:
-                    cur.execute(
-                        "INSERT INTO prelink_users (user_id, expires_at, is_test) VALUES (%s, %s, %s) "
-                        "ON CONFLICT (user_id) DO UPDATE SET expires_at = EXCLUDED.expires_at, is_test = EXCLUDED.is_test",
-                        (uid, expires, mode == "test")
-                    )
-    await asyncio.to_thread(_add)
-
-    until = fmt_prelink_until(expires)
-    notice = (
-        "🔔 <b>Вы добавлены в Предссылки!</b>\n\n"
-        "Теперь вы будете получать ссылки на серверы в личные сообщения раньше, чем они появятся в канале.\n"
-        f"⏳ Доступ действует: <b>{until}</b>"
-    )
-    delivered, failed = 0, []
-    for uid in ids:
-        try:
-            await bot.send_message(uid, notice, parse_mode="HTML")
-            delivered += 1
-            try:
-                import norm_mod
-                await norm_mod.send_welcome(uid)      # памятка по нормативу при каждой выдаче предссылок
-            except Exception as _e:
-                logging.warning(f"Памятка норматива не отправлена {uid}: {_e}")
-        except Exception:
-            failed.append(uid)
-
-    text, kb = await _prelinks_screen()
-    prefix = "🧪 Тест на 1 минуту. " if mode == "test" else ""
-    report = f"{ICON_CHECK} {prefix}Выдано: {len(ids)} ({until}). Уведомление доставлено: {delivered}."
-    if mode == "test":
-        report += "\nЧерез минуту доступ снимется, и придёт уведомление об окончании."
-    if failed:
-        report += "\nНе доставлено (человек не запускал бота): " + ", ".join(str(f) for f in failed)
-    await call.message.answer(report + "\n\n" + text, reply_markup=kb, parse_mode="HTML")
-    await call.answer()
-
-@router.callback_query(F.data.startswith("sec_prelink_del_"))
-async def sec_prelink_del(call: CallbackQuery):
-    if not await is_main_admin(call.from_user.id): return
-    uid = int(call.data.split("_")[-1])
-    def _del():
-        with get_db() as conn:
-            with conn.cursor() as cur:
-                cur.execute("DELETE FROM prelink_users WHERE user_id = %s", (uid,))
-    await asyncio.to_thread(_del)
-    text, kb = await _prelinks_screen()
-    await call.message.edit_text(text, reply_markup=kb, parse_mode="HTML")
-    await call.answer("Удалён")
-
-@router.callback_query(F.data == "sec_toggle_calldm")
-async def sec_toggle_calldm(call: CallbackQuery):
-    if not await is_main_admin(call.from_user.id): return
-    cur_v = await get_setting("call_dm", "false")
-    new_v = "false" if cur_v == "true" else "true"
-    await set_setting("call_dm", new_v)
-    await call.answer("📲 Личные пинги стаффу: " + ("ВКЛ" if new_v == "true" else "ВЫКЛ"), show_alert=True)
-    try:
-        await call.message.edit_reply_markup(reply_markup=await sec_people_kb())
-    except Exception:
-        pass
-
-@router.callback_query(F.data == "sec_call_cmd")
-async def sec_call_cmd(call: CallbackQuery, state: FSMContext):
-    if not await is_main_admin(call.from_user.id): return
-    cur_cmd = await get_setting("call_command", "") or ""
-    await state.set_state(SecretAdminStates.call_command)
-    kb = InlineKeyboardMarkup(inline_keyboard=[[IB(style="danger", text="❌ Отменить", callback_data="sec_tmpl_cancel")]])
-    await call.message.answer(
-        "📣 <b>Команда для бота-зазывалы</b>\n\n"
-        f"Сейчас: <code>{html.escape(cur_cmd) if cur_cmd else 'не задана'}</code>\n\n"
-        "Эту команду при каждом созыве будет писать в тему «Секретки» ваш юзербот (боты не видят сообщения друг друга, поэтому от лица бота она не сработает). "
-        "Юзербот должен быть участником группы.\n\n"
-        "Отправьте текст команды (например <code>/call</code>) или <code>-</code>, чтобы отключить:",
-        reply_markup=kb, parse_mode="HTML"
-    )
-    await call.answer()
-
-@router.message(SecretAdminStates.call_command, F.text)
-async def sec_call_cmd_proc(message: Message, state: FSMContext):
-    if not await is_main_admin(message.from_user.id): return
-    v = message.text.strip()
-    await set_setting("call_command", "" if v == "-" else v)
-    await state.clear()
-    await message.answer(f"{ICON_CHECK} Команда зазывалы " + ("отключена." if v == "-" else f"сохранена: <code>{html.escape(v)}</code>"), parse_mode="HTML")
-
-@router.callback_query(F.data == "sec_add_type")
-async def sec_add_type(call: CallbackQuery, state: FSMContext):
-    if not await is_main_admin(call.from_user.id): return
-    await state.set_state(SecretAdminStates.add_type_name)
-    await call.message.answer(f"{ICON_BALL} Введите название нового типа (например, <code>Звезда</code>):", parse_mode="HTML")
-    await call.answer()
-
-@router.message(SecretAdminStates.add_type_name)
-async def sec_add_type_name_proc(message: Message, state: FSMContext):
-    if not await is_main_admin(message.from_user.id): return
-    if not message.text or len(message.text.strip().encode()) > 40:
-        await message.answer(f"{ICON_CROSS} Название должно быть текстом не длиннее 40 байт (около 20 русских букв). Попробуйте короче.", parse_mode="HTML")
-        return
-    await state.update_data(new_t_name=message.text.strip())
-    await state.set_state(SecretAdminStates.add_type_declined)
-    await message.answer("Введите форму родительного падежа (например, <code>звезды</code>):", parse_mode="HTML")
-
-@router.message(SecretAdminStates.add_type_declined)
-async def sec_add_type_dec_proc(message: Message, state: FSMContext):
-    if not await is_main_admin(message.from_user.id): return
-    data = await state.get_data()
-    t_name = data["new_t_name"]
-    t_dec = message.text.strip()
-    def _q():
-        with get_db() as conn:
-            with conn.cursor() as cur:
-                cur.execute("INSERT INTO secret_types (name, declined) VALUES (%s, %s) ON CONFLICT (name) DO UPDATE SET declined = EXCLUDED.declined", (t_name, t_dec))
-    await asyncio.to_thread(_q)
-    await state.clear()
-    kb = await main_keyboard(message.from_user.id)
-    await message.answer(f"{ICON_CHECK} Тип секретки <b>{t_name}</b> успешно добавлен!", reply_markup=kb, parse_mode="HTML")
-
-@router.callback_query(F.data == "sec_del_type")
-async def sec_del_type(call: CallbackQuery):
-    if not await is_main_admin(call.from_user.id): return
-    types_d = await get_secret_types_dict()
-    buttons = []
-    for k in types_d.keys():
-        if len(f"sec_rmtype_{k}".encode()) > 64: continue
-        buttons.append([IB(text=f"🗑 {k}", callback_data=f"sec_rmtype_{k}")])
-    buttons.append([IB(text="🔙 Назад", callback_data="adm_secret_panel")])
-    await call.message.edit_text("🗑 Выберите обычный тип секретки для удаления:", reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons))
-    await call.answer()
-
-@router.callback_query(F.data.startswith("sec_rmtype_"))
-async def sec_rmtype_proc(call: CallbackQuery):
-    if not await is_main_admin(call.from_user.id): return
-    t_name = call.data.split("_", 2)[2]
-    def _q():
-        with get_db() as conn:
-            with conn.cursor() as cur:
-                cur.execute("DELETE FROM secret_types WHERE name = %s", (t_name,))
-    await asyncio.to_thread(_q)
-    await call.message.edit_text(f"{ICON_CHECK} Тип секретки <b>{t_name}</b> удален.", parse_mode="HTML")
-    await call.answer()
-
-@router.callback_query(F.data == "sec_add_spec_type")
-async def sec_add_spec_type_prompt(call: CallbackQuery, state: FSMContext):
-    if not await is_main_admin(call.from_user.id): return
-    await state.set_state(SecretAdminStates.add_special_type_name)
-    await call.message.answer(f"{ICON_BALL} Введите название нового <b>особого типа</b> (например, <code>Фарм монет</code>):", parse_mode="HTML")
-    await call.answer()
-
-@router.message(SecretAdminStates.add_special_type_name)
-async def sec_add_spec_type_proc(message: Message, state: FSMContext):
-    if not await is_main_admin(message.from_user.id): return
-    if not message.text or len(message.text.strip().encode()) > 40:
-        await message.answer(f"{ICON_CROSS} Название должно быть текстом не длиннее 40 байт (около 20 русских букв). Попробуйте короче.", parse_mode="HTML")
-        return
-    t_name = message.text.strip()
-    def _q():
-        with get_db() as conn:
-            with conn.cursor() as cur:
-                cur.execute("INSERT INTO special_secret_types (name) VALUES (%s) ON CONFLICT (name) DO NOTHING", (t_name,))
-    await asyncio.to_thread(_q)
-    await state.clear()
-    kb = await main_keyboard(message.from_user.id)
-    await message.answer(f"{ICON_CHECK} Особый тип <b>{t_name}</b> успешно добавлен!", reply_markup=kb, parse_mode="HTML")
-
-@router.callback_query(F.data == "sec_del_spec_type")
-async def sec_del_spec_type(call: CallbackQuery):
-    if not await is_main_admin(call.from_user.id): return
-    spec_list = await get_special_secret_types()
-    if not spec_list:
-        await call.answer("Особых типов пока нет!", show_alert=True)
-        return
-    buttons = []
-    for k in spec_list:
-        if len(f"sec_rmspec_{k}".encode()) > 64: continue
-        buttons.append([IB(text=f"🗑 {k}", callback_data=f"sec_rmspec_{k}")])
-    buttons.append([IB(text="🔙 Назад", callback_data="adm_secret_panel")]
-    )
-    await call.message.edit_text("🗑 Выберите особый тип секретки для удаления:", reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons))
-    await call.answer()
-
-@router.callback_query(F.data.startswith("sec_rmspec_"))
-async def sec_rmspec_proc(call: CallbackQuery):
-    if not await is_main_admin(call.from_user.id): return
-    t_name = call.data.split("_", 2)[2]
-    def _q():
-        with get_db() as conn:
-            with conn.cursor() as cur:
-                cur.execute("DELETE FROM special_secret_types WHERE name = %s", (t_name,))
-    await asyncio.to_thread(_q)
-    await call.message.edit_text(f"{ICON_CHECK} Особый тип <b>{t_name}</b> удален.", parse_mode="HTML")
-    await call.answer()
-
-# ----------------------------------------------------------------------
-# ПУБЛИКАЦИЯ СЕКРЕТОК (30 СЕК ФОРА + СКРЫТЫЙ ПУШ-СОЗЫВ СТАФФА)
-# ----------------------------------------------------------------------
-@router.message(F.text.in_(btn_texts(BTN_SECRETS)), F.chat.type == "private")
-async def open_secrets_menu(message: Message, state: FSMContext):
-    if not await is_secret_publisher(message.from_user.id):
-        return
-    await state.clear()
-    await message.answer(
-        f"{ICON_BALL} <b>Панель публикации секреток</b>\n\n"
-        + ("⏸ <b>Публикации в канал сейчас приостановлены администрацией.</b> Отправить новый пост пока нельзя.\n\n" if _pub_paused() else "")
-        + "Выберите нужное действие:",
-        reply_markup=publisher_menu_kb(),
-        parse_mode="HTML"
-    )
-
-@router.callback_query(F.data == "pub_my_menu")
-async def pub_my_menu(call: CallbackQuery):
-    if not await is_secret_publisher(call.from_user.id): return
-    try:
-        await call.message.edit_text(f"{ICON_BALL} <b>Мои сервера</b>\n\nВыберите, что показать:", reply_markup=publisher_my_kb(), parse_mode="HTML")
-    except Exception:
-        await call.message.answer(f"{ICON_BALL} <b>Мои сервера</b>\n\nВыберите, что показать:", reply_markup=publisher_my_kb(), parse_mode="HTML")
-    await call.answer()
-
-@router.callback_query(F.data == "pub_menu_back")
-async def pub_menu_back(call: CallbackQuery):
-    if not await is_secret_publisher(call.from_user.id): return
-    text = (f"{ICON_BALL} <b>Панель публикации секреток</b>\n\n"
-            + ("⏸ <b>Публикации в канал сейчас приостановлены администрацией.</b> Отправить новый пост пока нельзя.\n\n" if _pub_paused() else "")
-            + "Выберите нужное действие:")
-    try:
-        await call.message.edit_text(text, reply_markup=publisher_menu_kb(), parse_mode="HTML")
-    except Exception:
-        await call.message.answer(text, reply_markup=publisher_menu_kb(), parse_mode="HTML")
-    await call.answer()
-
-@router.callback_query(F.data == "pub_bind_channel")
-async def pub_bind_channel_prompt(call: CallbackQuery, state: FSMContext):
-    if not await is_secret_publisher(call.from_user.id): return
-    await state.set_state(SecretPublisherStates.waiting_for_channel)
-    await call.message.answer(
-        f"{ICON_HORN} Отправьте <b>@username</b> канала (например, <code>@my_channel</code>).\n"
-        "<i>Убедитесь, что бот и ваш аккаунт добавлены туда администраторами с правом публикации!</i>",
-        parse_mode="HTML"
-    )
-    await call.answer()
-
-@router.message(SecretPublisherStates.waiting_for_channel)
-async def pub_bind_channel_proc(message: Message, state: FSMContext):
-    if not await is_secret_publisher(message.from_user.id): return
-    ch_input = message.text.strip()
-    user_id = message.from_user.id
-    try:
-        b_mem = await bot.get_chat_member(chat_id=ch_input, user_id=bot.id)
-        if b_mem.status not in ["administrator", "creator"]:
-            await message.answer(f"{ICON_CROSS} Бот не является админом в этом канале!", parse_mode="HTML")
-            return
-        u_mem = await bot.get_chat_member(chat_id=ch_input, user_id=user_id)
-        if u_mem.status not in ["administrator", "creator"]:
-            await message.answer(f"{ICON_CROSS} Вы не админ этого канала!", parse_mode="HTML")
-            return
-        def _q():
-            with get_db() as conn:
-                with conn.cursor() as cur:
-                    cur.execute(
-                        "INSERT INTO secret_channels (user_id, channel_id) VALUES (%s, %s) "
-                        "ON CONFLICT (user_id) DO UPDATE SET channel_id = EXCLUDED.channel_id",
-                        (user_id, ch_store)
-                    )
-        ch_store = await resolve_channel_id(ch_input)
-        await asyncio.to_thread(_q)
-        await state.clear()
-        kb = await main_keyboard(user_id)
-        await message.answer(f"{ICON_CHECK} Канал <b>{ch_input}</b> успешно привязан!", reply_markup=kb, parse_mode="HTML")
-    except Exception as e:
-        await message.answer(f"{ICON_CROSS} Ошибка проверки канала: {e}", parse_mode="HTML")
-
-async def notify_owner_closed(owner_id, actor_id: int, what: str):
-    """Если пост закрыл главный админ, сообщаем хозяину поста."""
-    if not owner_id or owner_id == actor_id:
-        return
-    try:
-        await bot.send_message(owner_id, f"ℹ️ Администратор закрыл ваш пост: {what}.", parse_mode="HTML")
-    except Exception:
-        pass
-
-@router.callback_query(F.data == "pub_my_posts")
-async def pub_my_posts(call: CallbackQuery):
-    if not await is_secret_publisher(call.from_user.id): return
-    def _q():
-        with get_db() as conn:
-            with conn.cursor() as cur:
-                cur.execute(
-                    "SELECT id, secret_type, message_id FROM secret_posts "
-                    "WHERE user_id = %s AND is_expired = FALSE ORDER BY id DESC",
-                    (call.from_user.id,)
-                )
-                return cur.fetchall()
-    posts = await asyncio.to_thread(_q)
-    if not posts:
-        await call.message.answer("📭 У вас нет активных опубликованных секреток.")
-        await call.answer()
-        return
-    kb_bts = []
-    for pid, stype, mid in posts:
-        kb_bts.append([IB(text=f"📌 {stype} (ID: {mid})", callback_data=f"lnk_m_sec_{pid}")])
-    await call.message.answer("📋 Ваши активные секретки:\nНажмите на пост, чтобы изменить в нём ссылку или закрыть его:", reply_markup=InlineKeyboardMarkup(inline_keyboard=kb_bts))
-    await call.answer()
-
-@router.callback_query(F.data.startswith("pub_close_"))
-async def pub_close_post(call: CallbackQuery):
-    uid = call.from_user.id
-    is_adm = await is_main_admin(uid)
-    if not is_adm and not await is_secret_publisher(uid): return
-    pid = int(call.data.split("_")[2])
-    def _q():
-        with get_db() as conn:
-            with conn.cursor() as cur:
-                cur.execute("SELECT channel_id, message_id, secret_type, is_expired, user_id FROM secret_posts WHERE id = %s", (pid,))
-                return cur.fetchone()
-    row = await asyncio.to_thread(_q)
-    if not row or row[3]:
-        await call.answer("⚠️ Пост уже завершен или не найден!", show_alert=True)
-        return
-    if not is_adm and row[4] != uid:
-        await call.answer("⚠️ Это не ваш пост!", show_alert=True)
-        return
-    await expire_secret_post(bot, pid, row[0], row[1], row[2])
-    await call.message.edit_text(f"{ICON_CHECK} Пост закрыт досрочно (ссылка стёрта).", parse_mode="HTML")
-    await notify_owner_closed(row[4], uid, f"секретка «{html.escape(str(row[2]))}»")
-    await call.answer()
-
-@router.callback_query(F.data == "pub_send_secret")
-async def pub_send_secret(call: CallbackQuery, state: FSMContext):
-    if not await is_secret_publisher(call.from_user.id): return
-    if await _pub_paused_alert(call): return
-    ch_id = await check_channel_rights(bot, call.from_user.id)
-    if not ch_id:
-        await call.message.answer(f"{ICON_CROSS} Сначала привяжите канал через меню секреток!", reply_markup=publisher_menu_kb(), parse_mode="HTML")
-        await call.answer()
-        return
-    
-    kb = InlineKeyboardMarkup(inline_keyboard=[
-        [IB(text="🔮 Обычная секретка", callback_data="pub_mode_normal")],
-        [IB(text="🌾 Особая секретка", callback_data="pub_mode_farm")]
-    ])
-    await call.message.edit_text("<b>Выберите категорию публикации:</b>", reply_markup=kb, parse_mode="HTML")
-    await state.set_state(SecretPublisherStates.waiting_for_mode)
-    await call.answer()
-
-@router.callback_query(SecretPublisherStates.waiting_for_mode, F.data == "pub_mode_normal")
-async def pub_mode_normal(call: CallbackQuery, state: FSMContext):
-    await state.update_data(is_farm=False)
-    types_d = await get_secret_types_dict()
-    if not types_d:
-        await call.message.answer(f"{ICON_CROSS} В базе нет типов секреток. Обратитесь к создателю.", parse_mode="HTML")
-        await call.answer()
-        return
-    buttons = []
-    for s_name in types_d.keys():
-        if len(f"pub_settype_{s_name}".encode()) > 64: continue
-        buttons.append([IB(text=f"🔹 {s_name}", callback_data=f"pub_settype_{s_name}")])
-    await call.message.edit_text("Выберите тип секретки:", reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons))
-    await state.set_state(SecretPublisherStates.waiting_for_type)
-    await call.answer()
-
-@router.callback_query(SecretPublisherStates.waiting_for_mode, F.data == "pub_mode_farm")
-async def pub_mode_farm(call: CallbackQuery, state: FSMContext):
-    await state.update_data(is_farm=True)
-    spec_list = await get_special_secret_types()
-    if not spec_list:
-        await call.message.answer(f"{ICON_CROSS} В базе нет особых типов секреток. Добавьте их в админ-панели!", parse_mode="HTML")
-        await call.answer()
-        return
-    buttons = []
-    for k in spec_list:
-        if len(f"pub_farm_sel_{k}".encode()) > 64: continue
-        buttons.append([IB(text=f"🌾 {k}", callback_data=f"pub_farm_sel_{k}")])
-    buttons.append([IB(style="danger", text="❌ Отмена", callback_data="pub_spec_cancel")])
-    await call.message.edit_text("🌾 <b>Выбран режим: Особая секретка</b>\n\nВыберите тип особой секретки кнопкой ниже:", reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons), parse_mode="HTML")
-    await state.set_state(SecretPublisherStates.waiting_for_farm_choice)
-    await call.answer()
-
-@router.callback_query(F.data == "pub_spec_cancel")
-async def pub_spec_cancel(call: CallbackQuery, state: FSMContext):
-    await state.clear()
-    try:
-        await call.message.edit_text("❌ Отменено. Ничего не опубликовано.", reply_markup=None)
-    except Exception:
-        pass
-    if await is_secret_publisher(call.from_user.id):
-        await call.message.answer("Меню публикатора:", reply_markup=publisher_menu_kb())
-    await call.answer()
-
-@router.callback_query(SecretPublisherStates.waiting_for_farm_choice, F.data.startswith("pub_farm_sel_"))
-async def pub_farm_choice_selected(call: CallbackQuery, state: FSMContext):
-    f_type = call.data.split("_", 3)[3]
-    await state.update_data(secret_type=f_type)
-    await call.message.edit_text(f"Выбран тип: <b>{html.escape(f_type)}</b>\n\nТеперь отправьте <b>фотографию</b> секретки:", parse_mode="HTML",
-                                 reply_markup=InlineKeyboardMarkup(inline_keyboard=[[IB(style="danger", text="❌ Отмена", callback_data="pub_spec_cancel")]]))
-    await state.set_state(SecretPublisherStates.waiting_for_photo)
-    await call.answer()
-
-@router.callback_query(SecretPublisherStates.waiting_for_type, F.data.startswith("pub_settype_"))
-async def pub_settype(call: CallbackQuery, state: FSMContext):
-    stype = call.data.split("_", 2)[2]
-    await state.update_data(secret_type=stype)
-    await call.message.edit_text(f"Выбрано: <b>{stype}</b>\n\nТеперь отправьте <b>фотографию</b> секретки:", parse_mode="HTML")
-    await state.set_state(SecretPublisherStates.waiting_for_photo)
-    await call.answer()
-
-@router.message(SecretPublisherStates.waiting_for_photo, F.photo)
-async def pub_photo(message: Message, state: FSMContext):
-    await state.update_data(photo_id=message.photo[-1].file_id)
-    await message.answer("Отлично! Теперь отправьте <b>ссылку на VIP-сервер</b> Roblox:", parse_mode="HTML")
-    await state.set_state(SecretPublisherStates.waiting_for_link)
-
-@router.message(SecretPublisherStates.waiting_for_link, F.text)
-async def pub_link(message: Message, state: FSMContext):
-    raw = message.text.strip()
-    clean = re.sub(r'\s+', '', raw)
-    clean_lower = clean.lower()
-
-    is_roblox = "roblox.com" in clean_lower
-    is_vip = ("privateserverlinkcode=" in clean_lower) or ("share?code=" in clean_lower)
-
-    if not (is_roblox and is_vip):
-        await message.answer(
-            f"{ICON_CROSS} <b>Некорректная ссылка на VIP-сервер!</b>\n\n"
-            "Бот принимает ссылки на VIP-сервера Roblox:\n"
-            "• С ПК: <code>...roblox.com/games/...?privateServerLinkCode=...</code>\n"
-            "• С телефона: <code>...roblox.com/share?code=...</code>",
-            parse_mode="HTML"
-        )
-        return
-
-    await state.update_data(link=clean)
-    data = await state.get_data()
-    stype = data["secret_type"]
-    is_farm = data.get("is_farm", False)
-
-    if is_farm:
-        tmpl = await get_setting("template_farm")
-        preview = (
-            tmpl.replace("[Тип_Особенной_Секретки]", stype)
-                .replace("[Ссылка]", clean)
-        )
-    else:
-        types_d = await get_secret_types_dict()
-        dec = types_d.get(stype, stype)
-        tmpl = await get_setting("template_active")
-        preview = (
-            tmpl.replace("[Тип_Секретки]", stype)
-                .replace("[Склоненный_Тип]", dec)
-                .replace("[Ссылка]", clean)
-        )
-        
-    conf_kb = InlineKeyboardMarkup(inline_keyboard=[[
-        IB(text="✅ Опубликовать", callback_data="pub_conf_yes"),
-        IB(style="danger", text="❌ Отмена", callback_data="pub_conf_no")
-    ]])
-    await message.answer("Предпросмотр поста:")
-    await message.answer_photo(photo=data["photo_id"], caption=preview, reply_markup=conf_kb, parse_mode="HTML")
-    await state.set_state(SecretPublisherStates.waiting_for_confirm)
-
-@router.callback_query(SecretPublisherStates.waiting_for_confirm, F.data.startswith("pub_conf_"))
-async def pub_confirm(call: CallbackQuery, state: FSMContext):
-    action = call.data.split("_")[2]
-    if action == "yes" and await _pub_paused_alert(call): return
-    
-    if action == "yes":
-        try:
-            await call.message.edit_reply_markup(reply_markup=None)
-        except Exception:
-            pass
-
-        async with publish_lock:
-            data = await state.get_data()
-            if not data or "secret_type" not in data:
-                await call.answer()
-                return
-
-            ch_id = await check_channel_rights(bot, call.from_user.id)
-            if not ch_id:
-                try:
-                    await call.message.edit_caption(
-                        caption=f"{ICON_CROSS} Ошибка: нет доступа к привязанному каналу!", 
-                        reply_markup=None, 
-                        parse_mode="HTML"
-                    )
-                except Exception:
-                    pass
-                await state.clear()
-                await call.answer()
-                return
-
-            stype = data["secret_type"]
-            is_farm = data.get("is_farm", False)
-
-            if is_farm:
-                tmpl = await get_setting("template_farm")
-                final_txt = (
-                    tmpl.replace("[Тип_Особенной_Секретки]", stype)
-                        .replace("[Ссылка]", data["link"])
-                )
-            else:
-                types_d = await get_secret_types_dict()
-                dec = types_d.get(stype, stype)
-                tmpl = await get_setting("template_active")
-                final_txt = (
-                    tmpl.replace("[Тип_Секретки]", stype)
-                        .replace("[Склоненный_Тип]", dec)
-                        .replace("[Ссылка]", data["link"])
-                )
-
-            try:
-                # 1. Карточка стаффа для админ-чата
-                staff_caption = (
-                    f"⚡️ <b>СЕКРЕТКА ДЛЯ СТАФФА (Фора {CHANNEL_DELAY_SECONDS} сек.)</b> ⚡️\n"
-                    f"<i>Пост появится в канале через {CHANNEL_DELAY_SECONDS} секунд! Предссылки получат его через {STAFF_DELAY_SECONDS} сек.</i>\n"
-                    f"👤 Опубликовал: {call.from_user.mention_html()}\n\n"
-                    f"{final_txt}"
-                )
-
-                # 2. Мгновенно отправляем фото в тему "Секретки" (в тест-режиме стаффу ничего не шлём)
-                if not TEST_MODE_ON:
-                    _sc = await bot.send_photo(
-                        chat_id=ADMIN_CHAT_ID,
-                        photo=data["photo_id"],
-                        caption=staff_caption,
-                        message_thread_id=TOPIC_SECRETS_ID,
-                        parse_mode="HTML"
-                    )
-                    await plog("secret", call.from_user.id, _sc.message_id)
-
-                # 3. Пуш-созыв стаффа
-                call_msg = (
-                    f"<b>ВНИМАНИЕ ВСЕМ АДМИНИСТРАТОРАМ!</b> 🔔\n\n"
-                    f"Вышла новая секретка: <b>{html.escape(stype)}</b>!\n"
-                    f"⏳ У вас есть <b>{STAFF_DELAY_SECONDS} секунд приоритета</b> (до рассылки предссылок), канал через {CHANNEL_DELAY_SECONDS} сек.!\n"
-                    "🏃 Заходите скорее!"
-                )
-                await call_staff(call_msg, exclude_ids=[call.from_user.id])
-
-                # 4. Сохраняем пост в БД
-                def _save():
-                    with get_db() as conn:
-                        with conn.cursor() as cur:
-                            cur.execute(
-                                "INSERT INTO secret_posts (user_id, channel_id, message_id, secret_type, base_text, photo_id, created_at, link) "
-                                "VALUES (%s, %s, 0, %s, %s, %s, CURRENT_TIMESTAMP, %s) RETURNING id",
-                                (call.from_user.id, ch_id, stype, final_txt, data.get("photo_id"), data.get("link"))
-                            )
-                            return cur.fetchone()[0]
-                
-                post_id = await asyncio.to_thread(_save)
-                spawn(counters.bump("sec", call.from_user.id))
-
-                # 2.1 Предссылки (одновременно со стаффом), с запоминанием копий
-                spawn(send_prelinks(
-                    _prelink_header(f"секретка «{html.escape(stype)}»") + final_txt,
-                    photo_id=data["photo_id"], ref=("sec", post_id), link=data.get("link")
-                ))
-
-                # 5. Отложенная отправка в канал через 30 секунд
-                spawn(
-                    publish_to_channel_delayed(
-                        channel_id=ch_id,
-                        photo_id=data["photo_id"],
-                        caption=final_txt,
-                        post_id=post_id,
-                        delay=CHANNEL_DELAY_SECONDS
-                    )
-                )
-
-                try:
-                    await call.message.edit_caption(
-                        caption=(
-                            f"{ICON_CHECK} <b>Секретка отправлена стаффу!</b>\n\n"
-                            f"⏳ В тему секреток пост уже доставлен, админы созваны.\n"
-                            f"📢 В канал <b>{ch_id}</b> выйдет ровно через {CHANNEL_DELAY_SECONDS} сек.\n"
-                            f"⏱ Таймер жизни ссылки: <b>8:30</b> (в канале будет доступна 7:30)."
-                        ),
-                        reply_markup=None, 
-                        parse_mode="HTML"
-                    )
-                except TelegramBadRequest:
-                    pass
-
-            except Exception as e:
-                try:
-                    await call.message.edit_caption(
-                        caption=f"{ICON_CROSS} Ошибка публикации: {e}", 
-                        reply_markup=None, 
-                        parse_mode="HTML"
-                    )
-                except TelegramBadRequest:
-                    pass
-            finally:
-                await state.clear()
-    else:
-        try:
-            await call.message.edit_caption(
-                caption=f"{ICON_CROSS} Публикация отменена.", 
-                reply_markup=None, 
-                parse_mode="HTML"
-            )
-        except TelegramBadRequest:
-            pass
-        await state.clear()
-
-    await call.answer()
-
-# ----------------------------------------------------------------------
-# СОХРАНЁННЫЕ НИКИ ПУБЛИКАТОРОВ (до 5 штук на человека)
-# ----------------------------------------------------------------------
-PN_LIMIT = 5
-PN_PENDING: dict = {}   # token -> (uid, nick, rbx_id, ts)
-
-def _pn_profile(nick: str, rbx_id) -> str:
-    if rbx_id:
-        return f"<a href='https://www.roblox.com/users/{rbx_id}/profile'>{html.escape(nick)}</a>"
-    return f"<code>{html.escape(nick)}</code>"
-
-async def _pn_list(uid: int) -> list:
-    try:
-        return await _db_all("SELECT id, nick, rbx_id FROM publisher_nicks WHERE user_id = %s ORDER BY last_used DESC", (uid,))
-    except Exception as e:
-        logging.warning(f"Не удалось получить сохранённые ники: {e}")
-        return []
-
-def _pn_kb(rows: list, kind: str):
-    if not rows:
-        return None
-    kb = [[IB(text=f"👤 {r[1]}", callback_data=f"pn_use:{kind}:{r[0]}"),
-           IB(text="🗑", callback_data=f"pn_del:{kind}:{r[0]}")] for r in rows]
-    return InlineKeyboardMarkup(inline_keyboard=kb)
-
-async def _pn_prompt(target: Message, uid: int, kind: str, title: str):
-    rows = await _pn_list(uid)
-    if rows:
-        text = (f"{title}\n\n1. Введите ваш <b>ник в Roblox</b> или выберите сохранённый ниже "
-                "(🗑 удаляет ник из списка):")
-    else:
-        text = f"{title}\n\n1. Введите ваш <b>ник в Roblox</b>:"
-    await target.answer(text, reply_markup=_pn_kb(rows, kind), parse_mode="HTML")
-
-async def _pn_offer_save(target: Message, uid: int, nick: str, rbx_id):
-    """После нового проверенного ника спрашивает, сохранить ли его на будущее."""
-    if not rbx_id:
-        return
-    try:
-        if await _db_one("SELECT 1 FROM publisher_nicks WHERE user_id = %s AND nick_lower = %s", (uid, nick.lower())):
-            await _db_exec("UPDATE publisher_nicks SET last_used = CURRENT_TIMESTAMP WHERE user_id = %s AND nick_lower = %s", (uid, nick.lower()))
-            return
-    except Exception as e:
-        logging.warning(f"Сохранённые ники: {e}")
-        return
-    now = time.time()
-    for k in [k for k, v in PN_PENDING.items() if now - v[3] > 3600]:
-        PN_PENDING.pop(k, None)
-    token = uuid.uuid4().hex[:8]
-    PN_PENDING[token] = (uid, nick, rbx_id, now)
-    kb = InlineKeyboardMarkup(inline_keyboard=[[
-        IB(text="💾 Сохранить", callback_data=f"pn_save:{token}"),
-        IB(text="Не сохранять", callback_data=f"pn_no:{token}"),
-    ]])
-    await target.answer(f"💾 Сохранить ник <b>{html.escape(nick)}</b> на будущее? В следующий раз его можно будет выбрать одной кнопкой.",
-                        reply_markup=kb, parse_mode="HTML")
-
-@router.callback_query(F.data.startswith("pn_save:"))
-async def pn_save_cb(call: CallbackQuery):
-    token = call.data.split(":", 1)[1]
-    item = PN_PENDING.get(token)
-    if not item or item[0] != call.from_user.id:
-        await call.answer("Предложение устарело.", show_alert=True)
-        try: await call.message.delete()
-        except Exception: pass
-        return
-    uid, nick, rbx_id, _ = item
-    rows = await _pn_list(uid)
-    if len(rows) >= PN_LIMIT:
-        oldest = rows[-1]
-        kb = InlineKeyboardMarkup(inline_keyboard=[[
-            IB(text=f"Заменить «{oldest[1]}»", callback_data=f"pn_rep:{token}"),
-            IB(text="Не сохранять", callback_data=f"pn_no:{token}"),
-        ]])
-        await call.message.edit_text(
-            f"У вас уже {PN_LIMIT} сохранённых ников (максимум). Заменить самый давний — <b>{html.escape(oldest[1])}</b> — на <b>{html.escape(nick)}</b>?",
-            reply_markup=kb, parse_mode="HTML")
-        await call.answer()
-        return
-    await _db_exec("INSERT INTO publisher_nicks (user_id, nick, nick_lower, rbx_id) VALUES (%s,%s,%s,%s) "
-                   "ON CONFLICT (user_id, nick_lower) DO UPDATE SET last_used = CURRENT_TIMESTAMP", (uid, nick, nick.lower(), rbx_id))
-    PN_PENDING.pop(token, None)
-    await call.message.edit_text(f"{ICON_CHECK} Ник <b>{html.escape(nick)}</b> сохранён.", parse_mode="HTML")
-    await call.answer()
-
-@router.callback_query(F.data.startswith("pn_rep:"))
-async def pn_replace_cb(call: CallbackQuery):
-    token = call.data.split(":", 1)[1]
-    item = PN_PENDING.get(token)
-    if not item or item[0] != call.from_user.id:
-        await call.answer("Предложение устарело.", show_alert=True)
-        return
-    uid, nick, rbx_id, _ = item
-    rows = await _pn_list(uid)
-    if len(rows) >= PN_LIMIT:
-        await _db_exec("DELETE FROM publisher_nicks WHERE id = %s AND user_id = %s", (rows[-1][0], uid))
-    await _db_exec("INSERT INTO publisher_nicks (user_id, nick, nick_lower, rbx_id) VALUES (%s,%s,%s,%s) "
-                   "ON CONFLICT (user_id, nick_lower) DO UPDATE SET last_used = CURRENT_TIMESTAMP", (uid, nick, nick.lower(), rbx_id))
-    PN_PENDING.pop(token, None)
-    await call.message.edit_text(f"{ICON_CHECK} Ник <b>{html.escape(nick)}</b> сохранён, самый давний удалён.", parse_mode="HTML")
-    await call.answer()
-
-@router.callback_query(F.data.startswith("pn_no:"))
-async def pn_no_cb(call: CallbackQuery):
-    PN_PENDING.pop(call.data.split(":", 1)[1], None)
-    try: await call.message.delete()
-    except Exception: pass
-    await call.answer("Не сохраняю.")
-
-@router.callback_query(F.data.startswith("pn_del:"))
-async def pn_del_cb(call: CallbackQuery):
-    try:
-        _, kind, rid = call.data.split(":")
-        rid = int(rid)
-    except ValueError:
-        await call.answer(); return
-    await _db_exec("DELETE FROM publisher_nicks WHERE id = %s AND user_id = %s", (rid, call.from_user.id))
-    rows = await _pn_list(call.from_user.id)
-    try:
-        await call.message.edit_reply_markup(reply_markup=_pn_kb(rows, kind))
-    except Exception:
-        pass
-    await call.answer("Ник удалён из списка.")
-
-@router.callback_query(F.data.startswith("pn_use:"))
-async def pn_use_cb(call: CallbackQuery, state: FSMContext):
-    try:
-        _, kind, rid = call.data.split(":")
-        rid = int(rid)
-    except ValueError:
-        await call.answer(); return
-    cur = await state.get_state()
-    want = {"sab": SaboteurPublisherStates.waiting_for_nick.state, "farm": FarmPublisherStates.waiting_for_nick.state}.get(kind)
-    if cur != want:
-        await call.answer("Эта кнопка уже неактуальна. Начните публикацию заново.", show_alert=True)
-        return
-    row = await _db_one("SELECT nick, rbx_id FROM publisher_nicks WHERE id = %s AND user_id = %s", (rid, call.from_user.id))
-    if not row:
-        await call.answer("Ник уже удалён.", show_alert=True); return
-    await _db_exec("UPDATE publisher_nicks SET last_used = CURRENT_TIMESTAMP WHERE id = %s", (rid,))
-    await call.answer()
-    if kind == "sab":
-        await _sab_nick_accept(call.message, state, row[0], row[1])
-    else:
-        await _farm_nick_accept(call.message, state, row[0], row[1])
-
-# ----------------------------------------------------------------------
-# СИСТЕМА ПУБЛИКАЦИИ САБОТЕРА (ЖИВОЙ ПОСТ + ДИНАМИЧЕСКАЯ СКЛЕЙКА)
-# ----------------------------------------------------------------------
-@router.callback_query(F.data == "pub_send_saboteur")
-async def pub_send_saboteur(call: CallbackQuery, state: FSMContext):
-    if not await is_secret_publisher(call.from_user.id): return
-    if await _pub_paused_alert(call): return
-    ch_id = await check_channel_rights(bot, call.from_user.id)
-    if not ch_id:
-        await call.message.answer(f"{ICON_CROSS} Сначала привяжите канал через меню секреток!", reply_markup=publisher_menu_kb(), parse_mode="HTML")
-        await call.answer()
-        return
-
-    # Ограничение: 1 активный сервер на обычного человека. Главным админам - бесконечно
-    if not await is_main_admin(call.from_user.id):
-        user_active = await count_user_active_saboteurs(call.from_user.id)
-        if user_active >= 1:
-            await call.answer("❌ У вас уже есть активный сервер саботера! Завершите его, прежде чем добавлять новый.", show_alert=True)
-            return
-
-    await state.clear()
-    await state.set_state(SaboteurPublisherStates.waiting_for_nick)
-    await _pn_prompt(call.message, call.from_user.id, "sab", "🕵️ <b>Поиск саботера</b>")
-    await call.answer()
-
-async def _sab_nick_accept(msg: Message, state: FSMContext, official_name: str, rbx_id):
-    profile_str = _pn_profile(official_name, rbx_id)
-    await state.update_data(sab_nick=profile_str, sab_raw_nick=official_name)
-    await state.set_state(SaboteurPublisherStates.waiting_for_method)
-    await msg.answer(
-        f"{ICON_CHECK} Ник зафиксирован: {profile_str}\n\n"
-        "2. Введите <b>метод поиска</b> (разрешены только цифры и символы <code>/ \\ | -</code>, например: <code>4/20</code> или <code>4/40</code>):",
-        parse_mode="HTML",
-        link_preview_options=LinkPreviewOptions(is_disabled=True)
-    )
-
-@router.message(SaboteurPublisherStates.waiting_for_nick, F.text)
-async def saboteur_nick_proc(message: Message, state: FSMContext):
-    nick_input = message.text.strip()
-    rbx_info = await check_roblox_username(nick_input)
-    name = rbx_info["name"] if rbx_info else nick_input
-    rid = rbx_info["id"] if rbx_info else None
-    await _sab_nick_accept(message, state, name, rid)
-    await _pn_offer_save(message, message.from_user.id, name, rid)
-
-@router.message(SaboteurPublisherStates.waiting_for_method, F.text)
-async def saboteur_method_proc(message: Message, state: FSMContext):
-    m_text = message.text.strip()
-    if not re.fullmatch(r"^[0-9/\\|\-\s]+$", m_text):
-        await message.answer(
-            f"{ICON_CROSS} <b>Некорректный формат метода!</b>\n\n"
-            "Разрешено вводить только цифры и символы <code>/ \\ | -</code> (например: <code>4/20</code>, <code>4/40</code>, <code>2\\10</code>). Попробуйте снова:",
-            parse_mode="HTML"
-        )
-        return
-
-    await state.update_data(sab_method=m_text)
-    await state.set_state(SaboteurPublisherStates.waiting_for_friends)
-
-    kb = InlineKeyboardMarkup(inline_keyboard=[[
-        IB(text="🟢 Принимаю", callback_data="sab_fr_yes"),
-        IB(text="🔴 Не принимаю", callback_data="sab_fr_no")
-    ]])
-    await message.answer(f"{ICON_CHECK} Метод: <code>{html.escape(m_text)}</code>\n\n3. Принимаете ли вы заявки в друзья на сервере?", reply_markup=kb, parse_mode="HTML")
-
-@router.callback_query(SaboteurPublisherStates.waiting_for_friends, F.data.startswith("sab_fr_"))
-async def saboteur_friends_proc(call: CallbackQuery, state: FSMContext):
-    ans = "Принимает" if call.data == "sab_fr_yes" else "Не принимает"
-    await state.update_data(sab_friends=ans)
-    await state.set_state(SaboteurPublisherStates.waiting_for_link)
-    await call.message.edit_text(f"Статус друзей: <b>{ans}</b>\n\n4. Теперь отправьте <b>ссылку на VIP-сервер</b> Roblox:", parse_mode="HTML")
-    await call.answer()
-
-@router.message(SaboteurPublisherStates.waiting_for_link, F.text)
-async def saboteur_link_proc(message: Message, state: FSMContext):
-    raw = message.text.strip()
-    clean = re.sub(r'\s+', '', raw)
-    clean_lower = clean.lower()
-
-    is_roblox = "roblox.com" in clean_lower
-    is_vip = ("privateserverlinkcode=" in clean_lower) or ("share?code=" in clean_lower)
-
-    if not (is_roblox and is_vip):
-        await message.answer(
-            f"{ICON_CROSS} <b>Некорректная ссылка на VIP-сервер!</b>\n"
-            "Отправьте корректную ссылку на Roblox VIP сервер.",
-            parse_mode="HTML"
-        )
-        return
-
-    await state.update_data(link=clean, sab_link=clean)
-    data = await state.get_data()
-
-    user = message.from_user
-    tg_display = f"@{user.username}" if user.username else get_user_mention(user)
-    await state.update_data(sab_tg=tg_display)
-
-    preview_text = (
-        "🕵️ <b>Предпросмотр данных вашего сервера:</b>\n\n"
-        f"• Искатель: {tg_display}\n"
-        f"• Ник в Roblox: {data['sab_nick']}\n"
-        f"• Метод поиска: <code>{html.escape(data['sab_method'])}</code>\n"
-        f"• Заявки в друзья: <b>{data['sab_friends']}</b>\n"
-        f"• Ссылка: {clean}\n\n"
-        "<i>Подтвердите публикацию:</i>"
-    )
-
-    conf_kb = InlineKeyboardMarkup(inline_keyboard=[[
-        IB(text="✅ Опубликовать", callback_data="sab_conf_yes"),
-        IB(style="danger", text="❌ Отмена", callback_data="sab_conf_no")
-    ]])
-    await message.answer(preview_text, reply_markup=conf_kb, parse_mode="HTML", link_preview_options=LinkPreviewOptions(is_disabled=True))
-    await state.set_state(SaboteurPublisherStates.waiting_for_confirm)
-
-# ----------------------------------------------------------------------
-# ОТЛОЖЕННАЯ ПУБЛИКАЦИЯ (саботёр, фарм, исследователь): сразу / 1 / 3 / 5 минут
-# ----------------------------------------------------------------------
-_PENDING_DELAYED: dict = {}   # token -> (task, owner_id)
-_DELAY_TITLES = {"sab": "сервер саботера", "farm": "фарм сервер", "res": "бейдж исследователя"}
-
-def delay_kb(kind: str):
-    return InlineKeyboardMarkup(inline_keyboard=[
-        [IB(text="⚡ Сразу", callback_data=f"dly_{kind}_0")],
-        [IB(text="⏱ Через 1 минуту", callback_data=f"dly_{kind}_1"),
-         IB(text="⏱ Через 3 минуты", callback_data=f"dly_{kind}_3")],
-        [IB(text="⏱ Через 5 минут", callback_data=f"dly_{kind}_5")],
-        [IB(style="danger", text="❌ Отмена", callback_data=f"dly_{kind}_x")],
-    ])
-
-async def _sab_core(user, data, ch_id) -> tuple:
-    async with saboteur_lock:
-        active_post = await get_active_saboteur_post(ch_id)
-        post_id = 0
-        if not active_post:
-            def _create_p():
-                with get_db() as conn:
-                    with conn.cursor() as cur:
-                        cur.execute(
-                            "INSERT INTO saboteur_posts (channel_id, message_id, is_active) VALUES (%s, 0, TRUE) RETURNING id",
-                            (ch_id,)
-                        )
-                        return cur.fetchone()[0]
-            post_id = await asyncio.to_thread(_create_p)
-        else:
-            post_id = active_post["id"]
-
-        def _save_srv():
-            with get_db() as conn:
-                with conn.cursor() as cur:
-                    cur.execute("""
-                        INSERT INTO saboteur_servers (post_id, user_id, roblox_nick, tg_user, link, search_method, accepts_friends, is_active)
-                        VALUES (%s, %s, %s, %s, %s, %s, %s, TRUE) RETURNING id
-                    """, (post_id, user.id, data["sab_nick"], data["sab_tg"], data["sab_link"], data["sab_method"], data["sab_friends"]))
-                    return cur.fetchone()[0]
-        srv_id = await asyncio.to_thread(_save_srv)
-        spawn(counters.bump("sab", user.id))
-
-    spawn(send_prelinks(
-        _prelink_header("поиск саботера") +
-        f"• Ник Roblox: {data['sab_nick']}\n"
-        f"• Метод: <code>{html.escape(data['sab_method'])}</code>\n"
-        f"• В друзья: <b>{data['sab_friends']}</b>\n"
-        f"• Ссылка: {data['sab_link']}",
-        ref=("sab", srv_id), link=data["sab_link"]
-    ))
-    staff_sab_text = (
-        f"⚡️ <b>ПОИСК САБОТЕРА ДЛЯ СТАФФА (Фора {CHANNEL_DELAY_SECONDS} сек.)</b> ⚡️\n"
-        f"<i>Сервер появится в канале через {CHANNEL_DELAY_SECONDS} секунд! Предссылки получат его через {STAFF_DELAY_SECONDS} сек.</i>\n"
-        f"👤 Опубликовал: {user.mention_html()}\n\n"
-        f"• Ник Roblox: {data['sab_nick']}\n"
-        f"• Метод: <code>{html.escape(data['sab_method'])}</code>\n"
-        f"• В друзья: <b>{data['sab_friends']}</b>\n"
-        f"• Ссылка: {data['sab_link']}"
-    )
-    try:
-        if not TEST_MODE_ON:
-            _sm = await bot.send_message(
-                chat_id=ADMIN_CHAT_ID, text=staff_sab_text, message_thread_id=TOPIC_SECRETS_ID,
-                parse_mode="HTML", link_preview_options=LinkPreviewOptions(is_disabled=True)
-            )
-            await plog("saboteur", user.id, _sm.message_id)
-    except Exception as ex_st:
-        logging.warning(f"Ошибка карточки стаффу (саботер): {ex_st}")
-    await call_staff(f"<b>Новый сервер саботера!</b> У вас {STAFF_DELAY_SECONDS} сек. приоритета до предссылок (канал через {CHANNEL_DELAY_SECONDS} сек.)!", exclude_ids=[user.id])
-    spawn(publish_saboteur_delayed(ch_id, post_id, delay=CHANNEL_DELAY_SECONDS))
-    return True, (
-        f"{ICON_CHECK} <b>Сервер саботера принят!</b>\n\n"
-        f"⏳ Админы созваны, пост в канале <b>{ch_id}</b> выйдет/обновится ровно через {CHANNEL_DELAY_SECONDS} сек.\n"
-        "Управлять своими серверами можно через меню <b>«Мои сервера саботера»</b>."
-    )
-
-async def _farm_core(user, data, ch_id) -> tuple:
-    async with farm_lock:
-        if not await is_main_admin(user.id):
-            if await count_user_active_farms(user.id) >= 1:
-                return False, "❌ У вас уже есть активный фарм сервер!"
-        active_post = await get_active_farm_post(ch_id)
-        if not active_post:
-            def _create_p():
-                with get_db() as conn:
-                    with conn.cursor() as cur:
-                        cur.execute(
-                            "INSERT INTO farm_posts (channel_id, message_id, is_active) VALUES (%s, 0, TRUE) RETURNING id",
-                            (ch_id,)
-                        )
-                        return cur.fetchone()[0]
-            post_id = await asyncio.to_thread(_create_p)
-        else:
-            post_id = active_post["id"]
-
-        def _save_srv():
-            with get_db() as conn:
-                with conn.cursor() as cur:
-                    cur.execute("""
-                        INSERT INTO farm_servers (post_id, user_id, roblox_nick, tg_user, sections_count, link, accepts_friends, effects_allowed, is_active)
-                        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, TRUE) RETURNING id
-                    """, (post_id, user.id, data["farm_nick"], data["farm_tg"], data["farm_sections"], data["farm_link"], data["farm_friends"], bool(data.get("farm_effects"))))
-                    return cur.fetchone()[0]
-        srv_id = await asyncio.to_thread(_save_srv)
-        spawn(counters.bump("farm", user.id))
-
-    spawn(send_prelinks(
-        _prelink_header("фарм сервер") +
-        f"• Ник Roblox: {data['farm_nick']}\n"
-        f"• Секций: <b>{data['farm_sections']}</b>\n"
-        f"• В друзья: <b>{data['farm_friends']}</b>\n"
-        f"• Эффекты: <b>{'разрешены' if data.get('farm_effects') else 'нет'}</b>\n"
-        f"• Ссылка: {html.escape(data['farm_link'], quote=False)}",
-        ref=("farm", srv_id), link=data["farm_link"]
-    ))
-    staff_text = (
-        f"⚡️ <b>ФАРМ СЕРВЕР ДЛЯ СТАФФА (Фора {CHANNEL_DELAY_SECONDS} сек.)</b> ⚡️\n"
-        f"<i>Сервер появится в канале через {CHANNEL_DELAY_SECONDS} секунд! Предссылки получат его через {STAFF_DELAY_SECONDS} сек.</i>\n"
-        f"👤 Опубликовал: {user.mention_html()}\n\n"
-        f"• Ник Roblox: {data['farm_nick']}\n"
-        f"• Секций: <b>{data['farm_sections']}</b>\n"
-        f"• В друзья: <b>{data['farm_friends']}</b>\n"
-        f"• Эффекты: <b>{'разрешены' if data.get('farm_effects') else 'нет'}</b>\n"
-        f"• Ссылка: {html.escape(data['farm_link'], quote=False)}"
-    )
-    try:
-        if not TEST_MODE_ON:
-            _sm = await bot.send_message(
-                chat_id=ADMIN_CHAT_ID, text=staff_text, message_thread_id=TOPIC_SECRETS_ID,
-                parse_mode="HTML", link_preview_options=LinkPreviewOptions(is_disabled=True)
-            )
-            await plog("farm", user.id, _sm.message_id)
-    except Exception as ex_st:
-        logging.warning(f"Ошибка карточки стаффу (фарм): {ex_st}")
-    await call_staff(f"<b>Новый фарм сервер!</b> У вас {STAFF_DELAY_SECONDS} сек. приоритета до предссылок (канал через {CHANNEL_DELAY_SECONDS} сек.)!", exclude_ids=[user.id])
-    spawn(publish_farm_delayed(ch_id, post_id, user.id, user.mention_html(), delay=CHANNEL_DELAY_SECONDS))
-    return True, (
-        f"{ICON_CHECK} <b>Фарм сервер принят!</b>\n\n"
-        f"⏳ Админы созваны, пост в канале <b>{ch_id}</b> выйдет/обновится ровно через {CHANNEL_DELAY_SECONDS} сек.\n"
-        "Управлять своими серверами можно через меню <b>«Мои сервера фарма»</b>."
-    )
-
-async def _res_core(user, data, ch_id) -> tuple:
-    link = data["res_link"]
-    text = await render_researcher_active(link)
-    has_photo = os.path.exists(RESEARCHER_PHOTO)
-    if not has_photo:
-        logging.warning(f"Файл {RESEARCHER_PHOTO} не найден, бейдж исследователя публикуется без фото.")
-    try:
-        if userbot:
-            target_peer = _channel_peer(ch_id)
-            parsed_text, entities = await parse_telethon_custom_emojis(userbot, text)
-            if has_photo:
-                sent = await _ub_send_photo("[Исследователь]", target_peer, RESEARCHER_PHOTO, parsed_text, entities, rich_src=text)
-            else:
-                sent = await _ub_send_text("[Исследователь]", target_peer, parsed_text, entities, rich_src=text)
-            msg_id = sent.id
-        else:
-            if has_photo:
-                sent = await bot.send_photo(chat_id=ch_id, photo=FSInputFile(RESEARCHER_PHOTO), caption=_bot_tpl(text), parse_mode="HTML")
-            else:
-                sent = await bot.send_message(chat_id=ch_id, text=_bot_tpl(text), parse_mode="HTML", link_preview_options=LinkPreviewOptions(is_disabled=True))
-            msg_id = sent.message_id
-
-        def _save():
-            with get_db() as conn:
-                with conn.cursor() as cur:
-                    cur.execute(
-                        "INSERT INTO researcher_badges (user_id, channel_id, message_id, link) VALUES (%s, %s, %s, %s)",
-                        (user.id, ch_id, msg_id, link)
-                    )
-        await asyncio.to_thread(_save)
-        spawn(counters.bump("res", user.id))
-        return True, (
-            f"{ICON_CHECK} <b>Бейдж исследователь опубликован в канале!</b>\n"
-            "Когда он перестанет быть актуальным, закройте его в «📋 Мои бейджи исследователя»."
-        )
-    except Exception as e:
-        logging.error(f"Ошибка публикации бейджа исследователя: {e}", exc_info=True)
-        return False, f"{ICON_CROSS} Ошибка публикации в канал: {html.escape(str(e))}"
-
-async def _publish_core(kind: str, user, data: dict, ch_id) -> tuple:
-    if _pub_paused():
-        return False, PAUSED_HTML      # в т. ч. для отложенных постов, которые «созрели» уже во время паузы
-    if kind == "sab":
-        return await _sab_core(user, data, ch_id)
-    if kind == "farm":
-        return await _farm_core(user, data, ch_id)
-    return await _res_core(user, data, ch_id)
-
-class _StoredUser:
-    """Минимальная замена aiogram User для публикации, восстановленной из БД после перезапуска."""
-    def __init__(self, uid: int, full_name: str = "", username: str | None = None):
-        self.id = uid
-        self.full_name = full_name or str(uid)
-        self.first_name = self.full_name
-        self.username = username
-
-    def mention_html(self, name: str | None = None) -> str:
-        return f'<a href="tg://user?id={self.id}">{html.escape(name or self.full_name)}</a>'
-
-def _dly_save_sync(token, kind, user, data, minutes, chat_id, msg_id):
-    import json
-    with get_db() as conn:
-        with conn.cursor() as cur:
-            cur.execute(
-                "INSERT INTO delayed_publishes (token, kind, user_id, user_name, user_username, data, run_at, chat_id, msg_id, status) "
-                "VALUES (%s, %s, %s, %s, %s, %s, CURRENT_TIMESTAMP + (%s * INTERVAL '1 minute'), %s, %s, 'pending')",
-                (token, kind, user.id, getattr(user, "full_name", None), getattr(user, "username", None),
-                 json.dumps(data, ensure_ascii=False, default=str), int(minutes), chat_id, msg_id)
-            )
-
-def _dly_set_status_sync(token, new, old=None):
-    with get_db() as conn:
-        with conn.cursor() as cur:
-            if old:
-                cur.execute("UPDATE delayed_publishes SET status = %s WHERE token = %s AND status = %s RETURNING token", (new, token, old))
-                return cur.fetchone() is not None
-            cur.execute("UPDATE delayed_publishes SET status = %s WHERE token = %s", (new, token))
-            return True
-
-async def _delayed_publish(kind: str, user, data: dict, wait_seconds: float, token: str, chat_id: int, msg_id: int):
-    try:
-        await asyncio.sleep(max(0.0, wait_seconds))
-    except asyncio.CancelledError:
-        return      # отмену пользователя уже записал обработчик; при остановке бота запись остаётся «pending»
-    _PENDING_DELAYED.pop(token, None)
-    try:
-        taken = await asyncio.to_thread(_dly_set_status_sync, token, "running", "pending")
-    except Exception as e:
-        logging.error(f"Не удалось взять отложенную публикацию {token}: {e}")
-        taken = True
-    if not taken:
-        return      # отменена или уже взята
-    try:
-        ch_id = await check_channel_rights(bot, user.id)
-        if not ch_id:
-            ok, text = False, f"{ICON_CROSS} Канал не привязан, пост не опубликован."
-        else:
-            ok, text = await _publish_core(kind, user, data, ch_id)
-    except Exception as e:
-        logging.error(f"Ошибка отложенной публикации ({kind}): {e}", exc_info=True)
-        ok, text = False, f"{ICON_CROSS} Ошибка публикации: {html.escape(str(e))}"
-    try:
-        await asyncio.to_thread(_dly_set_status_sync, token, "done")
-    except Exception:
-        pass
-    try:
-        await bot.edit_message_text(chat_id=chat_id, message_id=msg_id, text=text, reply_markup=None, parse_mode="HTML")
-    except Exception:
-        try:
-            await bot.send_message(chat_id, text, parse_mode="HTML")
-        except Exception:
-            pass
-
-async def _restore_delayed_publishes():
-    """После перезапуска бота возвращает в работу отложенные публикации (1/3/5 минут) и «фору» постов в канал."""
-    import json
-    try:
-        def _load():
-            with get_db() as conn:
-                with conn.cursor() as cur:
-                    cur.execute("DELETE FROM delayed_publishes WHERE status <> 'pending' AND run_at < CURRENT_TIMESTAMP - INTERVAL '2 days'")
-                    cur.execute(
-                        "SELECT token, kind, user_id, user_name, user_username, data, chat_id, msg_id, "
-                        "EXTRACT(EPOCH FROM (run_at - CURRENT_TIMESTAMP)) FROM delayed_publishes WHERE status = 'pending'"
-                    )
-                    return cur.fetchall()
-        rows = await asyncio.to_thread(_load)
-    except Exception as e:
-        logging.error(f"Не удалось прочитать отложенные публикации: {e}", exc_info=True)
-        rows = []
-    for token, kind, uid, uname, uusername, data_s, chat_id, msg_id, remaining in rows:
-        remaining = float(remaining or 0)
-        if remaining < -PUBLISH_MAX_LATE:
-            await asyncio.to_thread(_dly_set_status_sync, token, "expired")
-            try:
-                await bot.send_message(
-                    chat_id,
-                    f"{ICON_CROSS} Бот перезапускался, и ваша отложенная публикация не успела выйти. "
-                    "Ссылка могла устареть, поэтому пост не опубликован. Отправьте его заново.",
-                    parse_mode="HTML"
-                )
-            except Exception:
-                pass
-            continue
-        try:
-            data = json.loads(data_s or "{}")
-        except Exception:
-            data = {}
-        user = _StoredUser(uid, uname or "", uusername)
-        task = spawn(_delayed_publish(kind, user, data, remaining, token, chat_id, msg_id))
-        _PENDING_DELAYED[token] = (task, uid)
-        logging.info(f"Восстановлена отложенная публикация {token} ({kind}), выйдет через {max(0, int(remaining))} сек.")
-
-    # фора перед выходом в канал (секретки, саботёр, фарм)
-    for table in _DUE_TABLES:
-        try:
-            def _q(t=table):
-                with get_db() as conn:
-                    with conn.cursor() as cur:
-                        extra = " AND (message_id IS NULL OR message_id = 0)" if t == "secret_posts" else ""
-                        sel = "id, channel_id, EXTRACT(EPOCH FROM (publish_due - CURRENT_TIMESTAMP))"
-                        if t == "secret_posts":
-                            sel += ", photo_id, base_text"
-                        cur.execute(f"SELECT {sel} FROM {t} WHERE publish_due IS NOT NULL{extra}")
-                        return cur.fetchall()
-            found = await asyncio.to_thread(_q)
-        except Exception as e:
-            logging.error(f"Не удалось прочитать очередь публикаций {table}: {e}", exc_info=True)
-            continue
-        for row in found:
-            post_id, ch_id, remaining = row[0], row[1], float(row[2] or 0)
-            if remaining < -PUBLISH_MAX_LATE:
-                await _clear_due(table, post_id)
-                logging.warning(f"{table} #{post_id}: просрочена на {int(-remaining)} сек., публикация пропущена.")
-                continue
-            delay = max(0, int(remaining))
-            if table == "secret_posts":
-                if not row[3]:
-                    await _clear_due(table, post_id)
-                    continue
-                spawn(publish_to_channel_delayed(ch_id, row[3], row[4] or "", post_id, delay=delay))
-            elif table == "saboteur_posts":
-                spawn(publish_saboteur_delayed(ch_id, post_id, delay=delay))
-            else:
-                def _pub():
-                    with get_db() as conn:
-                        with conn.cursor() as cur:
-                            cur.execute("SELECT user_id FROM farm_servers WHERE post_id = %s ORDER BY id DESC LIMIT 1", (post_id,))
-                            r = cur.fetchone()
-                            return r[0] if r else 0
-                pub_id = await asyncio.to_thread(_pub)
-                spawn(publish_farm_delayed(ch_id, post_id, pub_id, f'<a href="tg://user?id={pub_id}">{pub_id}</a>', delay=delay))
-            logging.info(f"Восстановлена публикация {table} #{post_id}, выйдет через {delay} сек.")
-
-async def _ask_delay(call: CallbackQuery, state: FSMContext, kind: str, need_key: str):
-    if await _pub_paused_alert(call): return
-    data = await state.get_data()
-    if not data or need_key not in data:
-        await call.answer()
-        return
-    st = {"sab": SaboteurPublisherStates, "farm": FarmPublisherStates, "res": ResearcherPublisherStates}[kind].waiting_for_delay
-    await state.set_state(st)
-    await call.message.edit_text(
-        f"⏱ <b>Когда опубликовать {_DELAY_TITLES[kind]}?</b>\n\n"
-        "Выберите «Сразу» или отложите публикацию. До выхода поста ссылку никто не увидит, отложенный пост можно отменить.",
-        reply_markup=delay_kb(kind), parse_mode="HTML"
-    )
-    await call.answer()
-
-@router.callback_query(
-    StateFilter(SaboteurPublisherStates.waiting_for_delay, FarmPublisherStates.waiting_for_delay, ResearcherPublisherStates.waiting_for_delay),
-    F.data.startswith("dly_")
-)
-async def delay_choice_proc(call: CallbackQuery, state: FSMContext):
-    parts = call.data.split("_")
-    if len(parts) != 3 or parts[1] not in _DELAY_TITLES:
-        await call.answer()
-        return
-    kind, val = parts[1], parts[2]
-    if val == "x":
-        await state.clear()
-        await call.message.edit_text(f"{ICON_CROSS} Публикация отменена.", parse_mode="HTML")
-        await call.answer()
-        return
-    if await _pub_paused_alert(call): return
-    try:
-        minutes = int(val)
-    except ValueError:
-        await call.answer()
-        return
-    data = await state.get_data()
-    await state.clear()
-    user = call.from_user
-    ch_id = await check_channel_rights(bot, user.id)
-    if not ch_id:
-        await call.message.edit_text(f"{ICON_CROSS} Канал не привязан!", parse_mode="HTML")
-        await call.answer()
-        return
-    if minutes == 0:
-        await call.answer()
-        ok, text = await _publish_core(kind, user, data, ch_id)
-        await call.message.edit_text(text, parse_mode="HTML")
-        return
-    token = uuid.uuid4().hex[:10]
-    try:
-        await asyncio.to_thread(_dly_save_sync, token, kind, user, data, minutes, call.message.chat.id, call.message.message_id)
-    except Exception as e:
-        logging.error(f"Не удалось сохранить отложенную публикацию: {e}", exc_info=True)
-    task = spawn(_delayed_publish(kind, user, data, minutes * 60, token, call.message.chat.id, call.message.message_id))
-    _PENDING_DELAYED[token] = (task, user.id)
-    word = "минуту" if minutes == 1 else ("минуты" if minutes < 5 else "минут")
-    await call.message.edit_text(
-        f"⏳ <b>Пост выйдет через {minutes} {word}.</b>\nДо этого момента ссылку никто не получит. Передумали, нажмите кнопку ниже.",
-        reply_markup=InlineKeyboardMarkup(inline_keyboard=[[IB(style="danger", text="❌ Отменить публикацию", callback_data=f"dlycancel_{token}")]]),
-        parse_mode="HTML"
-    )
-    await call.answer()
-
-@router.callback_query(F.data.startswith("dlycancel_"))
-async def delay_cancel_proc(call: CallbackQuery):
-    token = call.data.split("_", 1)[1]
-    row = await _db_one("SELECT user_id, status FROM delayed_publishes WHERE token = %s", (token,))
-    item = _PENDING_DELAYED.get(token)
-    if not row and not item:
-        await call.answer("Пост уже опубликован или отменён.", show_alert=True)
-        return
-    owner_id = row[0] if row else item[1]
-    if call.from_user.id != owner_id and not await is_main_admin(call.from_user.id):
-        await call.answer("Это не ваш пост.", show_alert=True)
-        return
-    if row:
-        ok = await asyncio.to_thread(_dly_set_status_sync, token, "cancelled", "pending")
-        if not ok:
-            await call.answer("Пост уже опубликован или отменён.", show_alert=True)
-            return
-    item = _PENDING_DELAYED.pop(token, None)
-    if item:
-        item[0].cancel()
-    await call.message.edit_text(f"{ICON_CROSS} Отложенная публикация отменена, пост не выйдет.", parse_mode="HTML")
-    await call.answer("Отменено")
-
-@router.callback_query(SaboteurPublisherStates.waiting_for_confirm, F.data.startswith("sab_conf_"))
-async def saboteur_confirm_proc(call: CallbackQuery, state: FSMContext):
-    action = call.data.split("_")[2]
-    if action == "no":
-        await call.message.edit_text(f"{ICON_CROSS} Добавление сервера саботера отменено.", parse_mode="HTML")
-        await state.clear()
-        await call.answer()
-        return
-    await _ask_delay(call, state, "sab", "sab_nick")
-
-@router.callback_query(F.data == "pub_my_saboteurs")
-async def pub_my_saboteurs(call: CallbackQuery):
-    if not await is_secret_publisher(call.from_user.id): return
-    def _q():
-        with get_db() as conn:
-            with conn.cursor() as cur:
-                cur.execute("""
-                    SELECT s.id, s.roblox_nick, s.search_method, s.post_id 
-                    FROM saboteur_servers s
-                    JOIN saboteur_posts p ON s.post_id = p.id
-                    WHERE s.user_id = %s AND s.is_active = TRUE AND p.is_active = TRUE
-                    ORDER BY s.id ASC
-                """, (call.from_user.id,))
-                return cur.fetchall()
-    srvs = await asyncio.to_thread(_q)
-    if not srvs:
-        await call.message.answer("📭 У вас сейчас нет активных серверов саботера.")
-        await call.answer()
-        return
-
-    kb_bts = []
-    for s_id, r_nick, meth, p_id in srvs:
-        clean_n = re.sub(r'<[^>]+>', '', r_nick)
-        kb_bts.append([IB(text=f"🕵️ {clean_n} ({meth})", callback_data=f"lnk_m_sab_{s_id}")])
-
-    await call.message.answer("📋 Ваши активные серверы саботера:\nНажмите на сервер, чтобы изменить его ссылку или снять его:", reply_markup=InlineKeyboardMarkup(inline_keyboard=kb_bts))
-    await call.answer()
-
-@router.callback_query(F.data.startswith("sab_del_"))
-async def pub_saboteur_del_proc(call: CallbackQuery):
-    uid = call.from_user.id
-    is_adm = await is_main_admin(uid)
-    if not is_adm and not await is_secret_publisher(uid): return
-    parts = call.data.split("_")
-    s_id = int(parts[2])
-    post_id = int(parts[3])
-
-    async with saboteur_lock:
-        def _del_and_check():
-            with get_db() as conn:
-                with conn.cursor() as cur:
-                    cur.execute(
-                        "UPDATE saboteur_servers SET is_active = FALSE, ended_at = CURRENT_TIMESTAMP "
-                        "WHERE id = %s AND post_id = %s AND (user_id = %s OR %s) AND is_active = TRUE RETURNING user_id",
-                        (s_id, post_id, uid, is_adm)
-                    )
-                    _own = cur.fetchone()
-                    if not _own:
-                        return None
-                    cur.execute("SELECT COUNT(*) FROM saboteur_servers WHERE post_id = %s AND is_active = TRUE", (post_id,))
-                    rem_count = cur.fetchone()[0]
-                    cur.execute("SELECT channel_id FROM saboteur_posts WHERE id = %s", (post_id,))
-                    ch = cur.fetchone()[0]
-                    if rem_count == 0:
-                        cur.execute("UPDATE saboteur_posts SET is_active = FALSE WHERE id = %s", (post_id,))
-                    return rem_count, ch, _own[0]
-        _res = await asyncio.to_thread(_del_and_check)
-        if _res is None:
-            await call.answer("⚠️ Сервер уже снят, не найден или это не ваш сервер!", show_alert=True)
-            return
-        rem_count, ch_id, owner_uid = _res
-        try:
-            await _prelink_close("sab", s_id)
-        except Exception as e:
-            logging.error(f"Саботёр #{s_id}: не удалось закрыть предссылку: {e}")
-
-        try:
-            await publish_or_update_saboteur_channel(ch_id, post_id)
-        except Exception as e:
-            logging.error(f"Ошибка обновления поста саботера после удаления: {e}")
-
-    await call.message.edit_text(f"{ICON_CHECK} Сервер снят с поиска. Пост в канале обновлён!", parse_mode="HTML")
-    await notify_owner_closed(owner_uid, uid, "сервер саботера снят")
-    await call.answer()
-
-# ----------------------------------------------------------------------
-# ФАРМ СЕРВЕР: ЖИВОЙ ПОСТ (отдельный движок, не зависит от саботера)
-# ----------------------------------------------------------------------
-async def get_active_farm_post(channel_id: str) -> dict | None:
-    def _q():
-        with get_db() as conn:
-            with conn.cursor() as cur:
-                cur.execute("SELECT id, channel_id, message_id FROM farm_posts WHERE is_active = TRUE ORDER BY id DESC")
-                return cur.fetchall()
-    target = await resolve_channel_id(channel_id)
-    for pid, ch, mid in await asyncio.to_thread(_q):
-        if await resolve_channel_id(ch) == target:
-            return {"id": pid, "channel_id": ch, "message_id": mid}
-    return None
-
-async def get_farm_post_by_id(post_id: int) -> dict | None:
-    def _q():
-        with get_db() as conn:
-            with conn.cursor() as cur:
-                cur.execute("SELECT id, channel_id, message_id FROM farm_posts WHERE id = %s", (post_id,))
-                row = cur.fetchone()
-                return {"id": row[0], "channel_id": row[1], "message_id": row[2]} if row else None
-    return await asyncio.to_thread(_q)
-
-async def get_active_farm_servers(post_id: int) -> list:
-    def _q():
-        with get_db() as conn:
-            with conn.cursor() as cur:
-                cur.execute("""
-                    SELECT id, user_id, roblox_nick, tg_user, sections_count, link, accepts_friends, COALESCE(effects_allowed, FALSE)
-                    FROM farm_servers
-                    WHERE post_id = %s AND is_active = TRUE
-                    ORDER BY id ASC
-                """, (post_id,))
-                return cur.fetchall()
-    return await asyncio.to_thread(_q)
-
-async def count_user_active_farms(user_id: int) -> int:
-    def _q():
-        with get_db() as conn:
-            with conn.cursor() as cur:
-                cur.execute("""
-                    SELECT COUNT(*)
-                    FROM farm_servers s
-                    JOIN farm_posts p ON s.post_id = p.id
-                    WHERE s.user_id = %s AND s.is_active = TRUE AND p.is_active = TRUE
-                """, (user_id,))
-                return cur.fetchone()[0]
-    return await asyncio.to_thread(_q)
-
-async def render_farm_post_text(post_id: int) -> str:
-    servers = await get_active_farm_servers(post_id)
-    if not servers:
-        return (await get_setting("template_farm_live_closed", DEFAULT_FARM_LIVE_CLOSED)) or DEFAULT_FARM_LIVE_CLOSED
-
-    tmpl_active = (await get_setting("template_farm_live_active", DEFAULT_FARM_LIVE_ACTIVE)) or DEFAULT_FARM_LIVE_ACTIVE
-    tmpl_item_plain = (await get_setting("template_farm_live_item", DEFAULT_FARM_LIVE_ITEM)) or DEFAULT_FARM_LIVE_ITEM
-    # блок для серверов с разрешёнными эффектами; если шаблон пуст, берётся обычный
-    tmpl_item_fx = (await get_setting("template_farm_live_item_fx", DEFAULT_FARM_LIVE_ITEM_FX)) or tmpl_item_plain
-
-    blocks = []
-    for idx, (s_id, u_id, r_nick, tg_u, sections, lnk, friends, fx) in enumerate(servers, 1):
-        tmpl_item = tmpl_item_fx if fx else tmpl_item_plain
-        item = tmpl_item.replace("[Номер_Сервера]", str(idx))
-        item = item.replace("[Ник_Роблокс]", r_nick or "")
-        item = item.replace("[Искатель]", tg_u or "")
-        item = item.replace("[Секции]", str(sections))
-        item = item.replace("[Друзья]", friends or "Не принимает")
-        item = item.replace("[Ссылка]", html.escape(lnk or "", quote=False))
-        blocks.append(item.strip())
-
-    return tmpl_active.replace("[Список_Серверов]", "\n\n".join(blocks))
-
-async def alert_farm_failure(reason: str, publisher_mention: str = ""):
-    """Вариант Б: запасного варианта нет, при сбое громко сообщаем в тему «Секретки»."""
-    owner_ping = f'<a href="tg://user?id={OWNER_ID}">\u2060</a>' if OWNER_ID else ""
-    who = f"👤 Публикатор: {publisher_mention}\n" if publisher_mention else ""
-    text = (
-        f"⚠️{owner_ping} <b>Фарм сервер НЕ опубликован / не обновлён в канале!</b>\n"
-        f"{who}"
-        f"<b>Причина:</b> <code>{html.escape(reason)}</code>"
-    )
-    try:
-        await bot.send_message(
-            chat_id=ADMIN_CHAT_ID,
-            text=text,
-            message_thread_id=TOPIC_SECRETS_ID,
-            parse_mode="HTML"
-        )
-    except Exception as ex:
-        logging.error(f"Не удалось отправить алерт по фарму: {ex}")
-
-async def publish_or_update_farm_channel(channel_id: str, post_id: int):
-    """
-    Публикует или обновляет live-пост фарма ТОЛЬКО через юзербота.
-    Без запасного варианта через бота: при проблеме бросает исключение.
-    """
-    post = await get_farm_post_by_id(post_id)
-    if not post:
-        return
-
-    servers = await get_active_farm_servers(post_id)
-    # Пункт 3: серверов нет и поста в канале ещё нет, значит ничего не публикуем
-    if not servers and not post["message_id"]:
-        logging.info(f"[Фарм #{post_id}] Нет активных серверов и нет поста в канале: публикация пропущена.")
-        return
-
-    if not userbot:
-        raise RuntimeError("юзербот не настроен (нет USER_SESSION_STRING / TELEGRAM_API_ID / TELEGRAM_API_HASH)")
-    if not userbot.is_connected():
-        await userbot.connect()
-    if not await userbot.is_user_authorized():
-        raise RuntimeError("сессия юзербота недействительна, нужна новая строка сессии")
-
-    final_text = await render_farm_post_text(post_id)
-    parsed_text, entities = await parse_telethon_custom_emojis(userbot, final_text)
-
-    target_peer = channel_id
-    if isinstance(target_peer, str) and (target_peer.startswith("-100") or target_peer.lstrip("-").isdigit()):
-        target_peer = int(target_peer)
-
-    async def _send_new():
-        if _pub_paused():
-            await _pause_skip_new_post("farm", post_id, deactivate=not post["message_id"])
-            return
-        sent_msg = await _ub_send_text(f"[Фарм #{post_id}]", target_peer, parsed_text, entities, rich_src=final_text)
-        def _upd_mid():
-            with get_db() as conn:
-                with conn.cursor() as cur:
-                    cur.execute("UPDATE farm_posts SET message_id = %s WHERE id = %s", (sent_msg.id, post_id))
-        await asyncio.to_thread(_upd_mid)
-        logging.info(f"[Фарм #{post_id}] Новый пост опубликован в {channel_id} (msg_id={sent_msg.id}).")
-
-    async def _do():
-        if post["message_id"]:
-            try:
-                await _ub_edit_text(f"[Фарм #{post_id}]", target_peer, post["message_id"], parsed_text, entities, rich_src=final_text)
-                logging.info(f"[Фарм #{post_id}] Пост обновлён в {channel_id}.")
-                return
-            except MessageNotModifiedError:
-                return
-            except MessageIdInvalidError:
-                # Пост удалили вручную: если серверы есть, публикуем заново
-                logging.warning(f"[Фарм #{post_id}] Пост в канале удалён вручную.")
-                if not servers:
-                    return
-                await _send_new()
-                return
-        await _send_new()
-
-    try:
-        await _do()
-    except FloodWaitError as fw:
-        logging.warning(f"[Фарм #{post_id}] FloodWait {fw.seconds} сек, повтор.")
-        await asyncio.sleep(fw.seconds + 1)
-        await _do()
-
-async def publish_farm_delayed(channel_id: str, post_id: int, publisher_id: int, publisher_mention: str, delay: int = CHANNEL_DELAY_SECONDS):
-    await _with_due("farm_posts", post_id, delay,
-                    lambda: _publish_farm_delayed_inner(channel_id, post_id, publisher_id, publisher_mention, delay))
-
-async def _publish_farm_delayed_inner(channel_id: str, post_id: int, publisher_id: int, publisher_mention: str, delay: int = CHANNEL_DELAY_SECONDS):
-    logging.info(f"[Фарм #{post_id}] Ожидание форы {delay} сек перед публикацией...")
-    await asyncio.sleep(delay)
-    async with farm_lock:
-        try:
-            await publish_or_update_farm_channel(channel_id, post_id)
-        except Exception as e:
-            reason = f"{type(e).__name__}: {e}"
-            logging.error(f"Ошибка отложенной публикации фарма #{post_id}: {reason}", exc_info=True)
-            await alert_farm_failure(reason, publisher_mention)
-            try:
-                await bot.send_message(
-                    publisher_id,
-                    "⚠️ Ваш фарм сервер принят, но в канал он не попал из-за технической ошибки. "
-                    "Администрация уже уведомлена."
-                )
-            except Exception:
-                pass
-
-# ----------------------------------------------------------------------
-# БЕЙДЖ МУТАТОР: ДИАЛОГ ПУБЛИКАТОРА, ПУБЛИКАЦИЯ И ТАЙМЕР
-# ----------------------------------------------------------------------
-async def render_mutator_active(link: str) -> str:
-    tmpl = (await get_setting("template_mutator_active", DEFAULT_MUTATOR_ACTIVE)) or DEFAULT_MUTATOR_ACTIVE
-    return tmpl.replace("[Ссылка]", html.escape(link, quote=False))
-
-async def expire_mutator_badge(badge_id: int, channel_id: str, message_id: int) -> bool:
-    """Редактирует пост на «истекший» шаблон. True, если пост больше трогать не нужно."""
-    text = (await get_setting("template_mutator_expired", DEFAULT_MUTATOR_EXPIRED)) or DEFAULT_MUTATOR_EXPIRED
-    try:
-        if userbot:
-            if not userbot.is_connected():
-                await userbot.connect()
-            target_peer = channel_id
-            if isinstance(target_peer, str) and (target_peer.startswith("-100") or target_peer.lstrip("-").isdigit()):
-                target_peer = int(target_peer)
-            parsed_text, entities = await parse_telethon_custom_emojis(userbot, text)
-            await _ub_edit_text("[Мутатор, истёк]", target_peer, message_id, parsed_text, entities,
-                                rich_src=text, slot=MUTATOR_PHOTO, natural=True)
-        else:
-            try:
-                await bot.edit_message_caption(
-                    chat_id=channel_id, message_id=message_id, caption=_bot_tpl(text), parse_mode="HTML"
-                )
-            except TelegramBadRequest as tb:
-                if "no caption" in str(tb).lower() or "there is no text" in str(tb).lower() or "message can't be edited" in str(tb).lower():
-                    await bot.edit_message_text(
-                        chat_id=channel_id, message_id=message_id, text=text,
-                        parse_mode="HTML", link_preview_options=LinkPreviewOptions(is_disabled=True)
-                    )
-                else:
-                    raise
-        return True
-    except MessageNotModifiedError:
-        return True
-    except MessageIdInvalidError:
-        logging.warning(f"[Мутатор #{badge_id}] Сообщение {message_id} удалено в канале, закрываю запись.")
-        return True
-    except FloodWaitError as fw:
-        logging.warning(f"[Мутатор #{badge_id}] FloodWait {fw.seconds} c, повторю позже.")
-        await asyncio.sleep(min(fw.seconds, 30))
-        return False
-    except Exception as e:
-        logging.error(f"[Мутатор #{badge_id}] Не удалось обновить пост на истекший: {e}")
-        return False
-
-async def mutator_timer_worker():
-    logging.info("Фоновый воркер бейджей мутатора запущен.")
-    while True:
-        try:
-            def _get():
-                with get_db() as conn:
-                    with conn.cursor() as cur:
-                        cur.execute("""
-                            SELECT id, channel_id, message_id, attempts
-                            FROM mutator_badges
-                            WHERE is_expired = FALSE
-                              AND message_id != 0
-                              AND created_at <= CURRENT_TIMESTAMP - (%s * INTERVAL '1 second')
-                        """, (MUTATOR_TIMER_SECONDS,))
-                        return cur.fetchall()
-            rows = await asyncio.to_thread(_get)
-            for b_id, ch_id, mid, attempts in rows:
-                ok = await expire_mutator_badge(b_id, ch_id, mid)
-                # при повторяющихся ошибках сдаёмся после 5 попыток, чтобы не спамить
-                done = ok or (attempts + 1) >= 5
-                def _upd(b_id=b_id, done=done):
-                    with get_db() as conn:
-                        with conn.cursor() as cur:
-                            cur.execute(
-                                "UPDATE mutator_badges SET attempts = attempts + 1, is_expired = %s WHERE id = %s",
-                                (done, b_id)
-                            )
-                await asyncio.to_thread(_upd)
-        except Exception as err:
-            logging.error(f"Ошибка в mutator_timer_worker: {err}")
-        await asyncio.sleep(5)
-
-@router.callback_query(F.data == "pub_send_mutator")
-async def pub_send_mutator(call: CallbackQuery, state: FSMContext):
-    if not await is_secret_publisher(call.from_user.id): return
-    if await _pub_paused_alert(call): return
-    ch_id = await check_channel_rights(bot, call.from_user.id)
-    if not ch_id:
-        await call.message.answer(f"{ICON_CROSS} Сначала привяжите канал через меню секреток!", reply_markup=publisher_menu_kb(), parse_mode="HTML")
-        await call.answer()
-        return
-    await state.clear()
-    await state.set_state(MutatorPublisherStates.waiting_for_link)
-    await call.message.answer("🧬 <b>Бейдж мутатор</b>\n\nОтправьте <b>ссылку на VIP-сервер</b> Roblox:", parse_mode="HTML")
-    await call.answer()
-
-@router.message(MutatorPublisherStates.waiting_for_link, F.text)
-async def mutator_link_proc(message: Message, state: FSMContext):
-    clean = re.sub(r'\s+', '', message.text.strip())
-    low = clean.lower()
-    if not ("roblox.com" in low and ("privateserverlinkcode=" in low or "share?code=" in low)):
-        await message.answer(
-            f"{ICON_CROSS} <b>Некорректная ссылка на VIP-сервер!</b>\n"
-            "Отправьте корректную ссылку на Roblox VIP сервер.",
-            parse_mode="HTML"
-        )
-        return
-    await state.update_data(mut_link=clean)
-    preview = await render_mutator_active(clean)
-    conf_kb = InlineKeyboardMarkup(inline_keyboard=[[
-        IB(text="✅ Опубликовать", callback_data="mut_conf_yes"),
-        IB(style="danger", text="❌ Отмена", callback_data="mut_conf_no")
-    ]])
-    await message.answer("Предпросмотр поста:")
-    await message.answer(preview, reply_markup=conf_kb, parse_mode="HTML", link_preview_options=LinkPreviewOptions(is_disabled=True))
-    await state.set_state(MutatorPublisherStates.waiting_for_confirm)
-
-@router.callback_query(MutatorPublisherStates.waiting_for_confirm, F.data.startswith("mut_conf_"))
-async def mutator_confirm_proc(call: CallbackQuery, state: FSMContext):
-    if call.data == "mut_conf_no":
-        await call.message.edit_text(f"{ICON_CROSS} Публикация бейджа мутатора отменена.", parse_mode="HTML")
-        await state.clear()
-        await call.answer()
-        return
-    if await _pub_paused_alert(call): return
-
-    try:
-        await call.message.edit_reply_markup(reply_markup=None)
-    except Exception:
-        pass
-
-    data = await state.get_data()
-    await state.clear()
-    if not data or "mut_link" not in data:
-        await call.answer()
-        return
-
-    ch_id = await check_channel_rights(bot, call.from_user.id)
-    if not ch_id:
-        await call.message.answer(f"{ICON_CROSS} Канал не привязан!", parse_mode="HTML")
-        await call.answer()
-        return
-
-    link = data["mut_link"]
-    text = await render_mutator_active(link)
-    try:
-        # Без форы для стаффа: сразу в канал
-        if userbot:
-            if not userbot.is_connected():
-                await userbot.connect()
-            target_peer = ch_id
-            if isinstance(target_peer, str) and (target_peer.startswith("-100") or target_peer.lstrip("-").isdigit()):
-                target_peer = int(target_peer)
-            parsed_text, entities = await parse_telethon_custom_emojis(userbot, text)
-            if os.path.exists(MUTATOR_PHOTO):
-                sent = await _ub_send_photo("[Мутатор]", target_peer, MUTATOR_PHOTO, parsed_text, entities, rich_src=text)
-            else:
-                logging.warning(f"Файл {MUTATOR_PHOTO} не найден, мутатор публикуется без фото.")
-                sent = await _ub_send_text("[Мутатор]", target_peer, parsed_text, entities, rich_src=text)
-            msg_id = sent.id
-        else:
-            if os.path.exists(MUTATOR_PHOTO):
-                sent = await bot.send_photo(
-                    chat_id=ch_id, photo=FSInputFile(MUTATOR_PHOTO), caption=_bot_tpl(text), parse_mode="HTML"
-                )
-            else:
-                logging.warning(f"Файл {MUTATOR_PHOTO} не найден, мутатор публикуется без фото.")
-                sent = await bot.send_message(
-                    chat_id=ch_id, text=text, parse_mode="HTML",
-                    link_preview_options=LinkPreviewOptions(is_disabled=True)
-                )
-            msg_id = sent.message_id
-
-        def _save():
-            with get_db() as conn:
-                with conn.cursor() as cur:
-                    cur.execute(
-                        "INSERT INTO mutator_badges (user_id, channel_id, message_id, link) VALUES (%s, %s, %s, %s)",
-                        (call.from_user.id, ch_id, msg_id, link)
-                    )
-        await asyncio.to_thread(_save)
-        spawn(counters.bump("mut", call.from_user.id))
-
-        await call.message.answer(
-            f"{ICON_CHECK} <b>Бейдж мутатор опубликован в канале!</b>\n"
-            f"⏱ Через <b>8:10</b> пост сам изменится на «истекший».",
-            parse_mode="HTML"
-        )
-    except Exception as e:
-        logging.error(f"Ошибка публикации бейджа мутатора: {e}", exc_info=True)
-        await call.message.answer(f"{ICON_CROSS} Ошибка публикации в канал: {html.escape(str(e))}", parse_mode="HTML")
-    await call.answer()
-
-@router.callback_query(F.data == "pub_my_mutators")
-async def pub_my_mutators(call: CallbackQuery):
-    if not await is_secret_publisher(call.from_user.id): return
-    def _q():
-        with get_db() as conn:
-            with conn.cursor() as cur:
-                cur.execute(
-                    "SELECT id, created_at FROM mutator_badges WHERE user_id = %s AND is_expired = FALSE AND message_id != 0 ORDER BY id DESC LIMIT 10",
-                    (call.from_user.id,)
-                )
-                return cur.fetchall()
-    rows = await asyncio.to_thread(_q)
-    if not rows:
-        await call.message.answer("У вас нет активных бейджей мутатора.", parse_mode="HTML")
-        await call.answer()
-        return
-    kb_rows = []
-    for b_id, created in rows:
-        when = created.astimezone(MSK_TZ).strftime("%d.%m %H:%M") if created else ""
-        kb_rows.append([IB(text=f"🧬 Пост от {when} (№{b_id})", callback_data=f"lnk_m_mut_{b_id}")])
-    await call.message.answer(
-        "🧬 <b>Ваши активные бейджи мутатора:</b>\nНажмите на пост, чтобы изменить ссылку или закрыть его.",
-        reply_markup=InlineKeyboardMarkup(inline_keyboard=kb_rows), parse_mode="HTML"
-    )
-    await call.answer()
-
-@router.callback_query(F.data.startswith("mut_close_"))
-async def mut_close_proc(call: CallbackQuery):
-    uid = call.from_user.id
-    is_adm = await is_main_admin(uid)
-    if not is_adm and not await is_secret_publisher(uid): return
-    try:
-        b_id = int(call.data.split("_")[2])
-    except (IndexError, ValueError):
-        await call.answer()
-        return
-    def _get():
-        with get_db() as conn:
-            with conn.cursor() as cur:
-                cur.execute("SELECT channel_id, message_id, user_id FROM mutator_badges WHERE id = %s AND (user_id = %s OR %s) AND is_expired = FALSE", (b_id, uid, is_adm))
-                return cur.fetchone()
-    row = await asyncio.to_thread(_get)
-    if not row:
-        await call.answer("Этот пост уже завершён или это не ваш пост.", show_alert=True)
-        return
-    ch_id, mid, owner_uid = row
-    ok = await expire_mutator_badge(b_id, ch_id, mid) if mid else True
-    if not ok:
-        await call.answer("Не удалось изменить пост в канале. Попробуйте ещё раз чуть позже.", show_alert=True)
-        return
-    def _upd():
-        with get_db() as conn:
-            with conn.cursor() as cur:
-                cur.execute("UPDATE mutator_badges SET is_expired = TRUE WHERE id = %s", (b_id,))
-    await asyncio.to_thread(_upd)
-    try:
-        old_kb = call.message.reply_markup.inline_keyboard if call.message.reply_markup else []
-        new_rows = [r for r in old_kb if not any(b.callback_data == call.data for b in r)]
-        if new_rows:
-            await call.message.edit_reply_markup(reply_markup=InlineKeyboardMarkup(inline_keyboard=new_rows))
-        else:
-            await call.message.edit_text("Все бейджи мутатора завершены.", parse_mode="HTML")
-    except Exception:
-        pass
-    await notify_owner_closed(owner_uid, uid, "бейдж мутатора")
-    await call.answer("Пост завершён.")
-
-# ----------------------------------------------------------------------
-# СМЕНА ССЫЛКИ В ПОСТЕ (секретки, мутатор, исследователь, саботёр, фарм)
-# Таймеры не трогаем: они считаются от даты создания поста, а не от ссылки.
-# ----------------------------------------------------------------------
-class LinkEditStates(StatesGroup):
-    waiting_link = State()
-
-_LNK_KINDS = {"sec": "секретка", "mut": "бейдж мутатора", "res": "бейдж исследователя",
-              "sab": "сервер саботёра", "farm": "фарм-сервер"}
-
-def _lnk_norm(s):
-    s = (s or "").strip()
-    if not (s.startswith("https://") or s.startswith("http://")) or any(ch.isspace() for ch in s) or len(s) > 500:
-        return None
-    return s
-
-def _lnk_guess(text):
-    m = re.search(r'https?://[^\s<>"\']+', text or "")
-    return m.group(0) if m else None
-
-async def _lnk_load(kind, rid):
-    """Возвращает dict: channel, mid, link, owner, post_id, active, text (для секреток)."""
-    def _q():
-        with get_db() as conn:
-            with conn.cursor() as cur:
-                if kind == "sec":
-                    cur.execute("SELECT channel_id, message_id, user_id, is_expired, link, base_text FROM secret_posts WHERE id = %s", (rid,))
-                    r = cur.fetchone()
-                    if not r: return None
-                    return {"channel": r[0], "mid": r[1], "owner": r[2], "active": (not r[3]) and bool(r[1]),
-                            "link": r[4] or _lnk_guess(r[5]), "post_id": None, "text": r[5]}
-                if kind == "mut":
-                    cur.execute("SELECT channel_id, message_id, user_id, is_expired, link FROM mutator_badges WHERE id = %s", (rid,))
-                    r = cur.fetchone()
-                    if not r: return None
-                    return {"channel": r[0], "mid": r[1], "owner": r[2], "active": (not r[3]) and bool(r[1]),
-                            "link": r[4], "post_id": None, "text": None}
-                if kind == "res":
-                    cur.execute("SELECT channel_id, message_id, user_id, is_closed, link FROM researcher_badges WHERE id = %s", (rid,))
-                    r = cur.fetchone()
-                    if not r: return None
-                    return {"channel": r[0], "mid": r[1], "owner": r[2], "active": (not r[3]) and bool(r[1]),
-                            "link": r[4], "post_id": None, "text": None}
-                if kind in ("sab", "farm"):
-                    st, pt = ("saboteur_servers", "saboteur_posts") if kind == "sab" else ("farm_servers", "farm_posts")
-                    cur.execute(f"SELECT s.user_id, s.link, s.is_active, s.post_id, p.channel_id, p.message_id, p.is_active "
-                                f"FROM {st} s JOIN {pt} p ON s.post_id = p.id WHERE s.id = %s", (rid,))
-                    r = cur.fetchone()
-                    if not r: return None
-                    return {"channel": r[4], "mid": r[5], "owner": r[0], "active": bool(r[2]) and bool(r[6]),
-                            "link": r[1], "post_id": r[3], "text": None}
-        return None
-    return await asyncio.to_thread(_q)
-
-async def _lnk_allowed(uid, rec):
-    if not rec or not rec["active"]:
-        return False
-    return rec["owner"] == uid or await is_main_admin(uid)
-
-async def _lnk_edit_channel(label, ch_id, mid, text, slot, natural):
-    """Правка поста в канале: юзербот (премиум-эмодзи) или обычный бот как запасной путь."""
-    if userbot:
-        if not userbot.is_connected():
-            await userbot.connect()
-        peer = ch_id
-        if isinstance(peer, str) and (peer.startswith("-100") or peer.lstrip("-").isdigit()):
-            peer = int(peer)
-        parsed, ents = await parse_telethon_custom_emojis(userbot, text)
-        await _ub_edit_text(label, peer, mid, parsed, ents, rich_src=text, slot=slot, natural=natural)
-        return
-    try:
-        await bot.edit_message_caption(chat_id=ch_id, message_id=mid, caption=_bot_tpl(text), parse_mode="HTML")
-    except TelegramBadRequest as tb:
-        low = str(tb).lower()
-        if "no caption" in low or "there is no text" in low:
-            await bot.edit_message_text(chat_id=ch_id, message_id=mid, text=_bot_tpl(text), parse_mode="HTML",
-                                        link_preview_options=LinkPreviewOptions(is_disabled=True))
-        elif "message is not modified" in low:
-            return
-        else:
-            raise
-
-async def _lnk_apply(kind, rid, rec, new):
-    """Меняет ссылку в БД и в посте. Возвращает (ok, причина)."""
-    def _db_set(sql, params):
-        def _w():
-            with get_db() as conn:
-                with conn.cursor() as cur:
-                    cur.execute(sql, params)
-        return asyncio.to_thread(_w)
-    old = rec["link"]
-    try:
-        if kind == "mut":
-            text = await render_mutator_active(new)
-            await _lnk_edit_channel("[Мутатор, ссылка]", rec["channel"], rec["mid"], text,
-                                    slot=MUTATOR_PHOTO, natural=True)
-            await _db_set("UPDATE mutator_badges SET link = %s WHERE id = %s", (new, rid))
-        elif kind == "res":
-            text = await render_researcher_active(new)
-            await _lnk_edit_channel("[Исследователь, ссылка]", rec["channel"], rec["mid"], text,
-                                    slot=RESEARCHER_PHOTO, natural=True)
-            await _db_set("UPDATE researcher_badges SET link = %s WHERE id = %s", (new, rid))
-        elif kind == "sec":
-            if not old or old not in (rec["text"] or ""):
-                return False, "не нашёл старую ссылку в тексте поста"
-            new_text = rec["text"].replace(old, new)
-            await _lnk_edit_channel("[Секретка, ссылка]", rec["channel"], rec["mid"], new_text,
-                                    slot=lambda: _secret_photo_bytes(rid), natural=True)
-            await _db_set("UPDATE secret_posts SET base_text = %s, link = %s WHERE id = %s", (new_text, new, rid))
-            await _prelink_relink("sec", rid, old, new)
-        elif kind in ("sab", "farm"):
-            tbl = "saboteur_servers" if kind == "sab" else "farm_servers"
-            await _db_set(f"UPDATE {tbl} SET link = %s WHERE id = %s", (new, rid))
-            try:
-                if kind == "sab":
-                    await publish_or_update_saboteur_channel(rec["channel"], rec["post_id"])
-                else:
-                    await publish_or_update_farm_channel(rec["channel"], rec["post_id"])
-            except Exception as e:
-                await _db_set(f"UPDATE {tbl} SET link = %s WHERE id = %s", (old, rid))
-                return False, str(e)
-            await _prelink_relink(kind, rid, old, new)
-        else:
-            return False, "неизвестный тип"
-        return True, ""
-    except Exception as e:
-        logging.error(f"Смена ссылки ({kind} #{rid}) не удалась: {e}", exc_info=True)
-        return False, f"{type(e).__name__}: {e}"
-
-@router.callback_query(F.data.startswith("lnk_m_"))
-async def lnk_menu(call: CallbackQuery):
-    uid = call.from_user.id
-    if not await is_main_admin(uid) and not await is_secret_publisher(uid):
-        return
-    try:
-        _, _, kind, rid = call.data.split("_", 3)
-        rid = int(rid)
-    except ValueError:
-        await call.answer()
-        return
-    rec = await _lnk_load(kind, rid)
-    if not await _lnk_allowed(uid, rec):
-        await call.answer("Этот пост уже завершён или это не ваш пост.", show_alert=True)
-        return
-    if kind == "sec":
-        close_cb = f"pub_close_{rid}"
-    elif kind == "mut":
-        close_cb = f"mut_close_{rid}"
-    elif kind == "res":
-        close_cb = f"res_close_{rid}"
-    elif kind == "sab":
-        close_cb = f"sab_del_{rid}_{rec['post_id']}"
-    else:
-        close_cb = f"farm_del_{rid}_{rec['post_id']}"
-    kb = InlineKeyboardMarkup(inline_keyboard=[
-        [IB(text="🔗 Изменить ссылку", callback_data=f"lnk_e_{kind}_{rid}")],
-        [IB(text="⛔ Закрыть пост", callback_data=close_cb)],
-    ])
-    cur_link = html.escape(rec["link"] or "—")
-    await call.message.answer(
-        f"<b>{_LNK_KINDS[kind]}</b> (№{rid})\nСейчас ссылка: {cur_link}\n\nВыберите действие:",
-        reply_markup=kb, parse_mode="HTML")
-    await call.answer()
-
-@router.callback_query(F.data.startswith("lnk_e_"))
-async def lnk_edit_start(call: CallbackQuery, state: FSMContext):
-    uid = call.from_user.id
-    if not await is_main_admin(uid) and not await is_secret_publisher(uid):
-        return
-    try:
-        _, _, kind, rid = call.data.split("_", 3)
-        rid = int(rid)
-    except ValueError:
-        await call.answer()
-        return
-    rec = await _lnk_load(kind, rid)
-    if not await _lnk_allowed(uid, rec):
-        await call.answer("Этот пост уже завершён или это не ваш пост.", show_alert=True)
-        return
-    await state.set_state(LinkEditStates.waiting_link)
-    await state.update_data(lnk_kind=kind, lnk_id=rid)
-    await call.message.answer(
-        f"Пришлите новую ссылку для «{_LNK_KINDS[kind]}» (№{rid}), она должна начинаться с https://\n"
-        "Таймер поста не сбрасывается. Отмена: /cancel")
-    await call.answer()
-
-@router.message(LinkEditStates.waiting_link, F.chat.type == "private")
-async def lnk_edit_apply(message: Message, state: FSMContext):
-    text = (message.text or "").strip()
-    if text.startswith("/"):
-        await state.clear()
-        await message.answer("Смена ссылки отменена.")
-        return
-    new = _lnk_norm(text)
-    if not new:
-        await message.answer(f"{ICON_CROSS} Нужна ссылка, начинающаяся с https://. Пришлите ещё раз или /cancel.", parse_mode="HTML")
-        return
-    d = await state.get_data()
-    kind, rid = d.get("lnk_kind"), d.get("lnk_id")
-    await state.clear()
-    uid = message.from_user.id
-    rec = await _lnk_load(kind, rid)
-    if not await _lnk_allowed(uid, rec):
-        await message.answer("Этот пост уже завершён или это не ваш пост.")
-        return
-    if rec["link"] == new:
-        await message.answer("Эта ссылка уже стоит в посте.")
-        return
-    ok, why = await _lnk_apply(kind, rid, rec, new)
-    if ok:
-        await message.answer(f"{ICON_CHECK} Ссылка в посте изменена, таймер не сброшен.", parse_mode="HTML")
-    else:
-        await message.answer(f"{ICON_CROSS} Не удалось обновить пост, ссылка осталась прежней: {html.escape(why)}", parse_mode="HTML")
-
-# ----------------------------------------------------------------------
-# АДМИНКА: ЗАКРЫТИЕ ЧУЖИХ ПОСТОВ (секретки, саботёр, фарм, мутатор, исследователь)
-# ----------------------------------------------------------------------
-_CLOSE_KINDS = {
-    "sec": "🔮 Секретки",
-    "sab": "🕵️ Саботёр",
-    "farm": "🌾 Фарм серверы",
-    "mut": "🧬 Мутатор",
-    "res": "🔍 Исследователь",
-}
-
-@router.callback_query(F.data == "sec_close_menu")
-async def sec_close_menu(call: CallbackQuery):
-    if not await is_main_admin(call.from_user.id): return
-    rows = [[IB(text=title, callback_data=f"sec_closelist_{k}")] for k, title in _CLOSE_KINDS.items()]
-    rows.append([IB(text="🔙 Назад", callback_data="adm_secret_panel")])
-    await call.message.edit_text(
-        "🛑 <b>Закрыть чужие посты</b>\n\nВыберите, какие активные посты показать (по 15 последних):",
-        reply_markup=InlineKeyboardMarkup(inline_keyboard=rows), parse_mode="HTML"
-    )
-    await call.answer()
-
-@router.callback_query(F.data.startswith("sec_closelist_"))
-async def sec_close_list(call: CallbackQuery):
-    if not await is_main_admin(call.from_user.id): return
-    kind = call.data.split("_", 2)[2]
-    if kind not in _CLOSE_KINDS:
-        await call.answer()
-        return
-    def _q():
-        with get_db() as conn:
-            with conn.cursor() as cur:
-                if kind == "sec":
-                    cur.execute("SELECT id, secret_type, user_id FROM secret_posts WHERE is_expired = FALSE AND message_id != 0 ORDER BY id DESC LIMIT 15")
-                elif kind == "sab":
-                    cur.execute("""SELECT s.id, s.roblox_nick, s.user_id, s.post_id FROM saboteur_servers s
-                                   JOIN saboteur_posts p ON s.post_id = p.id
-                                   WHERE s.is_active = TRUE AND p.is_active = TRUE ORDER BY s.id DESC LIMIT 15""")
-                elif kind == "farm":
-                    cur.execute("""SELECT s.id, s.roblox_nick, s.user_id, s.post_id FROM farm_servers s
-                                   JOIN farm_posts p ON s.post_id = p.id
-                                   WHERE s.is_active = TRUE AND p.is_active = TRUE ORDER BY s.id DESC LIMIT 15""")
-                elif kind == "mut":
-                    cur.execute("SELECT id, 'бейдж', user_id FROM mutator_badges WHERE is_expired = FALSE AND message_id != 0 ORDER BY id DESC LIMIT 15")
-                else:
-                    cur.execute("SELECT id, 'бейдж', user_id FROM researcher_badges WHERE is_closed = FALSE AND message_id != 0 ORDER BY id DESC LIMIT 15")
-                return cur.fetchall()
-    rows = await asyncio.to_thread(_q)
-    back = [IB(text="🔙 Назад", callback_data="sec_close_menu")]
-    if not rows:
-        await call.message.edit_text(f"{_CLOSE_KINDS[kind]}: активных постов нет.", reply_markup=InlineKeyboardMarkup(inline_keyboard=[back]), parse_mode="HTML")
-        await call.answer()
-        return
-    kb_rows = []
-    for r in rows:
-        owner = re.sub(r"<[^>]+>", "", html.unescape(await get_user_label(r[2])))
-        title = re.sub(r"<[^>]+>", "", str(r[1] or ""))
-        if kind == "sec":
-            kb_rows.append([IB(text=f"🔒 {title} — {owner}"[:60], callback_data=f"pub_close_{r[0]}")])
-        elif kind == "sab":
-            kb_rows.append([IB(text=f"❌ {title} — {owner}"[:60], callback_data=f"sab_del_{r[0]}_{r[3]}")])
-        elif kind == "farm":
-            kb_rows.append([IB(text=f"❌ {title} — {owner}"[:60], callback_data=f"farm_del_{r[0]}_{r[3]}")])
-        elif kind == "mut":
-            kb_rows.append([IB(text=f"🔒 №{r[0]} — {owner}"[:60], callback_data=f"mut_close_{r[0]}")])
-        else:
-            kb_rows.append([IB(text=f"🔒 №{r[0]} — {owner}"[:60], callback_data=f"res_close_{r[0]}")])
-    kb_rows.append(back)
-    await call.message.edit_text(
-        f"🛑 <b>{_CLOSE_KINDS[kind]}</b>\nНажмите на пост, чтобы закрыть его в канале. Хозяин поста получит уведомление.",
-        reply_markup=InlineKeyboardMarkup(inline_keyboard=kb_rows), parse_mode="HTML"
-    )
-    await call.answer()
-
-# ----------------------------------------------------------------------
-# БЕЙДЖ ИССЛЕДОВАТЕЛЬ: БЕЗ ТАЙМЕРА (закрывается кнопкой искателя)
-# ----------------------------------------------------------------------
-async def render_researcher_active(link: str) -> str:
-    tmpl = (await get_setting("template_researcher_active", DEFAULT_RESEARCHER_ACTIVE)) or DEFAULT_RESEARCHER_ACTIVE
-    return tmpl.replace("[Ссылка]", html.escape(link, quote=False))
-
-def _channel_peer(ch_id):
-    if isinstance(ch_id, str) and (ch_id.startswith("-100") or ch_id.lstrip("-").isdigit()):
-        return int(ch_id)
-    return ch_id
-
-async def close_researcher_post(badge_id: int, channel_id: str, message_id: int) -> bool:
-    """Меняет пост на закрытый шаблон. True, если запись можно считать закрытой."""
-    text = (await get_setting("template_researcher_expired", DEFAULT_RESEARCHER_EXPIRED)) or DEFAULT_RESEARCHER_EXPIRED
-    try:
-        if userbot:
-            if not userbot.is_connected():
-                await userbot.connect()
-            parsed_text, entities = await parse_telethon_custom_emojis(userbot, text)
-            await _ub_edit_text("[Исследователь, истёк]", _channel_peer(channel_id), message_id, parsed_text, entities,
-                                rich_src=text, slot=RESEARCHER_PHOTO, natural=True)
-        else:
-            try:
-                await bot.edit_message_caption(chat_id=channel_id, message_id=message_id, caption=_bot_tpl(text), parse_mode="HTML")
-            except TelegramBadRequest as tb:
-                low = str(tb).lower()
-                if "no caption" in low or "there is no text" in low or "message can't be edited" in low:
-                    await bot.edit_message_text(
-                        chat_id=channel_id, message_id=message_id, text=text,
-                        parse_mode="HTML", link_preview_options=LinkPreviewOptions(is_disabled=True)
-                    )
-                else:
-                    raise
-        return True
-    except (MessageNotModifiedError, MessageIdInvalidError):
-        return True
-    except TelegramBadRequest as tb:
-        if "not modified" in str(tb).lower() or "message to edit not found" in str(tb).lower():
-            return True
-        logging.error(f"[Исследователь #{badge_id}] Не удалось закрыть пост: {tb}")
-        return False
-    except Exception as e:
-        logging.error(f"[Исследователь #{badge_id}] Не удалось закрыть пост: {e}")
-        return False
-
-@router.callback_query(F.data == "pub_send_researcher")
-async def pub_send_researcher(call: CallbackQuery, state: FSMContext):
-    if not await is_secret_publisher(call.from_user.id): return
-    if await _pub_paused_alert(call): return
-    ch_id = await check_channel_rights(bot, call.from_user.id)
-    if not ch_id:
-        await call.message.answer(f"{ICON_CROSS} Сначала привяжите канал через меню секреток!", reply_markup=publisher_menu_kb(), parse_mode="HTML")
-        await call.answer()
-        return
-    await state.clear()
-    await state.set_state(ResearcherPublisherStates.waiting_for_link)
-    await call.message.answer("🔍 <b>Бейдж исследователь</b>\n\nОтправьте <b>ссылку на VIP-сервер</b> Roblox:", parse_mode="HTML")
-    await call.answer()
-
-@router.message(ResearcherPublisherStates.waiting_for_link, F.text)
-async def researcher_link_proc(message: Message, state: FSMContext):
-    clean = re.sub(r'\s+', '', message.text.strip())
-    low = clean.lower()
-    if not ("roblox.com" in low and ("privateserverlinkcode=" in low or "share?code=" in low)):
-        await message.answer(
-            f"{ICON_CROSS} <b>Некорректная ссылка на VIP-сервер!</b>\n"
-            "Отправьте корректную ссылку на Roblox VIP сервер.",
-            parse_mode="HTML"
-        )
-        return
-    await state.update_data(res_link=clean)
-    preview = await render_researcher_active(clean)
-    conf_kb = InlineKeyboardMarkup(inline_keyboard=[[
-        IB(text="✅ Опубликовать", callback_data="res_conf_yes"),
-        IB(style="danger", text="❌ Отмена", callback_data="res_conf_no")
-    ]])
-    await message.answer("Предпросмотр поста:")
-    await message.answer(preview, reply_markup=conf_kb, parse_mode="HTML", link_preview_options=LinkPreviewOptions(is_disabled=True))
-    await state.set_state(ResearcherPublisherStates.waiting_for_confirm)
-
-@router.message(ResearcherPublisherStates.waiting_for_link)
-async def researcher_link_wrong_type(message: Message):
-    await message.answer(f"{ICON_CROSS} Отправьте ссылку на VIP-сервер текстом.", parse_mode="HTML")
-
-@router.callback_query(ResearcherPublisherStates.waiting_for_confirm, F.data.startswith("res_conf_"))
-async def researcher_confirm_proc(call: CallbackQuery, state: FSMContext):
-    if call.data == "res_conf_no":
-        await call.message.edit_text(f"{ICON_CROSS} Публикация бейджа исследователя отменена.", parse_mode="HTML")
-        await state.clear()
-        await call.answer()
-        return
-    await _ask_delay(call, state, "res", "res_link")
-
-@router.callback_query(F.data == "pub_my_researchers")
-async def pub_my_researchers(call: CallbackQuery):
-    if not await is_secret_publisher(call.from_user.id): return
-    def _q():
-        with get_db() as conn:
-            with conn.cursor() as cur:
-                cur.execute(
-                    "SELECT id, link, created_at FROM researcher_badges WHERE user_id = %s AND is_closed = FALSE AND message_id != 0 ORDER BY id DESC LIMIT 10",
-                    (call.from_user.id,)
-                )
-                return cur.fetchall()
-    rows = await asyncio.to_thread(_q)
-    if not rows:
-        await call.message.answer("У вас нет активных бейджей исследователя.", parse_mode="HTML")
-        await call.answer()
-        return
-    kb_rows = []
-    for b_id, link, created in rows:
-        when = created.astimezone(MSK_TZ).strftime("%d.%m %H:%M") if created else ""
-        kb_rows.append([IB(text=f"🔍 Пост от {when} (№{b_id})", callback_data=f"lnk_m_res_{b_id}")])
-    await call.message.answer(
-        "🔍 <b>Ваши активные бейджи исследователя:</b>\nНажмите на пост, чтобы изменить ссылку или закрыть его.",
-        reply_markup=InlineKeyboardMarkup(inline_keyboard=kb_rows), parse_mode="HTML"
-    )
-    await call.answer()
-
-@router.callback_query(F.data.startswith("res_close_"))
-async def res_close_proc(call: CallbackQuery):
-    is_adm = await is_main_admin(call.from_user.id)
-    if not is_adm and not await is_secret_publisher(call.from_user.id): return
-    try:
-        b_id = int(call.data.split("_")[2])
-    except (IndexError, ValueError):
-        await call.answer()
-        return
-    def _get():
-        with get_db() as conn:
-            with conn.cursor() as cur:
-                cur.execute("SELECT channel_id, message_id, user_id FROM researcher_badges WHERE id = %s AND (user_id = %s OR %s) AND is_closed = FALSE", (b_id, call.from_user.id, is_adm))
-                return cur.fetchone()
-    row = await asyncio.to_thread(_get)
-    if not row:
-        await call.answer("Этот пост уже закрыт.", show_alert=True)
-        return
-    ch_id, mid, owner_uid = row
-    ok = await close_researcher_post(b_id, ch_id, mid)
-    if not ok:
-        await call.answer("Не удалось изменить пост в канале. Попробуйте ещё раз чуть позже.", show_alert=True)
-        return
-    def _upd():
-        with get_db() as conn:
-            with conn.cursor() as cur:
-                cur.execute("UPDATE researcher_badges SET is_closed = TRUE WHERE id = %s", (b_id,))
-    await asyncio.to_thread(_upd)
-    # убираем кнопку закрытого поста из списка
-    try:
-        old_kb = call.message.reply_markup.inline_keyboard if call.message.reply_markup else []
-        new_rows = [r for r in old_kb if not any(b.callback_data == call.data for b in r)]
-        if new_rows:
-            await call.message.edit_reply_markup(reply_markup=InlineKeyboardMarkup(inline_keyboard=new_rows))
-        else:
-            await call.message.edit_text("Все ваши бейджи исследователя закрыты.", parse_mode="HTML")
-    except Exception:
-        pass
-    await notify_owner_closed(owner_uid, call.from_user.id, "бейдж исследователя")
-    await call.answer("Пост закрыт.")
-
-# ----------------------------------------------------------------------
-# ФАРМ СЕРВЕР: ДИАЛОГ ИСКАТЕЛЯ
-# ----------------------------------------------------------------------
-@router.callback_query(F.data == "pub_send_farm")
-async def pub_send_farm(call: CallbackQuery, state: FSMContext):
-    if not await is_secret_publisher(call.from_user.id): return
-    if await _pub_paused_alert(call): return
-    ch_id = await check_channel_rights(bot, call.from_user.id)
-    if not ch_id:
-        await call.message.answer(f"{ICON_CROSS} Сначала привяжите канал через меню секреток!", reply_markup=publisher_menu_kb(), parse_mode="HTML")
-        await call.answer()
-        return
-
-    # Обычным публикаторам 1 активный сервер фарма, главным админам без ограничений
-    if not await is_main_admin(call.from_user.id):
-        if await count_user_active_farms(call.from_user.id) >= 1:
-            await call.answer("❌ У вас уже есть активный фарм сервер! Снимите его, прежде чем добавлять новый.", show_alert=True)
-            return
-
-    await state.clear()
-    await state.set_state(FarmPublisherStates.waiting_for_nick)
-    await _pn_prompt(call.message, call.from_user.id, "farm", "🌾 <b>Фарм сервер</b>")
-    await call.answer()
-
-async def _farm_nick_accept(msg: Message, state: FSMContext, official_name: str, rbx_id):
-    profile_str = _pn_profile(official_name, rbx_id)
-    await state.update_data(farm_nick=profile_str, farm_raw_nick=official_name)
-    await state.set_state(FarmPublisherStates.waiting_for_sections)
-    await msg.answer(
-        f"{ICON_CHECK} Ник зафиксирован: {profile_str}\n\n"
-        "2. Введите <b>количество секций</b> (целое число, например: <code>25</code>):",
-        parse_mode="HTML",
-        link_preview_options=LinkPreviewOptions(is_disabled=True)
-    )
-
-@router.message(FarmPublisherStates.waiting_for_nick, F.text)
-async def farm_nick_proc(message: Message, state: FSMContext):
-    nick_input = message.text.strip()
-    rbx_info = await check_roblox_username(nick_input)
-    name = rbx_info["name"] if rbx_info else nick_input
-    rid = rbx_info["id"] if rbx_info else None
-    await _farm_nick_accept(message, state, name, rid)
-    await _pn_offer_save(message, message.from_user.id, name, rid)
-
-@router.message(FarmPublisherStates.waiting_for_sections, F.text)
-async def farm_sections_proc(message: Message, state: FSMContext):
-    t = message.text.strip()
-    if not re.fullmatch(r"[0-9]{1,3}", t) or int(t) < 1:
-        await message.answer(
-            f"{ICON_CROSS} <b>Нужно целое положительное число!</b>\n"
-            "Введите количество секций цифрами (например: <code>25</code>):",
-            parse_mode="HTML"
-        )
-        return
-
-    await state.update_data(farm_sections=int(t))
-    await state.set_state(FarmPublisherStates.waiting_for_friends)
-    kb = InlineKeyboardMarkup(inline_keyboard=[[
-        IB(text="🟢 Принимаю", callback_data="farm_fr_yes"),
-        IB(text="🔴 Не принимаю", callback_data="farm_fr_no")
-    ]])
-    await message.answer(
-        f"{ICON_CHECK} Секций: <b>{int(t)}</b>\n\n3. Принимаете ли вы заявки в друзья на сервере?",
-        reply_markup=kb, parse_mode="HTML"
-    )
-
-@router.callback_query(FarmPublisherStates.waiting_for_friends, F.data.startswith("farm_fr_"))
-async def farm_friends_proc(call: CallbackQuery, state: FSMContext):
-    ans = "Принимает" if call.data == "farm_fr_yes" else "Не принимает"
-    await state.update_data(farm_friends=ans)
-    await state.set_state(FarmPublisherStates.waiting_for_link)
-    await call.message.edit_text(
-        f"Статус друзей: <b>{ans}</b>\n\n4. Теперь отправьте <b>ссылку на VIP-сервер</b> Roblox:",
-        parse_mode="HTML"
-    )
-    await call.answer()
-
-@router.message(FarmPublisherStates.waiting_for_link, F.text)
-async def farm_link_proc(message: Message, state: FSMContext):
-    raw = message.text.strip()
-    clean = re.sub(r'\s+', '', raw)
-    clean_lower = clean.lower()
-
-    is_roblox = "roblox.com" in clean_lower
-    is_vip = ("privateserverlinkcode=" in clean_lower) or ("share?code=" in clean_lower)
-
-    if not (is_roblox and is_vip):
-        await message.answer(
-            f"{ICON_CROSS} <b>Некорректная ссылка на VIP-сервер!</b>\n"
-            "Отправьте корректную ссылку на Roblox VIP сервер.",
-            parse_mode="HTML"
-        )
-        return
-
-    await state.update_data(farm_link=clean)
-    user = message.from_user
-    tg_display = f"@{user.username}" if user.username else get_user_mention(user)
-    await state.update_data(farm_tg=tg_display)
-    await state.set_state(FarmPublisherStates.waiting_for_effects)
-    fx_kb = InlineKeyboardMarkup(inline_keyboard=[[
-        IB(text="✅ Да, разрешаю", callback_data="farm_fx_yes"),
-        IB(text="❌ Нет", callback_data="farm_fx_no")
-    ]])
-    await message.answer(
-        f"{ICON_CHECK} Ссылка принята.\n\n5. Разрешаете ли вы использовать <b>эффекты</b> на вашем сервере?",
-        reply_markup=fx_kb, parse_mode="HTML"
-    )
-
-@router.callback_query(FarmPublisherStates.waiting_for_effects, F.data.in_({"farm_fx_yes", "farm_fx_no"}))
-async def farm_effects_proc(call: CallbackQuery, state: FSMContext):
-    allowed = call.data == "farm_fx_yes"
-    await state.update_data(farm_effects=allowed)
-    data = await state.get_data()
-    if not data or "farm_link" not in data or "farm_tg" not in data:
-        await call.answer()
-        return
-    tg_display = data["farm_tg"]
-    clean = data["farm_link"]
-
-    preview_text = (
-        "🌾 <b>Предпросмотр данных вашего фарм сервера:</b>\n\n"
-        f"• Искатель: {tg_display}\n"
-        f"• Ник в Roblox: {data['farm_nick']}\n"
-        f"• Секций: <b>{data['farm_sections']}</b>\n"
-        f"• Заявки в друзья: <b>{data['farm_friends']}</b>\n"
-        f"• Эффекты: <b>{'разрешены' if allowed else 'нет'}</b>\n"
-        f"• Ссылка: {html.escape(clean, quote=False)}\n\n"
-        "<i>Подтвердите публикацию:</i>"
-    )
-
-    conf_kb = InlineKeyboardMarkup(inline_keyboard=[[
-        IB(text="✅ Опубликовать", callback_data="farm_conf_yes"),
-        IB(style="danger", text="❌ Отмена", callback_data="farm_conf_no")
-    ]])
-    await call.message.edit_text(preview_text, reply_markup=conf_kb, parse_mode="HTML", link_preview_options=LinkPreviewOptions(is_disabled=True))
-    await state.set_state(FarmPublisherStates.waiting_for_confirm)
-    await call.answer()
-
-@router.callback_query(FarmPublisherStates.waiting_for_confirm, F.data.startswith("farm_conf_"))
-async def farm_confirm_proc(call: CallbackQuery, state: FSMContext):
-    action = call.data.split("_")[2]
-    if action == "no":
-        await call.message.edit_text(f"{ICON_CROSS} Добавление фарм сервера отменено.", parse_mode="HTML")
-        await state.clear()
-        await call.answer()
-        return
-    data = await state.get_data()
-    if not data or "farm_link" not in data or "farm_friends" not in data:
-        await call.answer()
-        return
-    await _ask_delay(call, state, "farm", "farm_link")
-
-# ----------------------------------------------------------------------
-# ФАРМ СЕРВЕР: МОИ СЕРВЕРА И СНЯТИЕ
-# ----------------------------------------------------------------------
-@router.callback_query(F.data == "pub_my_farms")
-async def pub_my_farms(call: CallbackQuery):
-    if not await is_secret_publisher(call.from_user.id): return
-    def _q():
-        with get_db() as conn:
-            with conn.cursor() as cur:
-                cur.execute("""
-                    SELECT s.id, s.roblox_nick, s.sections_count, s.post_id
-                    FROM farm_servers s
-                    JOIN farm_posts p ON s.post_id = p.id
-                    WHERE s.user_id = %s AND s.is_active = TRUE AND p.is_active = TRUE
-                    ORDER BY s.id ASC
-                """, (call.from_user.id,))
-                return cur.fetchall()
-    srvs = await asyncio.to_thread(_q)
-    if not srvs:
-        await call.message.answer("📭 У вас сейчас нет активных фарм серверов.")
-        await call.answer()
-        return
-
-    kb_bts = []
-    for s_id, r_nick, sec_cnt, p_id in srvs:
-        clean_n = re.sub(r'<[^>]+>', '', r_nick or "")
-        kb_bts.append([IB(text=f"🌾 {clean_n} ({sec_cnt} секций)", callback_data=f"lnk_m_farm_{s_id}")])
-
-    await call.message.answer(
-        "📋 Ваши активные фарм серверы:\nНажмите на сервер, чтобы изменить его ссылку или снять его:",
-        reply_markup=InlineKeyboardMarkup(inline_keyboard=kb_bts)
-    )
-    await call.answer()
-
-@router.callback_query(F.data.startswith("farm_del_"))
-async def pub_farm_del_proc(call: CallbackQuery):
-    is_adm = await is_main_admin(call.from_user.id)
-    if not is_adm and not await is_secret_publisher(call.from_user.id): return
-    parts = call.data.split("_")
-    s_id = int(parts[2])
-    post_id = int(parts[3])
-    uid = call.from_user.id
-
-    async with farm_lock:
-        def _del_and_check():
-            with get_db() as conn:
-                with conn.cursor() as cur:
-                    # Снять можно свой активный сервер; главный админ может снять любой
-                    cur.execute(
-                        "UPDATE farm_servers SET is_active = FALSE, ended_at = CURRENT_TIMESTAMP "
-                        "WHERE id = %s AND post_id = %s AND (user_id = %s OR %s) AND is_active = TRUE RETURNING user_id",
-                        (s_id, post_id, uid, is_adm)
-                    )
-                    _own = cur.fetchone()
-                    if not _own:
-                        return None
-                    cur.execute("SELECT COUNT(*) FROM farm_servers WHERE post_id = %s AND is_active = TRUE", (post_id,))
-                    rem_count = cur.fetchone()[0]
-                    cur.execute("SELECT channel_id FROM farm_posts WHERE id = %s", (post_id,))
-                    ch = cur.fetchone()[0]
-                    if rem_count == 0:
-                        cur.execute("UPDATE farm_posts SET is_active = FALSE WHERE id = %s", (post_id,))
-                    return rem_count, ch, _own[0]
-
-        res = await asyncio.to_thread(_del_and_check)
-        if res is None:
-            await call.answer("⚠️ Сервер уже снят, не найден или это не ваш сервер!", show_alert=True)
-            return
-        rem_count, ch_id, owner_uid = res
-        try:
-            await _prelink_close("farm", s_id)
-        except Exception as e:
-            logging.error(f"Фарм #{s_id}: не удалось закрыть предссылку: {e}")
-
-        # Оставшиеся серверы перенумеруются при рендере; если осталось 0 и поста в канале
-        # ещё нет, publish_or_update_farm_channel ничего не отправит (пункт 3)
-        publish_error = None
-        try:
-            await publish_or_update_farm_channel(ch_id, post_id)
-        except Exception as e:
-            publish_error = f"{type(e).__name__}: {e}"
-            logging.error(f"Ошибка обновления поста фарма после удаления: {publish_error}", exc_info=True)
-
-    if publish_error:
-        await alert_farm_failure(publish_error, call.from_user.mention_html())
-        await call.message.edit_text(
-            f"{ICON_CHECK} Сервер снят с поиска, но пост в канале не удалось обновить. Администрация уведомлена.",
-            parse_mode="HTML"
-        )
-    else:
-        await call.message.edit_text(f"{ICON_CHECK} Фарм сервер снят. Пост в канале обновлён!", parse_mode="HTML")
-    await notify_owner_closed(owner_uid, uid, "фарм сервер снят")
-    await call.answer()
 
 # ----------------------------------------------------------------------
 # ПЛАТНЫЕ УСЛУГИ: ОПЛАТА TELEGRAM STARS
@@ -8988,7 +3817,7 @@ async def shop_get_tariff(tid: int):
 
 def _tariff_addon(t):
     """Доп. услуга сервиса из строки shop_get_tariff: (title, question, stars) или None, если выключена/не настроена."""
-    if t and t[10] and t[11] and t[12] and t[13] and int(t[13]) > 0 and t[7] != "prelinks":
+    if t and t[10] and t[11] and t[12] and t[13] and int(t[13]) > 0:
         return t[11], t[12], int(t[13])
     return None
 
@@ -9006,15 +3835,14 @@ REF_STEP = 10               # за каждых столько подтверж�
 REF_REWARD_DAYS = 7         # выдаётся столько дней предссылок
 
 # Включатели (по умолчанию ВЫКЛЮЧЕНЫ, включаются кнопками в админке: Рефералка)
-_REF_CFG = {"ref": False, "gate": False}
+_REF_CFG = {"gate": False}   # обязательная подписка на канал (по умолчанию выключена)
 
 async def _ref_cfg_load():
     try:
-        _REF_CFG["ref"] = (await get_setting("ref_enabled", "false")) == "true"
         _REF_CFG["gate"] = (await get_setting("sub_gate_enabled", "false")) == "true"
     except Exception as e:
-        logging.error(f"Не удалось прочитать настройки рефералки: {e}")
-    logging.info(f"Рефералка: {'ВКЛ' if _REF_CFG['ref'] else 'выкл'}, обязательная подписка: {'ВКЛ' if _REF_CFG['gate'] else 'выкл'}.")
+        logging.error(f"Не удалось прочитать настройку обязательной подписки: {e}")
+    logging.info(f"Обязательная подписка: {'ВКЛ' if _REF_CFG['gate'] else 'выкл'}")
 
 _SUB_CACHE: Dict[int, tuple] = {}
 _SUB_ALERT = {"last": 0.0}
@@ -9091,16 +3919,6 @@ def _gate_kb():
         [IB(text="✅ Я подписался", callback_data="subchk")],
     ])
 
-async def _ref_on_subscribed(uid: int):
-    """Приглашённый подписался: приглашение переходит в «ждёт подтверждения»."""
-    try:
-        await _db_exec(
-            "UPDATE referrals SET status = 'waiting', subscribed_at = CURRENT_TIMESTAMP "
-            "WHERE invitee_id = %s AND status = 'pending' RETURNING referrer_id", (uid,)
-        )
-    except Exception as e:
-        logging.error(f"Ошибка отметки подписки приглашённого {uid}: {e}")
-
 class SubscriptionGateMiddleware(BaseMiddleware):
     """Без подписки на канал бот не работает (кроме /start, оплат и стаффа)."""
     def __init__(self):
@@ -9125,11 +3943,6 @@ class SubscriptionGateMiddleware(BaseMiddleware):
             return await handler(event, data)
         ok = await check_subscription(user.id)
         if ok is not False:
-            if ok and user.id not in _REF_SEEN:
-                if len(_REF_SEEN) > 100000:
-                    _REF_SEEN.clear()
-                _REF_SEEN.add(user.id)
-                spawn(_ref_on_subscribed(user.id))
             return await handler(event, data)
         # не подписан
         now = time.time()
@@ -9169,9 +3982,6 @@ async def _gate_for_start(message: Message) -> bool:
     if ok is False:
         await message.answer(_gate_text(), reply_markup=_gate_kb(), parse_mode="HTML")
         return False
-    if ok:
-        _REF_SEEN.add(uid)
-        await _ref_on_subscribed(uid)
     return True
 
 @router.callback_query(F.data == "subchk")
@@ -9181,8 +3991,6 @@ async def sub_check_cb(call: CallbackQuery, state: FSMContext):
     if ok is False:
         await call.answer("Вы ещё не подписаны на канал.", show_alert=True)
         return
-    _REF_SEEN.add(uid)
-    await _ref_on_subscribed(uid)
     try:
         await call.message.edit_text(f"{ICON_CHECK} <b>Подписка подтверждена, спасибо!</b>", parse_mode="HTML")
     except Exception:
@@ -9202,268 +4010,6 @@ async def sub_check_cb(call: CallbackQuery, state: FSMContext):
     except Exception:
         pass
 
-# ---------- реферальная система ----------
-async def _ref_register(invitee: int, arg: str):
-    """Первый вход по ссылке ref_<id>. Закрепляется за первым пригласившим навсегда."""
-    if not _REF_CFG["ref"]:
-        return          # рефералка выключена: ссылку принимаем как обычный /start, ничего не записываем
-    try:
-        m = re.fullmatch(r"\d{5,15}", (arg or "").strip())
-        if not m:
-            return
-        ref = int(m.group(0))
-        if ref == invitee:
-            return
-        if not await _db_one("SELECT 1 FROM users WHERE user_id = %s", (ref,)):
-            return
-        if await _db_one("SELECT 1 FROM referrals WHERE invitee_id = %s", (invitee,)):
-            return
-        sub = await check_subscription(invitee, fresh=True)
-        status = "already_member" if sub else "pending"      # уже был в канале: никого не привёл
-        await _db_exec(
-            "INSERT INTO referrals (invitee_id, referrer_id, status) VALUES (%s, %s, %s) ON CONFLICT (invitee_id) DO NOTHING",
-            (invitee, ref, status)
-        )
-        _REF_SEEN.discard(invitee)
-    except Exception as e:
-        logging.error(f"Ошибка записи реферала: {e}", exc_info=True)
-
-async def _ref_counts(uid: int) -> dict:
-    rows = await _db_all("SELECT status, COUNT(*) FROM referrals WHERE referrer_id = %s GROUP BY status", (uid,))
-    d = {r[0]: int(r[1]) for r in rows}
-    out = {k: d.get(k, 0) for k in ("confirmed", "waiting", "pending", "left", "already_member")}
-    rw = await _db_one("SELECT rewards FROM ref_users WHERE user_id = %s", (uid,))
-    out["rewards"] = int(rw[0]) if rw else 0
-    return out
-
-def _rank_rows(rows):
-    """rows: (user_id, count, last_confirmed_at) -> отсортировано: больше приглашённых, при равенстве раньше набравший."""
-    return sorted(rows, key=lambda r: (-int(r[1]), r[2] or datetime.max.replace(tzinfo=timezone.utc)))
-
-async def _ref_top(limit=None):
-    rows = _rank_rows(await _db_all(
-        "SELECT referrer_id, COUNT(*), MAX(confirmed_at) FROM referrals WHERE status = 'confirmed' GROUP BY referrer_id"
-    ))
-    return rows[:limit] if limit else rows
-
-def _bar(n: int, total: int = REF_STEP, width: int = 10) -> str:
-    filled = min(width, int(width * n / total)) if total else 0
-    return "▰" * filled + "▱" * (width - filled)
-
-def _grant_prelink_days_sync(uid: int, days: int):
-    """Прибавляет дни предссылок. Возвращает (новый срок | None, навсегда_уже_есть)."""
-    with get_db() as conn:
-        with conn.cursor() as cur:
-            cur.execute("SELECT expires_at FROM prelink_users WHERE user_id = %s", (uid,))
-            row = cur.fetchone()
-            if row and row[0] is None:
-                return None, True
-            now = datetime.now(timezone.utc)
-            base = max(now, row[0]) if row else now
-            new_exp = base + timedelta(days=days)
-            cur.execute(
-                "INSERT INTO prelink_users (user_id, expires_at, is_test) VALUES (%s, %s, FALSE) "
-                "ON CONFLICT (user_id) DO UPDATE SET expires_at = EXCLUDED.expires_at, is_test = FALSE",
-                (uid, new_exp)
-            )
-            return new_exp, False
-
-async def _ref_after_confirm(ref: int, new_n: int):
-    """Сообщает пригласившему о новых подтверждённых и выдаёт награды за каждые REF_STEP."""
-    c = await _ref_counts(ref)
-    total = c["confirmed"]
-    due = total // REF_STEP - c["rewards"]
-    left = REF_STEP - total % REF_STEP
-    lines = [f"✅ <b>Подтверждённых приглашённых: +{new_n}</b>", f"Всего: <b>{total}</b>. До следующей недели предссылок: <b>{left}</b>."]
-    try:
-        await bot.send_message(ref, "\n".join(lines), parse_mode="HTML", disable_notification=is_night_time())
-    except Exception as e:
-        logging.warning(f"Не удалось сообщить {ref} о новых приглашённых: {e}")
-    if due > 0:
-        await _db_exec(
-            "INSERT INTO ref_users (user_id, rewards) VALUES (%s, %s) ON CONFLICT (user_id) DO UPDATE SET rewards = EXCLUDED.rewards",
-            (ref, c["rewards"] + due)
-        )
-        new_exp, forever = None, False
-        for _ in range(due):
-            new_exp, forever = await asyncio.to_thread(_grant_prelink_days_sync, ref, REF_REWARD_DAYS)
-            if forever:
-                break
-        if forever:
-            text = f"🎁 <b>Вы пригласили {total} человек!</b> Награда за {REF_STEP} приглашённых, неделя предссылок, у вас уже навсегда, так что продлевать нечего. Спасибо!"
-        else:
-            text = (f"🎁 <b>Вы пригласили {total} человек, и это {due} нед. предссылок в подарок!</b>\n"
-                    f"Доступ действует: <b>{fmt_prelink_until(new_exp)}</b>")
-        try:
-            await bot.send_message(ref, text, parse_mode="HTML")
-        except Exception as e:
-            logging.warning(f"Не удалось сообщить {ref} о награде: {e}")
-
-async def _referral_pass():
-    await _db_exec(f"UPDATE referrals SET status = 'expired' WHERE status = 'pending' AND created_at < CURRENT_TIMESTAMP - INTERVAL '{REF_PENDING_DAYS} days'")
-    # 1) ждём подписки приглашённого
-    for (uid,) in await _db_all(
-        "SELECT invitee_id FROM referrals WHERE status = 'pending' "
-        "AND (checked_at IS NULL OR checked_at < CURRENT_TIMESTAMP - INTERVAL '5 minutes') ORDER BY created_at LIMIT 100"
-    ):
-        ok = await check_subscription(uid, fresh=True)
-        if ok:
-            await _ref_on_subscribed(uid)
-        else:
-            await _db_exec("UPDATE referrals SET checked_at = CURRENT_TIMESTAMP WHERE invitee_id = %s", (uid,))
-        await asyncio.sleep(0.05)
-    # 2) подписался и прошёл час: подтверждаем, если всё ещё в канале
-    gained: Dict[int, int] = {}
-    for inv, ref in await _db_all(
-        f"SELECT invitee_id, referrer_id FROM referrals WHERE status = 'waiting' "
-        f"AND subscribed_at <= CURRENT_TIMESTAMP - INTERVAL '{REF_CONFIRM_MIN} minutes' ORDER BY subscribed_at LIMIT 100"
-    ):
-        ok = await check_subscription(inv, fresh=True)
-        if ok is None:
-            continue
-        if ok:
-            done = await _db_exec(
-                "UPDATE referrals SET status = 'confirmed', confirmed_at = CURRENT_TIMESTAMP "
-                "WHERE invitee_id = %s AND status = 'waiting' RETURNING referrer_id", (inv,)
-            )
-            if done:
-                gained[ref] = gained.get(ref, 0) + 1
-        else:
-            await _db_exec("UPDATE referrals SET status = 'left' WHERE invitee_id = %s AND status = 'waiting'", (inv,))
-        await asyncio.sleep(0.05)
-    for ref, n in gained.items():
-        await _ref_after_confirm(ref, n)
-
-async def referral_worker():
-    logging.info("Фоновый воркер рефералки запущен.")
-    await asyncio.sleep(50)
-    while True:
-        try:
-            if _REF_CFG["ref"]:
-                await _referral_pass()
-        except Exception as err:
-            logging.error(f"Ошибка в referral_worker: {err}", exc_info=True)
-        await asyncio.sleep(60)
-
-async def _ref_user_screen(uid: int):
-    uname = await _bot_username()
-    link = f"https://t.me/{uname}?start=ref_{uid}" if uname else None
-    c = await _ref_counts(uid)
-    total = c["confirmed"]
-    lines = ["👥 <b>Приглашайте друзей в канал</b>", ""]
-    lines.append(f"Каждые <b>{REF_STEP}</b> приглашённых, которые подписались на {html.escape(SUB_CHANNEL)}, дают <b>неделю предссылок</b> в подарок.")
-    lines.append("")
-    lines.append(f"Подтверждено: <b>{total}</b>   {_bar(total % REF_STEP)} {total % REF_STEP}/{REF_STEP}")
-    if c["waiting"]:
-        lines.append(f"Ждут подтверждения (подписались, проверка через час): <b>{c['waiting']}</b>")
-    if c["pending"]:
-        lines.append(f"Перешли, но ещё не подписались: <b>{c['pending']}</b>")
-    if c["already_member"]:
-        lines.append(f"Уже были в канале (не засчитываются): {c['already_member']}")
-    if c["rewards"]:
-        lines.append(f"Получено недель предссылок: <b>{c['rewards']}</b>")
-    if link:
-        lines.append("")
-        lines.append(f"Ваша ссылка:\n<code>{html.escape(link)}</code>")
-    rows = []
-    if link:
-        from urllib.parse import quote
-        rows.append([IB(text="📤 Поделиться ссылкой", url="https://t.me/share/url?url=" + quote(link) + "&text=" + quote("Заходи в бота и в канал Tower Of Hell Secrets!"))])
-    rows.append([IB(text="🔄 Обновить", callback_data="ref_home")])
-    return "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=rows)
-
-@router.message(Command("ref"), F.chat.type == "private")
-@router.message(F.text.in_(btn_texts(BTN_REF)), F.chat.type == "private")
-async def ref_open(message: Message, state: FSMContext):
-    await register_user(message.from_user.id)
-    if await is_banned(message.from_user.id): return
-    await state.clear()
-    if not _REF_CFG["ref"]:
-        await message.answer("👥 Реферальная система сейчас отключена. Следите за новостями в канале!")
-        return
-    text, kb = await _ref_user_screen(message.from_user.id)
-    await message.answer(text, reply_markup=kb, parse_mode="HTML", link_preview_options=LinkPreviewOptions(is_disabled=True))
-
-@router.callback_query(F.data == "ref_home")
-async def ref_home_cb(call: CallbackQuery):
-    if not _REF_CFG["ref"]:
-        await call.answer("Реферальная система сейчас отключена.", show_alert=True)
-        return
-    text, kb = await _ref_user_screen(call.from_user.id)
-    try:
-        await call.message.edit_text(text, reply_markup=kb, parse_mode="HTML", link_preview_options=LinkPreviewOptions(is_disabled=True))
-    except TelegramBadRequest:
-        pass
-    await call.answer("Обновлено")
-
-# ---------- админка: рефералка ----------
-async def _ref_fmt_top(rows, limit=10) -> str:
-    if not rows:
-        return "пока никого"
-    out = []
-    for i, r in enumerate(rows[:limit], 1):
-        out.append(f"{i}. {await get_user_label(r[0])} (<code>{r[0]}</code>) — <b>{int(r[1])}</b>")
-    return "\n".join(out)
-
-async def _refa_screen():
-    tot = {r[0]: int(r[1]) for r in await _db_all("SELECT status, COUNT(*) FROM referrals GROUP BY status")}
-    lines = ["👥 <b>Рефералка</b>", ""]
-    lines.append(f"Рефералка: <b>{'включена' if _REF_CFG['ref'] else 'выключена'}</b> · обязательная подписка: <b>{'включена' if _REF_CFG['gate'] else 'выключена'}</b>")
-    lines.append("")
-    lines.append(f"Канал: {html.escape(SUB_CHANNEL)}. За каждые {REF_STEP} подтверждённых: {REF_REWARD_DAYS} дн. предссылок. Подтверждение через {REF_CONFIRM_MIN} мин. после подписки.")
-    lines.append("")
-    lines.append("<b>📊 Статистика</b>")
-    lines.append(f"Подтверждено: <b>{tot.get('confirmed', 0)}</b>")
-    lines.append(f"Ждут подтверждения: {tot.get('waiting', 0)} · не подписались: {tot.get('pending', 0)} · отписались: {tot.get('left', 0)} · уже были в канале: {tot.get('already_member', 0)}")
-    lines.append("")
-    lines.append("<b>🏆 Топ-10 по приглашённым</b>")
-    lines.append(await _ref_fmt_top(await _ref_top(), 10))
-    rows = [
-        [IB(text=f"{'🟢' if _REF_CFG['ref'] else '🔴'} Рефералка: {'вкл' if _REF_CFG['ref'] else 'выкл'}", callback_data="refa_tog_ref")],
-        [IB(text=f"{'🟢' if _REF_CFG['gate'] else '🔴'} Обязательная подписка: {'вкл' if _REF_CFG['gate'] else 'выкл'}", callback_data="refa_tog_gate")],
-        [IB(text="🏆 Топ-30", callback_data="refa_top_all")],
-        [IB(text="🔙 Назад", callback_data="back_to_adm")],
-    ]
-    return "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=rows)
-
-async def _refa_show(call: CallbackQuery, answer_text: str | None = None):
-    text, kb = await _refa_screen()
-    try:
-        await call.message.edit_text(text, reply_markup=kb, parse_mode="HTML")
-    except TelegramBadRequest:
-        pass
-    await call.answer(answer_text) if answer_text else await call.answer()
-
-@router.callback_query(F.data == "refa_menu")
-async def refa_menu(call: CallbackQuery, state: FSMContext):
-    if not await is_main_admin(call.from_user.id): return
-    await state.clear()
-    await _refa_show(call)
-
-@router.callback_query(F.data == "refa_top_all")
-async def refa_top_all(call: CallbackQuery):
-    if not await is_main_admin(call.from_user.id): return
-    text = "🏆 <b>Топ-30 по приглашённым</b>\n\n" + await _ref_fmt_top(await _ref_top(), 30)
-    kb = InlineKeyboardMarkup(inline_keyboard=[[IB(text="🔙 Назад", callback_data="refa_menu")]])
-    await call.message.edit_text(text, reply_markup=kb, parse_mode="HTML")
-    await call.answer()
-
-@router.callback_query(F.data.startswith("refa_tog_"))
-async def refa_toggle(call: CallbackQuery):
-    if not await is_main_admin(call.from_user.id): return
-    which = call.data[len("refa_tog_"):]
-    if which == "ref":
-        new = not _REF_CFG["ref"]
-        await set_setting("ref_enabled", "true" if new else "false")
-        _REF_CFG["ref"] = new
-    elif which == "gate":
-        new = not _REF_CFG["gate"]
-        await set_setting("sub_gate_enabled", "true" if new else "false")
-        _REF_CFG["gate"] = new
-    else:
-        await call.answer()
-        return
-    await _refa_show(call, "Включено" if new else "Выключено")
 
 # ---------- промокоды: общая логика ----------
 _PROMO_CODE_RE = re.compile(r"^[A-Z0-9_-]{3,24}$")
@@ -9808,14 +4354,6 @@ async def shop_promo_input(message: Message, state: FSMContext):
 async def _shop_home_screen(uid: int = 0):
     services = await shop_get_services(True)
     rows = []
-    if uid:
-        try:
-            for oid, tries in await _db_all("SELECT id, attempts FROM shop_blremove_orders WHERE user_id = %s AND status = 'waiting' ORDER BY id", (uid,)):
-                rows.append([IB(text="✍️ Ввести ник для выноса из ЧС (оплачено)", callback_data=f"blp_resume_{oid}")])
-                if int(tries or 0) >= BLP_TRIES:
-                    rows.append([IB(text="↩️ Вернуть звёзды за вынос из ЧС", callback_data=f"blp_refund_{oid}")])
-        except Exception as e:
-            logging.error(f"Не удалось прочитать заказы выноса из ЧС: {e}")
     rows += [[IB(text=f"💎 {sv[1]}", callback_data=f"shop_s_{sv[0]}")] for sv in services]
     if not services:
         text = "💎 <b>Платные услуги</b>\n\nСейчас платных услуг в боте нет. Актуальные цены и способы оплаты смотрите в нашем канале."
@@ -9849,10 +4387,6 @@ async def _shop_service_screen(uid: int, sid: int):
     lines = [f"💎 <b>{html.escape(sv[1])}</b>"]
     if sv[2]:
         lines.append("\n" + html.escape(sv[2]))
-    if sv[3] == "prelinks":
-        exp_map = await get_prelink_expiry_map()
-        if uid in exp_map:
-            lines.append(f"\n✅ Ваш доступ сейчас: <b>{fmt_prelink_until(exp_map[uid])}</b>. Покупка продлит его.")
     tpct = {}
     codes = {}
     for t in tariffs:
@@ -9887,10 +4421,6 @@ async def shop_service_view(call: CallbackQuery):
         return
     await call.message.edit_text(screen[0], reply_markup=screen[1], parse_mode="HTML")
     await call.answer()
-
-async def _user_has_forever_prelinks(uid: int) -> bool:
-    row = await _db_one("SELECT expires_at FROM prelink_users WHERE user_id = %s", (uid,))
-    return bool(row) and row[0] is None
 
 async def _send_shop_invoice(chat_id: int, t, addon_taken: bool, promo=None):
     ad = _tariff_addon(t) if addon_taken else None
@@ -9928,9 +4458,6 @@ async def shop_buy(call: CallbackQuery):
     # t: id, service_id, label, stars, days, t_active, s_title, kind, s_active, s_desc, addon_enabled, addon_title, addon_question, addon_stars
     if not t or not t[5] or not t[8]:
         await call.answer("Этот тариф сейчас недоступен.", show_alert=True)
-        return
-    if t[7] == "prelinks" and await _user_has_forever_prelinks(call.from_user.id):
-        await call.answer("У вас уже есть Предссылки навсегда, покупка не нужна.", show_alert=True)
         return
     promo = await _best_promo(call.from_user.id, t[1], t[0])
     pct = promo[2] if promo else 0
@@ -10031,9 +4558,6 @@ async def shop_pre_checkout(q: PreCheckoutQuery):
         if expected != int(q.total_amount):
             await q.answer(ok=False, error_message="Цена изменилась. Откройте услугу заново.")
             return
-        if t[7] == "prelinks" and await _user_has_forever_prelinks(q.from_user.id):
-            await q.answer(ok=False, error_message="У вас уже есть Предссылки навсегда.")
-            return
         await q.answer(ok=True)
     except Exception as e:
         logging.error(f"Ошибка pre_checkout: {e}")
@@ -10060,25 +4584,6 @@ async def notify_admins_payment(text: str):
         except Exception as e:
             logging.warning(f"Не удалось отправить уведомление об оплате админу {aid}: {e}")
 
-async def grant_prelinks_days(uid: int, days) -> object:
-    """Выдаёт/продлевает Предссылки. days=None: навсегда. Возвращает новую дату окончания (None = навсегда)."""
-    row = await _db_one("SELECT expires_at FROM prelink_users WHERE user_id = %s", (uid,))
-    now = datetime.now(timezone.utc)
-    if days is None:
-        new_exp = None
-    else:
-        base = now
-        if row and row[0] is not None and row[0] > now:
-            base = row[0]
-        new_exp = base + timedelta(days=int(days))
-        if row and row[0] is None:
-            new_exp = None   # уже навсегда
-    await _db_exec(
-        "INSERT INTO prelink_users (user_id, expires_at, is_test) VALUES (%s, %s, FALSE) "
-        "ON CONFLICT (user_id) DO UPDATE SET expires_at = EXCLUDED.expires_at, is_test = FALSE",
-        (uid, new_exp)
-    )
-    return new_exp
 
 # ---------- «Спасибо проекту»: добровольные донаты Stars ----------
 DONATE_MIN, DONATE_MAX = 1, 10000
@@ -10199,7 +4704,7 @@ async def _process_shop_payment(message: Message, sp, is_test: bool, state: FSMC
         except Exception as e:
             logging.error(f"Не удалось прочитать промокод платежа: {e}")
     rec_kind = t[7] if t else None
-    rec_grant = t[4] if (t and t[7] == "prelinks") else None
+    rec_grant = None
     svc_title = t[6] if t else "удалённая услуга"
     label = t[2] if t else "?"
     sid = t[1] if t else None
@@ -10234,161 +4739,25 @@ async def _process_shop_payment(message: Message, sp, is_test: bool, state: FSMC
     addon_note = f"\n➕ <b>Доп. услуга: {html.escape(addon_title)}</b> (+{addon_stars} ⭐) — <b>ВЗЯТА</b>" if addon_title else ""
     addon_user = f"\nДоп. услуга: <b>{html.escape(addon_title)}</b>." if addon_title else ""
     promo_note = f"\n🎟 Промокод: <b>{html.escape(promo_code)}</b> (−{promo_pct}%)" if promo_code else ""
-    if t and t[7] == "prelinks":
-        try:
-            new_exp = await grant_prelinks_days(user.id, t[4])
-            until = fmt_prelink_until(new_exp)
-            await message.answer(
-                f"✅ <b>Оплата получена!</b>\n\nПредссылки подключены. Теперь вы получаете ссылки на серверы в личные сообщения раньше канала.\n"
-                f"⏳ Доступ действует: <b>{until}</b>",
-                parse_mode="HTML"
-            )
-            await notify_admins_payment(
-                f"💎 <b>{tag}Оплата Stars</b>\n{who}\nУслуга: <b>{html.escape(svc_title)}</b> — {html.escape(label)}\n"
-                f"Сумма: <b>{sp.total_amount} ⭐</b>{promo_note}\nПредссылки выданы автоматически ({until}).\nПлатёж: <code>{html.escape(charge_id)}</code>"
-            )
-        except Exception as e:
-            logging.error(f"Не удалось выдать Предссылки после оплаты {charge_id}: {e}", exc_info=True)
-            await message.answer("✅ Оплата получена! Доступ будет выдан администрацией в ближайшее время.", parse_mode="HTML")
-            await notify_admins_payment(
-                f"🚨 <b>Оплата Предссылок прошла, но выдача не удалась!</b>\n{who}\n{html.escape(label)}, {sp.total_amount} ⭐\n"
-                f"Выдайте вручную. Платёж: <code>{html.escape(charge_id)}</code>"
-            )
-    elif t and t[7] == "bl_remove":
-        try:
-            order = await _db_one("INSERT INTO shop_blremove_orders (charge_id, user_id) VALUES (%s, %s) ON CONFLICT (charge_id) DO NOTHING RETURNING id", (charge_id, user.id))
-            await notify_admins_payment(
-                f"💎 <b>{tag}Оплата Stars</b>\n{who}\nУслуга: <b>{html.escape(svc_title)}</b>\n"
-                f"Сумма: <b>{sp.total_amount} ⭐</b>{promo_note}\nЖдём ник игрока, дальше бот всё сделает сам.\nПлатёж: <code>{html.escape(charge_id)}</code>"
-            )
-            await _blp_prompt(message.chat.id, state, order[0] if order else 0,
-                              "✅ <b>Оплата получена!</b>\n\nПришлите <b>ник Roblox</b> игрока (или ссылку на его профиль), которого нужно вынести из чёрного списка канала. "
-                              "Если ника не окажется в списке, после двух неудач можно будет вернуть звёзды.")
-        except Exception as e:
-            logging.error(f"Не удалось создать заказ выноса из ЧС {charge_id}: {e}", exc_info=True)
-            await message.answer("✅ Оплата получена! Если ничего не произойдёт, напишите администрации, мы всё проверим.", parse_mode="HTML")
-            await notify_admins_payment(f"🚨 <b>Вынос из ЧС оплачен, но заказ не создан!</b>\n{who}\nПлатёж: <code>{html.escape(charge_id)}</code>\nНужна ручная обработка.")
-    else:
-        await message.answer(
-            f"✅ <b>Оплата получена!</b>\n\nУслуга: <b>{html.escape(svc_title)}</b> — {html.escape(label)}.{addon_user}\n"
-            "Администрация скоро свяжется с вами. Если не напишем в течение суток, обратитесь через «Задать вопрос».",
-            parse_mode="HTML"
-        )
-        await notify_admins_payment(
-            f"💎 <b>{tag}Оплата Stars</b>\n{who}\nУслуга: <b>{html.escape(svc_title)}</b> — {html.escape(label)}\n"
-            f"Сумма: <b>{sp.total_amount} ⭐</b>{addon_note}{promo_note}\n⚠️ Услуга не привязана к боту: нужно выдать вручную.\nПлатёж: <code>{html.escape(charge_id)}</code>"
-        )
+    await message.answer(
+        f"✅ <b>Оплата получена!</b>\n\nУслуга: <b>{html.escape(svc_title)}</b> — {html.escape(label)}.{addon_user}\n"
+        "Администрация скоро свяжется с вами. Если не напишем в течение суток, обратитесь через «Задать вопрос».",
+        parse_mode="HTML"
+    )
+    await notify_admins_payment(
+        f"💎 <b>{tag}Оплата Stars</b>\n{who}\nУслуга: <b>{html.escape(svc_title)}</b> — {html.escape(label)}\n"
+        f"Сумма: <b>{sp.total_amount} ⭐</b>{addon_note}{promo_note}\n⚠️ Услуга не привязана к боту: нужно выдать вручную.\nПлатёж: <code>{html.escape(charge_id)}</code>"
+    )
 
-# ---------- услуга «Вынос из ЧС» ----------
-BLP_TRIES = 2
-
-async def _blp_prompt(chat_id: int, state, order_id: int, text: str):
-    """Просит ник и включает ожидание. state может быть None (тогда ждём кнопкой «Ввести ник» в «Платных услугах»)."""
-    if state is not None and order_id:
-        await state.set_state(ShopUserStates.waiting_bl_nick)
-        await state.update_data(blp_oid=order_id)
-    suffix = "" if (state is not None and order_id) else "\n\nЕсли бот не ждёт ник, откройте «💎 Платные услуги» и нажмите «✍️ Ввести ник для выноса из ЧС»."
-    await bot.send_message(chat_id, text + suffix, parse_mode="HTML")
-
-async def _blp_get(oid: int, uid: int):
-    return await _db_one("SELECT id, charge_id, attempts, status FROM shop_blremove_orders WHERE id = %s AND user_id = %s", (oid, uid))
-
-@router.callback_query(F.data.startswith("blp_resume_"))
-async def blp_resume(call: CallbackQuery, state: FSMContext):
-    oid = int(call.data.rsplit("_", 1)[1])
-    row = await _blp_get(oid, call.from_user.id)
-    if not row or row[3] != "waiting":
-        await call.answer("Этот заказ уже обработан.", show_alert=True)
-        return
-    await state.set_state(ShopUserStates.waiting_bl_nick)
-    await state.update_data(blp_oid=oid)
-    await call.message.answer("✍️ Пришлите <b>ник Roblox</b> игрока (или ссылку на профиль), которого нужно вынести из ЧС.", parse_mode="HTML")
-    await call.answer()
-
-@router.message(ShopUserStates.waiting_bl_nick, F.text, F.chat.type == "private")
-async def blp_nick(message: Message, state: FSMContext):
-    uid = message.from_user.id
-    d = await state.get_data()
-    row = await _blp_get(int(d.get("blp_oid") or 0), uid)
-    if not row or row[3] != "waiting":
-        await state.clear()
-        await message.answer("Заказ уже обработан. Если что-то не так, нажмите «Задать вопрос».")
-        return
-    oid = row[0]
-    txt = (message.text or "").strip()
-    if txt.startswith("/") or txt in set().union(*[btn_texts(b) for b in (BTN_SHOP, BTN_COMPLAINT, BTN_APPEAL, BTN_QUESTION)]):
-        await state.clear()
-        await message.answer("Ввод ника отложен. Оплата сохранена: откройте «💎 Платные услуги» и нажмите «✍️ Ввести ник для выноса из ЧС».")
-        return
-    import blacklist_mod
-    status, info = await blacklist_mod.paid_remove(txt, uid, get_user_mention(message.from_user))
-    if status == "ok":
-        await _db_exec("UPDATE shop_blremove_orders SET status = 'done', nick = %s WHERE id = %s", (info["nick"], oid))
-        await state.clear()
-        link = f'\n🔗 <a href="{info["profile"]}">Профиль Roblox</a>' if info.get("profile") else ""
-        await message.answer(f"✅ Готово! Игрок <code>{html.escape(info['nick'])}</code> убран из чёрного списка канала. "
-                             f"Стафф оповещён и разблокирует вас.{link}", parse_mode="HTML",
-                             link_preview_options=LinkPreviewOptions(is_disabled=True))
-        await notify_admins_payment(f"✅ Вынос из ЧС выполнен автоматически: <code>{html.escape(info['nick'])}</code>, оплатил {get_user_mention(message.from_user)} (<code>{uid}</code>).")
-        return
-    if status == "error":
-        await message.answer("Roblox сейчас не отвечает. Попытка не потрачена: пришлите ник ещё раз через минуту.")
-        return
-    r = await _db_one("UPDATE shop_blremove_orders SET attempts = attempts + 1 WHERE id = %s RETURNING attempts", (oid,))
-    tries = int(r[0]) if r else BLP_TRIES
-    shown = html.escape(info.get("nick") or txt[:40])
-    if tries < BLP_TRIES:
-        await message.answer(f"❌ Игрока <code>{shown}</code> нет в чёрном списке канала. Проверьте ник (латиницей, как в Roblox) или пришлите ссылку на профиль.",
-                             parse_mode="HTML")
-        return
-    # после двух неудач ввод не закрываем: можно пробовать дальше, но уже предлагаем вернуть звёзды
-    await message.answer(f"❌ Игрока <code>{shown}</code> в чёрном списке не нашли (неудачных попыток: {tries}). "
-                         "Можно прислать другой ник или ссылку на профиль, либо вернуть звёзды: тогда услуга не будет оказана.",
-                         parse_mode="HTML",
-                         reply_markup=InlineKeyboardMarkup(inline_keyboard=[[IB(text="↩️ Вернуть звёзды", callback_data=f"blp_refund_{oid}")]]))
-
-@router.callback_query(F.data.startswith("blp_refund_"))
-async def blp_refund(call: CallbackQuery, state: FSMContext):
-    uid = call.from_user.id
-    oid = int(call.data.rsplit("_", 1)[1])
-    row = await _blp_get(oid, uid)
-    if not row or row[3] != "waiting" or int(row[2] or 0) < BLP_TRIES:
-        await call.answer("Возврат по этому заказу недоступен.", show_alert=True)
-        return
-    # сначала занимаем заказ, чтобы двойное нажатие не вернуло звёзды дважды
-    got = await _db_one("UPDATE shop_blremove_orders SET status = 'refunding' WHERE id = %s AND status = 'waiting' AND attempts >= %s RETURNING charge_id", (oid, BLP_TRIES))
-    if not got:
-        await call.answer("Возврат уже оформляется.", show_alert=True)
-        return
-    charge = got[0]
-    pay = await _db_one("SELECT stars, status FROM shop_payments WHERE charge_id = %s", (charge,))
-    try:
-        if not pay or pay[1] != "test":
-            await bot.refund_star_payment(user_id=uid, telegram_payment_charge_id=charge)
-    except Exception as e:
-        logging.error(f"Не удалось вернуть звёзды за вынос из ЧС {charge}: {e}")
-        await _db_exec("UPDATE shop_blremove_orders SET status = 'waiting' WHERE id = %s", (oid,))
-        await call.answer("Не удалось вернуть звёзды. Попробуйте позже или напишите через «Задать вопрос».", show_alert=True)
-        return
-    await _db_exec("UPDATE shop_blremove_orders SET status = 'refunded' WHERE id = %s", (oid,))
-    if pay and pay[1] != "test":
-        await _db_exec("UPDATE shop_payments SET status = 'refunded' WHERE charge_id = %s", (charge,))
-    await state.clear()
-    try:
-        await call.message.edit_text(f"↩️ Звёзды ({pay[0] if pay else '?'} ⭐) возвращены на ваш счёт Stars. Услуга не оказана.")
-    except Exception:
-        await call.message.answer("↩️ Звёзды возвращены на ваш счёт Stars. Услуга не оказана.")
-    await call.answer()
-    await notify_admins_payment(f"↩️ Возврат за вынос из ЧС: {get_user_mention(call.from_user)} (<code>{uid}</code>), игрока в ЧС не нашли за {BLP_TRIES} попытки. Платёж: <code>{html.escape(charge)}</code>")
 
 async def _testpay_list_text() -> str:
     rows = await _db_all(
         "SELECT t.id, s.title, t.label, t.stars, s.kind FROM shop_tariffs t JOIN shop_services s ON s.id = t.service_id ORDER BY s.sort, s.id, t.sort, t.id"
     )
-    lines = [f"<code>/testpay {r[0]}</code> — {html.escape(r[1])}: {html.escape(r[2])}, {r[3]} ⭐" + (" (Предссылки, выдадутся вам)" if r[4] == "prelinks" else (" (Вынос из ЧС: бот попросит ник, по-настоящему уберёт запись из ЧС и созовёт стафф в обе темы)" if r[4] == "bl_remove" else "")) for r in rows]
+    lines = [f"<code>/testpay {r[0]}</code> — {html.escape(r[1])}: {html.escape(r[2])}, {r[3]} ⭐" for r in rows]
     lines.append("\nС допуслугой: <code>/testpay НОМЕР 1</code> (если у услуги она включена).")
     lines.append("С вашим промокодом: добавьте слово <code>promo</code>, например <code>/testpay НОМЕР promo</code>.")
-    return ("🧪 <b>Тест оплаты без звёзд</b>\nИмитирует успешную оплату выбранного тарифа: запись в историю, выдача (для Предссылок), уведомления вам и админам.\n\n"
+    return ("🧪 <b>Тест оплаты без звёзд</b>\nИмитирует успешную оплату выбранного тарифа: запись в историю, уведомления вам и админам.\n\n"
             + ("\n".join(lines) if rows else "Тарифов пока нет."))
 
 @router.message(Command("testpay"), F.chat.type == "private")
@@ -10431,20 +4800,6 @@ async def cmd_paysupport(message: Message):
         parse_mode="HTML", link_preview_options=LinkPreviewOptions(is_disabled=True)
     )
 
-async def revoke_prelinks_days(uid: int, days) -> tuple:
-    """Снимает с пользователя дни Предссылок, купленные платежом. Возвращает (текст_для_владельца, изменён_ли_доступ)."""
-    row = await _db_one("SELECT expires_at FROM prelink_users WHERE user_id = %s", (uid,))
-    if not row:
-        return "Предссылок у пользователя уже нет, снимать нечего.", False
-    if row[0] is None:
-        return "У пользователя Предссылки навсегда (выданы вручную), срок не менял.", False
-    now = datetime.now(timezone.utc)
-    new_exp = row[0] - timedelta(days=int(days))
-    if new_exp <= now:
-        await _db_exec("DELETE FROM prelink_users WHERE user_id = %s", (uid,))
-        return "Предссылки сняты автоматически.", True
-    await _db_exec("UPDATE prelink_users SET expires_at = %s WHERE user_id = %s", (new_exp, uid))
-    return f"Срок Предссылок уменьшен на {int(days)} дн., теперь {fmt_prelink_until(new_exp)}.", True
 
 @router.message(Command("refund"), F.chat.type == "private")
 async def cmd_refund(message: Message, command: CommandObject):
@@ -10471,25 +4826,7 @@ async def cmd_refund(message: Message, command: CommandObject):
         return
     await _db_exec("UPDATE shop_payments SET status = 'refunded' WHERE charge_id = %s", (charge,))
 
-    # автоснятие Предссылок, купленных этим платежом
-    kind, gdays, tid = row[3], row[4], row[5]
-    if kind is None and tid:   # платежи, записанные до появления этих полей
-        try:
-            tr = await _db_one("SELECT s.kind, t.days FROM shop_tariffs t JOIN shop_services s ON s.id = t.service_id WHERE t.id = %s", (tid,))
-            if tr:
-                kind, gdays = tr
-        except Exception as e:
-            logging.error(f"Не удалось определить тип платежа для возврата: {e}")
-    revoke_note, revoked = "", False
-    if kind == "prelinks":
-        if gdays is None:
-            revoke_note = "Тариф был «навсегда»: снимите Предссылки вручную в админке."
-        else:
-            try:
-                revoke_note, revoked = await revoke_prelinks_days(row[0], gdays)
-            except Exception as e:
-                logging.error(f"Не удалось снять Предссылки после возврата: {e}", exc_info=True)
-                revoke_note = "Не удалось снять Предссылки автоматически: снимите вручную в админке."
+    revoke_note = ""
     await message.answer(
         f"{ICON_CHECK} Возврат {row[2]} ⭐ выполнен." + (f"\n{html.escape(revoke_note)}" if revoke_note else ""),
         parse_mode="HTML"
@@ -10497,7 +4834,7 @@ async def cmd_refund(message: Message, command: CommandObject):
     try:
         await bot.send_message(
             row[0],
-            f"↩️ Оплата {row[2]} ⭐ возвращена на ваш счёт Stars." + ("\nДоступ к Предссылкам, оплаченный этим платежом, снят." if revoked else ""),
+            f"↩️ Оплата {row[2]} ⭐ возвращена на ваш счёт Stars.",
             parse_mode="HTML"
         )
     except Exception:
@@ -10517,8 +4854,8 @@ async def _shopa_menu_screen():
     rows.append([IB(text="🔙 Назад в админку", callback_data="back_to_adm")])
     text = (
         "💎 <b>Платные услуги (Telegram Stars)</b>\n\n"
-        "Здесь вы задаёте услуги и цены в звёздах. «Предссылки» и «Вынос из ЧС» работают автоматически после оплаты, "
-        "остальные услуги только присылают вам уведомление об оплате.\n"
+        "Здесь вы задаёте услуги и цены в звёздах. После оплаты бот присылает вам уведомление, "
+        "дальнейшее вы выдаёте вручную.\n"
         "🟢 включена, ⏸ выключена или без активных тарифов."
     )
     return text, InlineKeyboardMarkup(inline_keyboard=rows)
@@ -10538,7 +4875,7 @@ async def _shopa_service_screen(sid: int):
     tariffs = await shop_get_tariffs(sid, False)
     lines = [
         f"💎 <b>{html.escape(sv[1])}</b> {'🟢' if sv[4] else '⏸ выключена'}",
-        f"Тип: {'Предссылки (выдаются автоматически)' if sv[3] == 'prelinks' else 'обычная услуга (только уведомление)'}",
+        "Тип: обычная услуга (только уведомление)",
         f"Описание: {html.escape(sv[2]) if sv[2] else '—'}",
         "",
         "<b>Тарифы:</b>",
@@ -10547,13 +4884,13 @@ async def _shopa_service_screen(sid: int):
     if not tariffs:
         lines.append("<i>— пока нет —</i>")
     for t in tariffs:
-        extra = f", {_fmt_days(t[3])}" if sv[3] == "prelinks" else ""
+        extra = ""
         lines.append(f"{'🟢' if t[4] else '⏸'} {html.escape(t[1])}: {t[2]} ⭐{extra}")
         rows.append([IB(text=f"{'🟢' if t[4] else '⏸'} {t[1]} — {t[2]} ⭐"[:60], callback_data=f"shopa_tf_{t[0]}")])
     rows.append([IB(text="➕ Добавить тариф", callback_data=f"shopa_ta_{sid}")])
     rows.append([IB(text="✏ Название", callback_data=f"shopa_et_{sid}"), IB(text="✏ Описание", callback_data=f"shopa_ed_{sid}")])
     rows.append([IB(text="⏯ Вкл/выкл услугу", callback_data=f"shopa_tg_{sid}")])
-    if sv[3] != "prelinks":
+    if True:
         if sv[6] and sv[8]:
             ad_state = "🟢" if sv[5] else "⏸"
             ad_btn = f"{ad_state} Допуслуга: {sv[6]}"[:60]
@@ -10687,7 +5024,7 @@ async def shopa_delete_ask(call: CallbackQuery):
 async def shopa_delete(call: CallbackQuery):
     if not await is_main_admin(call.from_user.id): return
     sid = int(call.data.split("_")[2])
-    await _db_exec("DELETE FROM shop_services WHERE id = %s AND kind <> 'prelinks'", (sid,))
+    await _db_exec("DELETE FROM shop_services WHERE id = %s", (sid,))
     text, kb = await _shopa_menu_screen()
     await call.message.edit_text(text, reply_markup=kb, parse_mode="HTML")
     await call.answer("Удалено")
@@ -10735,11 +5072,6 @@ async def shopa_tariff_price(message: Message, state: FSMContext):
     if not sv:
         await state.clear()
         return
-    if sv[3] == "prelinks":
-        await state.update_data(stars=stars)
-        await state.set_state(ShopAdminStates.tar_days)
-        await message.answer("На сколько <b>дней</b> выдавать Предссылки? Отправьте число (например, 7 или 30):", parse_mode="HTML")
-        return
     await state.clear()
     await _db_exec(
         "INSERT INTO shop_tariffs (service_id, label, stars, days, is_active, sort) "
@@ -10755,7 +5087,7 @@ async def shopa_tariff_days(message: Message, state: FSMContext):
     if t.isdigit() and 1 <= int(t) <= 3650:
         days = int(t)
     else:
-        await message.answer(f"{ICON_CROSS} Нужно число дней от 1 до 3650. Предссылки навсегда не продаются.", parse_mode="HTML")
+        await message.answer(f"{ICON_CROSS} Нужно число дней от 1 до 3650.", parse_mode="HTML")
         return
     data = await state.get_data()
     await state.clear()
@@ -10775,7 +5107,7 @@ async def shopa_tariff_menu(call: CallbackQuery, state: FSMContext):
     if not t:
         await call.answer("Тариф не найден.", show_alert=True)
         return
-    extra = f"\nСрок выдачи: {_fmt_days(t[4])}" if t[7] == "prelinks" else ""
+    extra = ""
     text = f"✏ <b>{html.escape(t[6])}</b> — тариф «{html.escape(t[2])}»\nЦена: <b>{t[3]} ⭐</b>{extra}\nСтатус: {'🟢 включён' if t[5] else '⏸ выключен'}"
     kb = InlineKeyboardMarkup(inline_keyboard=[
         [IB(text="💰 Изменить цену", callback_data=f"shopa_tp_{tid}"), IB(text="🏷 Название", callback_data=f"shopa_tl_{tid}")],
@@ -10887,7 +5219,7 @@ async def _show_addon(call_or_msg, sid: int, edit: bool = True):
 
 async def _shopa_addon_ok_service(sid: int):
     sv = await shop_get_service(sid)
-    return sv if sv and sv[3] != "prelinks" else None
+    return sv if sv else None
 
 @router.callback_query(F.data.startswith("shopa_ao_"))
 async def shopa_addon_menu(call: CallbackQuery, state: FSMContext):
@@ -11520,7 +5852,7 @@ async def shopa_history(call: CallbackQuery):
 # СИСТЕМА НАБОРА В ХЕЛПЕРЫ И ИСКАТЕЛИ СЕКРЕТОВ
 # ----------------------------------------------------------------------
 
-@router.callback_query(F.data.regexp(r"^rsub_(on|off)_(helper|secret)$"))
+@router.callback_query(F.data.regexp(r"^rsub_(on|off)_(actor|operator|host)$"))
 async def recruit_sub_callback(call: CallbackQuery):
     _, act, kind = call.data.split("_")
     uid = call.from_user.id
@@ -11528,7 +5860,7 @@ async def recruit_sub_callback(call: CallbackQuery):
         await call.answer("Недоступно.", show_alert=True)
         return
     if act == "on":
-        if await get_setting(RECRUIT_KINDS[kind][0], "true") == "true":
+        if await get_setting(RECRUIT_KINDS[kind][0], "false") == "true":
             await call.answer("Набор уже открыт! Нажмите кнопку подачи заявки в меню.", show_alert=True)
             return
         await recruit_sub_set(uid, kind, True)
@@ -11563,7 +5895,7 @@ async def notify_recruit_open(kind: str, admin_id: int = 0):
             "<i>Это разовое уведомление. Чтобы получить следующее, подпишитесь снова на сайте или в боте.</i>")
     sent = failed = 0
     for i, (uid,) in enumerate(rows):
-        if i % 20 == 0 and await get_setting(setting, "true") != "true":
+        if i % 20 == 0 and await get_setting(setting, "false") != "true":
             break                      # набор закрыли обратно: оставшихся не трогаем
         try:
             if await is_banned(uid):
@@ -11589,132 +5921,253 @@ async def notify_recruit_open(kind: str, admin_id: int = 0):
         except Exception:
             pass
 
-# --- НАБОР В ХЕЛПЕРЫ (В ТЕМУ ПОДДЕРЖКИ) ---
-@router.message(F.text.in_(btn_texts(BTN_HELPER_APPLY)), F.chat.type == "private")
-async def start_helper_apply(message: Message, state: FSMContext):
-    await register_user(message.from_user.id)
-    if await is_banned(message.from_user.id): return
-    if await get_setting("helper_recruitment", "true") != "true":
-        has = await recruit_sub_has(message.from_user.id, "helper")
-        await message.answer(
-            _recruit_closed_text("helper", has), reply_markup=await _recruit_closed_kb(message.from_user.id, "helper"), parse_mode="HTML"
-        )
-        return
-    if await app_pending_exists(message.from_user.id, "helper"):
-        await message.answer(_APP_PENDING_TEXT, parse_mode="HTML")
-        return
-    await state.clear()
-    await state.set_state(Form.helper_name)
-    await message.answer(f"<tg-emoji emoji-id='5988023995125993550'>🛠</tg-emoji> <b>Заявка в команду поддержки (Хелперы)</b>\n\n{NUM_1} Ваше имя:", parse_mode="HTML")
 
-@router.message(Form.helper_name, F.text)
-async def process_helper_name(message: Message, state: FSMContext):
-    await state.update_data(helper_name=message.text.strip())
-    await state.set_state(Form.helper_age)
-    await message.answer(f"{NUM_2} Ваш возраст:", parse_mode="HTML")
+# ----------------------------------------------------------------------
+# НАБОРЫ: АКТЁР, ОПЕРАТОР, ПРОВОДЯЩИЙ
+# ----------------------------------------------------------------------
+# Тексты вопросов анкет пока не написаны. Анкета устроена как список шагов (RECRUIT_FORMS):
+# чтобы добавить вопрос, достаточно дописать шаг в нужный набор.
+#   type "text"   : текстовый ответ
+#   type "photos" : фото, нужно не меньше "min" штук (человек присылает их и жмёт «Готово»)
+#   type "video"  : одно видео не короче "min_seconds" секунд
+# "prompt": текст вопроса; пока None, показывается короткая подсказка по умолчанию.
+ACTOR_MIN_PHOTOS = 3              # актёр: минимум фото
+OPERATOR_MIN_VIDEO_SECONDS = 25   # оператор: минимальная длина видео
+RECRUIT_MAX_PHOTOS = 10           # больше фото в одной анкете не принимаем
 
-@router.message(Form.helper_age, F.text)
-async def process_helper_age(message: Message, state: FSMContext):
-    if not re.fullmatch(r"\d{1,3}", message.text.strip()):
-        await message.answer(f"{ICON_WARN} Возраст нужно написать только цифрами, например: 16", parse_mode="HTML")
-        return
-    await state.update_data(helper_age=message.text.strip())
-    await state.set_state(Form.helper_time)
-    await message.answer(f"{NUM_3} Сколько времени вы готовы уделять на ответы в поддержке?", parse_mode="HTML")
-
-@router.message(Form.helper_time, F.text)
-async def process_helper_time(message: Message, state: FSMContext):
-    await state.update_data(helper_time=message.text.strip())
-    await state.set_state(Form.helper_why)
-    await message.answer(f"{NUM_4} Почему вы хотите именно к нам?", parse_mode="HTML")
-
-@router.message(Form.helper_why, F.text)
-async def process_helper_why(message: Message, state: FSMContext):
-    if not message.from_user.username:
-        await message.answer(
-            f"{ICON_WARN} <b>У вас не установлен @username в профиле Telegram!</b>\n\n"
-            "Для отправки анкеты и связи с администрацией обязательно иметь юзернейм.\n"
-            "Пожалуйста, установите его в настройках Telegram (Настройки ➔ Изменить профиль ➔ Имя пользователя) "
-            "и затем <b>отправьте ответ на 4-й пункт ещё раз</b>.",
-            parse_mode="HTML"
-        )
-        return
-
-    why_text = message.text.strip()
-    data = await state.get_data()
-    user = message.from_user
-    if await app_pending_exists(user.id, "helper"):
-        await state.clear()
-        await message.answer(_APP_PENDING_TEXT, reply_markup=await main_keyboard(user.id), parse_mode="HTML")
-        return
-    user_mention = get_user_mention(user)
-
-    admin_text = (
-        f"📝 <b>Новая заявка в команду поддержки (Хелперы)!</b>\n\n"
-        f"👤 От: {user_mention}\n"
-        f"🆔 ID: <code>{user.id}</code>\n"
-        f"👤 Username: {('@' + user.username) if user.username else 'нет'}\n\n"
-        f"1. <b>Имя:</b> {html.escape(data.get('helper_name', 'Не указано'))}\n"
-        f"2. <b>Возраст:</b> {html.escape(data.get('helper_age', 'Не указан'))}\n"
-        f"3. <b>Время на поддержку:</b> {html.escape(data.get('helper_time', 'Не указано'))}\n"
-        f"4. <b>Почему к нам:</b> {html.escape(why_text)}"
-    )
-
-    sent = await bot.send_message(
-        ADMIN_CHAT_ID, 
-        admin_text, 
-        reply_markup=helper_decision_kb(user.id), 
-        message_thread_id=TOPIC_APPLICATIONS_ID,
-        parse_mode="HTML"
-    )
-    await map_message(sent.message_id, user.id, 0)
-    await app_pending_set(user.id, "helper")
-    kb = await main_keyboard(user.id)
-    night_txt = get_night_notice_application()
-    await message.answer(f"{ICON_CHECK} Ваша анкета успешно отправлена администрации! Ожидайте ответа.{night_txt}", reply_markup=kb, parse_mode="HTML")
-    await state.clear()
+RECRUIT_FORMS = {
+    "actor": {"title": "Актёр", "steps": [
+        {"key": "photos", "type": "photos", "label": "Фото", "min": ACTOR_MIN_PHOTOS, "prompt": None},
+    ]},
+    "operator": {"title": "Оператор", "steps": [
+        {"key": "video", "type": "video", "label": "Видео", "min_seconds": OPERATOR_MIN_VIDEO_SECONDS, "prompt": None},
+    ]},
+    "host": {"title": "Проводящий", "steps": []},
+}
 
 async def app_pending_exists(uid: int, kind: str) -> bool:
     """Есть ли у человека анкета этого типа без решения (старше 7 суток не считаем: карточку могли потерять)."""
-    def _q():
-        with get_db() as conn:
-            with conn.cursor() as cur:
-                cur.execute(
-                    "SELECT 1 FROM applications_pending WHERE user_id = %s AND kind = %s AND created_at > CURRENT_TIMESTAMP - INTERVAL '7 days'",
-                    (uid, kind)
-                )
-                return cur.fetchone() is not None
     try:
-        return await asyncio.to_thread(_q)
+        return bool(await _db_one(
+            "SELECT 1 FROM applications_pending WHERE user_id = %s AND kind = %s AND created_at > CURRENT_TIMESTAMP - INTERVAL '7 days'",
+            (uid, kind)))
     except Exception as e:
         logging.error(f"Ошибка проверки анкеты без решения: {e}")
         return False
 
 async def app_pending_set(uid: int, kind: str):
-    def _q():
-        with get_db() as conn:
-            with conn.cursor() as cur:
-                cur.execute(
-                    "INSERT INTO applications_pending (user_id, kind) VALUES (%s, %s) "
-                    "ON CONFLICT (user_id, kind) DO UPDATE SET created_at = CURRENT_TIMESTAMP",
-                    (uid, kind)
-                )
     try:
-        await asyncio.to_thread(_q)
+        await _db_exec(
+            "INSERT INTO applications_pending (user_id, kind) VALUES (%s, %s) "
+            "ON CONFLICT (user_id, kind) DO UPDATE SET created_at = CURRENT_TIMESTAMP", (uid, kind))
     except Exception as e:
         logging.error(f"Ошибка записи анкеты без решения: {e}")
 
 async def app_pending_clear(uid: int, kind: str):
-    def _q():
-        with get_db() as conn:
-            with conn.cursor() as cur:
-                cur.execute("DELETE FROM applications_pending WHERE user_id = %s AND kind = %s", (uid, kind))
     try:
-        await asyncio.to_thread(_q)
+        await _db_exec("DELETE FROM applications_pending WHERE user_id = %s AND kind = %s", (uid, kind))
     except Exception as e:
         logging.error(f"Ошибка очистки анкеты без решения: {e}")
 
 _APP_PENDING_TEXT = f"{ICON_WARN} Ваша анкета уже отправлена и ждёт решения. Дождитесь ответа, подать вторую до этого нельзя."
+
+def recruit_decision_kb(kind: str, user_id: int):
+    return InlineKeyboardMarkup(inline_keyboard=[[
+        IB(text="🟢 Принять", callback_data=f"recdec_ok_{kind}_{user_id}"),
+        IB(text="🔴 Отклонить", callback_data=f"recdec_no_{kind}_{user_id}")
+    ]])
+
+def _recruit_step_prompt(form: dict, step: dict) -> str:
+    """Текст шага. Пока тексты не написаны, показывается короткая подсказка по типу шага."""
+    if step.get("prompt"):
+        return step["prompt"]
+    if step["type"] == "photos":
+        return (f"📷 Пришлите фото (не меньше {step.get('min', 1)}, не больше {RECRUIT_MAX_PHOTOS}). "
+                "Когда отправите все, нажмите «Готово».")
+    if step["type"] == "video":
+        return f"🎬 Пришлите видео (не короче {step.get('min_seconds', 1)} сек). Именно видео, не файлом."
+    return "Ваш ответ:"
+
+def _recruit_done_kb():
+    return InlineKeyboardMarkup(inline_keyboard=[[IB(text="✅ Готово", callback_data="rec_done")]])
+
+async def _recruit_ask(message: Message, kind: str, idx: int):
+    form = RECRUIT_FORMS[kind]
+    step = form["steps"][idx]
+    kb = _recruit_done_kb() if step["type"] == "photos" else None
+    await message.answer(_recruit_step_prompt(form, step), reply_markup=kb, parse_mode="HTML")
+
+async def _recruit_start(kind: str, message: Message, state: FSMContext):
+    uid = message.from_user.id
+    await register_user(uid)
+    if await is_banned(uid):
+        return
+    setting, title, _go = RECRUIT_KINDS[kind]
+    if await get_setting(setting, "false") != "true":
+        has = await recruit_sub_has(uid, kind)
+        await message.answer(_recruit_closed_text(kind, has), reply_markup=await _recruit_closed_kb(uid, kind), parse_mode="HTML")
+        return
+    if await app_pending_exists(uid, kind):
+        await message.answer(_APP_PENDING_TEXT, parse_mode="HTML")
+        return
+    form = RECRUIT_FORMS[kind]
+    if not form["steps"]:
+        await message.answer(f"{ICON_WARN} Анкета для набора «{html.escape(form['title'])}» пока не готова. Загляните позже.", parse_mode="HTML")
+        return
+    await state.clear()
+    await state.set_state(RecruitStates.answering)
+    await state.update_data(rk=kind, ri=0, ra={}, rphotos=[], rvideo="", rvideo_sec=0, rgroup="")
+    await _recruit_ask(message, kind, 0)
+
+@router.message(F.text.in_(btn_texts(BTN_ACTOR_APPLY)), F.chat.type == "private")
+async def start_actor_apply(message: Message, state: FSMContext):
+    await _recruit_start("actor", message, state)
+
+@router.message(F.text.in_(btn_texts(BTN_OPERATOR_APPLY)), F.chat.type == "private")
+async def start_operator_apply(message: Message, state: FSMContext):
+    await _recruit_start("operator", message, state)
+
+@router.message(F.text.in_(btn_texts(BTN_HOST_APPLY)), F.chat.type == "private")
+async def start_host_apply(message: Message, state: FSMContext):
+    await _recruit_start("host", message, state)
+
+_RECRUIT_STARTERS = {"actor": start_actor_apply, "operator": start_operator_apply, "host": start_host_apply}
+
+async def _recruit_advance(message: Message, state: FSMContext, user):
+    """Шаг принят: идём к следующему или отправляем анкету."""
+    data = await state.get_data()
+    kind, idx = data["rk"], int(data["ri"]) + 1
+    form = RECRUIT_FORMS[kind]
+    if idx < len(form["steps"]):
+        await state.update_data(ri=idx)
+        await _recruit_ask(message, kind, idx)
+        return
+    await _recruit_submit(message, state, user)
+
+@router.message(RecruitStates.answering, F.chat.type == "private")
+async def recruit_answer(message: Message, state: FSMContext):
+    data = await state.get_data()
+    kind, idx = data.get("rk"), int(data.get("ri", 0))
+    form = RECRUIT_FORMS.get(kind)
+    if not form or idx >= len(form["steps"]):
+        await state.clear()
+        return
+    step = form["steps"][idx]
+    if step["type"] == "text":
+        if not message.text:
+            await message.answer(f"{ICON_CROSS} Здесь нужен текстовый ответ.", parse_mode="HTML")
+            return
+        answers = dict(data.get("ra", {}))
+        answers[step["key"]] = message.text.strip()
+        await state.update_data(ra=answers)
+        await _recruit_advance(message, state, message.from_user)
+    elif step["type"] == "photos":
+        if not message.photo:
+            await message.answer(f"{ICON_CROSS} Нужны именно фото. Отправьте их сюда и нажмите «Готово».", parse_mode="HTML")
+            return
+        photos = list(data.get("rphotos", []))
+        if len(photos) >= RECRUIT_MAX_PHOTOS:
+            await message.answer(f"{ICON_WARN} Больше {RECRUIT_MAX_PHOTOS} фото принять не могу. Нажмите «Готово».", reply_markup=_recruit_done_kb(), parse_mode="HTML")
+            return
+        photos.append(message.photo[-1].file_id)
+        await state.update_data(rphotos=photos)
+        gid = message.media_group_id or ""
+        if gid and gid == data.get("rgroup"):
+            return          # альбом приходит по одной фото: отвечаем один раз на весь альбом
+        await state.update_data(rgroup=gid)
+        need = int(step.get("min", 1))
+        tail = "Можно нажать «Готово»." if len(photos) >= need else f"Нужно ещё хотя бы {need - len(photos)}."
+        await message.answer(f"{ICON_CHECK} Фото принято: {len(photos)}. {tail}", reply_markup=_recruit_done_kb(), parse_mode="HTML")
+    elif step["type"] == "video":
+        vid = message.video or message.video_note
+        if not vid:
+            await message.answer(f"{ICON_CROSS} Нужно видео. Отправьте его как видео, а не файлом.", parse_mode="HTML")
+            return
+        need = int(step.get("min_seconds", 1))
+        dur = int(getattr(vid, "duration", 0) or 0)
+        if dur < need:
+            await message.answer(
+                f"{ICON_CROSS} Видео слишком короткое: {dur} сек. Нужно не меньше {need} сек. Пришлите другое видео.",
+                parse_mode="HTML")
+            return
+        await state.update_data(rvideo=vid.file_id, rvideo_sec=dur, rvideo_note=bool(message.video_note))
+        await _recruit_advance(message, state, message.from_user)
+
+@router.callback_query(F.data == "rec_done", RecruitStates.answering)
+async def recruit_done(call: CallbackQuery, state: FSMContext):
+    data = await state.get_data()
+    kind, idx = data.get("rk"), int(data.get("ri", 0))
+    form = RECRUIT_FORMS.get(kind)
+    if not form or idx >= len(form["steps"]):
+        await call.answer()
+        return
+    step = form["steps"][idx]
+    if step["type"] != "photos":
+        await call.answer()
+        return
+    have, need = len(data.get("rphotos", [])), int(step.get("min", 1))
+    if have < need:
+        await call.answer(f"Нужно не меньше {need} фото, сейчас {have}.", show_alert=True)
+        return
+    try:
+        await call.message.edit_reply_markup(reply_markup=None)
+    except Exception:
+        pass
+    await call.answer()
+    await _recruit_advance(call.message, state, call.from_user)
+
+async def _recruit_submit(message: Message, state: FSMContext, user):
+    data = await state.get_data()
+    kind = data["rk"]
+    form = RECRUIT_FORMS[kind]
+    if not user.username:
+        await message.answer(
+            f"{ICON_WARN} <b>У вас не установлен @username в профиле Telegram!</b>\n\n"
+            "Для связи с администрацией нужен юзернейм. Установите его в настройках Telegram и отправьте анкету заново.",
+            reply_markup=await main_keyboard(user.id), parse_mode="HTML")
+        await state.clear()
+        return
+    if await app_pending_exists(user.id, kind):
+        await state.clear()
+        await message.answer(_APP_PENDING_TEXT, reply_markup=await main_keyboard(user.id), parse_mode="HTML")
+        return
+    photos, vid = list(data.get("rphotos", [])), data.get("rvideo", "")
+    lines = []
+    n = 0
+    for st in form["steps"]:
+        if st["type"] == "text":
+            n += 1
+            lines.append(f"{n}. <b>{html.escape(st.get('label', st['key']))}:</b> {html.escape(str(data.get('ra', {}).get(st['key'], '')))}")
+    media_line = ""
+    if photos:
+        media_line += f"\n📷 <b>Фото:</b> {len(photos)} шт. (ниже)"
+    if vid:
+        media_line += f"\n🎬 <b>Видео:</b> {int(data.get('rvideo_sec', 0))} сек (ниже)"
+    text = (
+        f"📝 <b>Новая заявка: {html.escape(form['title'])}</b>\n\n"
+        f"👤 От: {get_user_mention(user)}\n🆔 ID: <code>{user.id}</code>\n👤 Username: @{html.escape(user.username)}\n"
+        + ("\n" + "\n".join(lines) if lines else "") + media_line
+    )
+    sent = await bot.send_message(ADMIN_CHAT_ID, text, reply_markup=recruit_decision_kb(kind, user.id),
+                                  message_thread_id=TOPIC_APPLICATIONS_ID, parse_mode="HTML")
+    await map_message(sent.message_id, user.id, 0)
+    try:
+        if photos:
+            await bot.send_media_group(ADMIN_CHAT_ID, media=[InputMediaPhoto(media=p) for p in photos],
+                                       message_thread_id=TOPIC_APPLICATIONS_ID)
+        if vid:
+            if data.get("rvideo_note"):
+                await bot.send_video_note(ADMIN_CHAT_ID, vid, message_thread_id=TOPIC_APPLICATIONS_ID)
+            else:
+                await bot.send_video(ADMIN_CHAT_ID, vid, message_thread_id=TOPIC_APPLICATIONS_ID)
+    except Exception as e:
+        logging.error(f"Анкета {kind} от {user.id}: не удалось переслать медиа: {e}")
+        await bot.send_message(ADMIN_CHAT_ID, f"{ICON_WARN} Не удалось переслать фото или видео анкеты, попросите их у человека лично.",
+                               message_thread_id=TOPIC_APPLICATIONS_ID, parse_mode="HTML")
+    await app_pending_set(user.id, kind)
+    await state.clear()
+    await message.answer(f"{ICON_CHECK} Ваша анкета успешно отправлена администрации! Ожидайте ответа.{get_night_notice_application()}",
+                         reply_markup=await main_keyboard(user.id), parse_mode="HTML")
 
 async def _mark_application_decision(call: CallbackQuery, accepted: bool, kind: str = "", target_uid: int = 0) -> bool:
     """Дописывает в анкету, кто и когда принял решение. False, если решение уже есть."""
@@ -11735,242 +6188,42 @@ async def _mark_application_decision(call: CallbackQuery, accepted: bool, kind: 
     await call.answer("Заявка принята!" if accepted else "Заявка отклонена!")
     return True
 
-@router.callback_query(F.data.startswith("helper_accept_"))
-async def helper_accept_callback(call: CallbackQuery):
+@router.callback_query(F.data.regexp(r"^recdec_(ok|no)_(actor|operator|host)_\d+$"))
+async def recruit_decision(call: CallbackQuery):
     if not await can_decide_application(call.from_user.id):
         await call.answer("❌ Анкеты в наборах решают только ответственные по наборам.", show_alert=True)
         return
-    user_id = int(call.data.split("_")[2])
-    if not await _mark_application_decision(call, True, "helper", user_id): return
-    await alog(call.from_user.id, "helper_accept", f"ID {user_id}")
+    _, act, kind, uid_s = call.data.split("_")
+    user_id = int(uid_s)
+    accepted = act == "ok"
+    if not await _mark_application_decision(call, accepted, kind, user_id):
+        return
+    await alog(call.from_user.id, f"recruit_{kind}_{'accept' if accepted else 'reject'}", f"ID {user_id}")
+    title = RECRUIT_FORMS[kind]["title"]
     try:
-        await bot.send_message(user_id, "<tg-emoji emoji-id='5994502837327892086'>🎉</tg-emoji> <b>Поздравляем! Ваша заявка на хелпера принята!</b> Администрация свяжется с вами в ближайшее время.", parse_mode="HTML")
+        if accepted:
+            await bot.send_message(user_id, f"<tg-emoji emoji-id='5994502837327892086'>🎉</tg-emoji> <b>Поздравляем! Ваша заявка ({html.escape(title)}) принята!</b> Администрация свяжется с вами в ближайшее время.", parse_mode="HTML")
+        else:
+            await bot.send_message(user_id, f"К сожалению, ваша заявка ({html.escape(title)}) отклонена.", parse_mode="HTML")
     except Exception:
         pass
 
-@router.callback_query(F.data.startswith("helper_reject_"))
-async def helper_reject_callback(call: CallbackQuery):
-    if not await can_decide_application(call.from_user.id):
-        await call.answer("❌ Анкеты в наборах решают только ответственные по наборам.", show_alert=True)
-        return
-    user_id = int(call.data.split("_")[2])
-    if not await _mark_application_decision(call, False, "helper", user_id): return
-    await alog(call.from_user.id, "helper_reject", f"ID {user_id}")
-    try:
-        await bot.send_message(user_id, f"{ICON_CROSS} К сожалению, ваша заявка на хелпера была отклонена.", parse_mode="HTML")
-    except Exception:
-        pass
-
-# --- НАБОР В ИСКАТЕЛИ СЕКРЕТОК (В ТЕМУ СЕКРЕТОК) ---
-SECRET_APPLY_MAX_ATTEMPTS = 3
-
-async def _recruit_epoch() -> int:
-    try:
-        return int((await get_setting("secret_recruit_epoch", "0")) or 0)
-    except ValueError:
-        return 0
-
-async def secret_apply_attempts_used(uid: int) -> int:
-    ep = await _recruit_epoch()
-    def _q():
-        with get_db() as conn:
-            with conn.cursor() as cur:
-                cur.execute("SELECT cnt FROM secret_apply_attempts WHERE user_id = %s AND epoch = %s", (uid, ep))
-                row = cur.fetchone()
-                return row[0] if row else 0
-    try:
-        return await asyncio.to_thread(_q)
-    except Exception as e:
-        logging.error(f"Ошибка чтения попыток набора: {e}")
-        return 0
-
-async def secret_apply_attempt_add(uid: int):
-    ep = await _recruit_epoch()
-    def _q():
-        with get_db() as conn:
-            with conn.cursor() as cur:
-                cur.execute(
-                    "INSERT INTO secret_apply_attempts (user_id, epoch, cnt) VALUES (%s, %s, 1) "
-                    "ON CONFLICT (user_id, epoch) DO UPDATE SET cnt = secret_apply_attempts.cnt + 1",
-                    (uid, ep)
-                )
-    try:
-        await asyncio.to_thread(_q)
-    except Exception as e:
-        logging.error(f"Ошибка записи попытки набора: {e}")
-
-@router.message(F.text.in_(btn_texts(BTN_SECRET_APPLY)), F.chat.type == "private")
-async def start_secret_apply(message: Message, state: FSMContext):
-    await register_user(message.from_user.id)
-    if await is_banned(message.from_user.id): return
-    if await get_setting("secret_recruitment", "true") != "true":
-        has = await recruit_sub_has(message.from_user.id, "secret")
-        await message.answer(
-            _recruit_closed_text("secret", has), reply_markup=await _recruit_closed_kb(message.from_user.id, "secret"), parse_mode="HTML"
-        )
-        return
-    if not message.from_user.username:
-        await message.answer(
-            f"{ICON_WARN} <b>У вас не установлен @username в профиле Telegram!</b>\n\n"
-            "Для подачи заявки и связи с администрацией он обязателен.\n"
-            "Установите его (Настройки ➔ Изменить профиль ➔ Имя пользователя) и нажмите кнопку набора ещё раз.",
-            parse_mode="HTML"
-        )
-        return
-    if await app_pending_exists(message.from_user.id, "secret"):
-        await message.answer(_APP_PENDING_TEXT, parse_mode="HTML")
-        return
-    if await secret_apply_attempts_used(message.from_user.id) >= SECRET_APPLY_MAX_ATTEMPTS:
-        await message.answer(
-            f"{ICON_WARN} Вы уже подавали заявки в этом наборе. Дождитесь ответа администрации.",
-            parse_mode="HTML"
-        )
-        return
-    await state.clear()
-    await state.set_state(Form.secret_name)
-    await message.answer(f"<tg-emoji emoji-id='5345840270279724328'>🔍</tg-emoji> <b>Заявка в искатели секреток</b>\n\n{NUM_1} Ваше имя:", parse_mode="HTML")
-
-@router.message(Form.secret_name, F.text)
-async def process_secret_name(message: Message, state: FSMContext):
-    await state.update_data(secret_name=message.text.strip())
-    await state.set_state(Form.secret_age)
-    await message.answer(f"{NUM_2} Ваш возраст:", parse_mode="HTML")
-
-@router.message(Form.secret_age, F.text)
-async def process_secret_age(message: Message, state: FSMContext):
-    if not re.fullmatch(r"\d{1,3}", message.text.strip()):
-        await message.answer(f"{ICON_WARN} Возраст нужно написать только цифрами, например: 16", parse_mode="HTML")
-        return
-    await state.update_data(secret_age=message.text.strip())
-    await state.set_state(Form.secret_vip)
-    kb = InlineKeyboardMarkup(inline_keyboard=[[
-        IB(text="✅ Да", callback_data="secvip_yes"),
-        IB(text="❌ Нету", callback_data="secvip_no"),
-    ], [IB(text="📅 Скоро появится", callback_data="secvip_soon")]])
-    await message.answer(f"{NUM_3} Есть ли у вас вип?", reply_markup=kb, parse_mode="HTML")
-
-@router.message(Form.secret_vip)
-async def process_secret_vip_need_buttons(message: Message):
-    await message.answer(f"{ICON_WARN} Выберите ответ кнопкой под вопросом: «Да», «Нету» или «Скоро появится».", parse_mode="HTML")
-
-@router.callback_query(Form.secret_vip, F.data.in_({"secvip_yes", "secvip_no", "secvip_soon"}))
-async def process_secret_vip_choice(call: CallbackQuery, state: FSMContext):
-    choice = call.data
-    try:
-        await call.message.edit_reply_markup(reply_markup=None)
-    except Exception:
-        pass
-    if choice == "secvip_no":
-        await secret_apply_attempt_add(call.from_user.id)
-        await state.clear()
-        kb = await main_keyboard(call.from_user.id)
-        await call.message.answer(
-            f"{ICON_CROSS} <b>К сожалению, заявка отклонена автоматически.</b>\n"
-            "VIP сервер обязателен для искателя секреток. Когда он появится, подайте заявку заново.",
-            reply_markup=kb, parse_mode="HTML"
-        )
+@router.callback_query(F.data.startswith("toggle_recruit_"))
+async def toggle_recruit_callback(call: CallbackQuery):
+    if not await is_main_admin(call.from_user.id): return
+    kind = call.data[len("toggle_recruit_"):]
+    if kind not in RECRUIT_KINDS:
         await call.answer()
         return
-    if choice == "secvip_yes":
-        await state.update_data(secret_vip="Да")
-        await state.set_state(Form.secret_vip_until)
-        await call.message.answer("📅 До какой даты активен ваш VIP сервер? Напишите дату или срок (например, «до 20 ноября» или «ещё 2 недели»):", parse_mode="HTML")
-    else:
-        await state.update_data(secret_vip="Скоро появится")
-        await state.set_state(Form.secret_vip_date)
-        await call.message.answer("📅 Когда примерно у вас появится VIP сервер? Напишите дату или срок (например, «через неделю» или «15 ноября»):", parse_mode="HTML")
-    await call.answer()
-
-@router.message(Form.secret_vip_until, F.text)
-async def process_secret_vip_until(message: Message, state: FSMContext):
-    await state.update_data(secret_vip=f"Да (активен до: {message.text.strip()[:200]})")
-    await state.set_state(Form.secret_time)
-    await message.answer(f"{NUM_4} Сколько вы готовы уделять времени на поиск секреток?", parse_mode="HTML")
-
-@router.message(Form.secret_vip_date, F.text)
-async def process_secret_vip_date(message: Message, state: FSMContext):
-    data = await state.get_data()
-    await state.update_data(secret_vip=f"Скоро появится ({message.text.strip()[:200]})")
-    await state.set_state(Form.secret_time)
-    await message.answer(f"{NUM_4} Сколько вы готовы уделять времени на поиск секреток?", parse_mode="HTML")
-
-@router.message(Form.secret_time, F.text)
-async def process_secret_time(message: Message, state: FSMContext):
-    await state.update_data(secret_time=message.text.strip())
-    await state.set_state(Form.secret_why)
-    await message.answer(f"{NUM_5} Почему вы выбрали именно наш канал?", parse_mode="HTML")
-
-@router.message(Form.secret_why, F.text)
-async def process_secret_why(message: Message, state: FSMContext):
-    if not message.from_user.username:
-        await message.answer(
-            f"{ICON_WARN} <b>У вас не установлен @username в профиле Telegram!</b>\n\n"
-            "Для отправки анкеты и связи с администрацией обязательно иметь юзернейм.\n"
-            "Пожалуйста, установите его в настройках Telegram (Настройки ➔ Изменить профиль ➔ Имя пользователя) "
-            "и затем <b>отправьте ответ на 5-й пункт ещё раз</b>.",
-            parse_mode="HTML"
-        )
-        return
-
-    why_text = message.text.strip()
-    data = await state.get_data()
-    user = message.from_user
-    if await app_pending_exists(user.id, "secret"):
-        await state.clear()
-        await message.answer(_APP_PENDING_TEXT, reply_markup=await main_keyboard(user.id), parse_mode="HTML")
-        return
-    user_mention = get_user_mention(user)
-
-    admin_text = (
-        f"🔍 <b>Новая заявка в искатели секреток!</b>\n\n"
-        f"👤 От: {user_mention}\n"
-        f"🆔 ID: <code>{user.id}</code>\n"
-        f"👤 Username: {('@' + user.username) if user.username else 'нет'}\n\n"
-        f"1. <b>Имя:</b> {html.escape(data.get('secret_name', 'Не указано'))}\n"
-        f"2. <b>Возраст:</b> {html.escape(data.get('secret_age', 'Не указан'))}\n"
-        f"3. <b>VIP:</b> {html.escape(data.get('secret_vip', 'Не указано'))}\n"
-        f"4. <b>Время на поиск:</b> {html.escape(data.get('secret_time', 'Не указано'))}\n"
-        f"5. <b>Почему к нам:</b> {html.escape(why_text)}"
-    )
-
-    sent = await bot.send_message(
-        ADMIN_CHAT_ID, 
-        admin_text, 
-        reply_markup=secret_decision_kb(user.id), 
-        message_thread_id=TOPIC_APPLICATIONS_ID,
-        parse_mode="HTML"
-    )
-    await map_message(sent.message_id, user.id, 0)
-    await app_pending_set(user.id, "secret")
-    kb = await main_keyboard(user.id)
-    night_txt = get_night_notice_application()
-    await message.answer(f"{ICON_CHECK} Ваша заявка в искатели секреток успешно отправлена! Ожидайте ответа.{night_txt}", reply_markup=kb, parse_mode="HTML")
-    await secret_apply_attempt_add(user.id)
-    await state.clear()
-
-@router.callback_query(F.data.startswith("secret_accept_"))
-async def secret_accept_callback(call: CallbackQuery):
-    if not await can_decide_application(call.from_user.id):
-        await call.answer("❌ Анкеты в наборах решают только ответственные по наборам.", show_alert=True)
-        return
-    user_id = int(call.data.split("_")[2])
-    if not await _mark_application_decision(call, True, "secret", user_id): return
-    await alog(call.from_user.id, "secret_accept", f"ID {user_id}")
+    setting, title, _go = RECRUIT_KINDS[kind]
+    now_open = (await get_setting(setting, "false")) == "true"
+    await set_setting(setting, "false" if now_open else "true")
+    await alog(call.from_user.id, "recruit_toggle", kind, "закрыт" if now_open else "открыт")
+    if not now_open:
+        spawn(notify_recruit_open(kind, call.from_user.id))
+    await call.answer(f"{title}: {'закрыт' if now_open else 'открыт'}")
     try:
-        await bot.send_message(user_id, "<tg-emoji emoji-id='5994502837327892086'>🎉</tg-emoji> <b>Поздравляем! Ваша заявка в искатели секреток принята!</b> Администрация свяжется с вами в ближайшее время.", parse_mode="HTML")
-    except Exception:
-        pass
-
-@router.callback_query(F.data.startswith("secret_reject_"))
-async def secret_reject_callback(call: CallbackQuery):
-    if not await can_decide_application(call.from_user.id):
-        await call.answer("❌ Анкеты в наборах решают только ответственные по наборам.", show_alert=True)
-        return
-    user_id = int(call.data.split("_")[2])
-    if not await _mark_application_decision(call, False, "secret", user_id): return
-    await alog(call.from_user.id, "secret_reject", f"ID {user_id}")
-    try:
-        await bot.send_message(user_id, f"{ICON_CROSS} К сожалению, ваша заявка в искатели секреток была отклонена.", parse_mode="HTML")
+        await call.message.edit_reply_markup(reply_markup=await recruit_kb())
     except Exception:
         pass
 
@@ -11998,824 +6251,6 @@ async def collect_media_photos(message: Message, state: FSMContext, key: str = "
         await state.update_data({key: photos})
     return photos
 
-# --- 1. ЖАЛОБА ---
-@router.message(F.text.in_(btn_texts(BTN_COMPLAINT)), F.chat.type == "private")
-async def start_complaint(message: Message, state: FSMContext):
-    await register_user(message.from_user.id)
-    if await is_banned(message.from_user.id) or await check_active_ticket(message): return
-    await state.clear()
-    await state.set_state(Form.complaint_nicknames)
-    await state.update_data(nicks_list=[], roblox_profiles=[])
-    await message.answer(
-        f"{NUM_1} <b>Укажите ник нарушителя:</b>\n"
-        "<i>(Напишите точный игровой никнейм в Roblox)</i>",
-        parse_mode="HTML"
-    )
-
-@router.message(Form.complaint_nicknames, F.text)
-async def process_c_nicknames(message: Message, state: FSMContext):
-    status, new_nick, rbx_info = await lookup_roblox(message.text)
-    if status == "notfound":
-        await message.answer(NICK_NOT_FOUND_TEXT.format(nick=html.escape(new_nick or message.text.strip()[:30])), parse_mode="HTML")
-        return
-    data = await state.get_data()
-    nicks = data.get("nicks_list", [])
-    profiles = data.get("roblox_profiles", [])
-    
-    if rbx_info:
-        official_name = rbx_info["name"]
-        rbx_id = rbx_info["id"]
-        nicks.append(official_name)
-        profiles.append(f"<a href='https://www.roblox.com/users/{rbx_id}/profile'>{official_name}</a> (ID: <code>{rbx_id}</code>)")
-        verified_text = f"Профиль найден: <a href='https://www.roblox.com/users/{rbx_id}/profile'><b>{official_name}</b></a> (ID: <code>{rbx_id}</code>)"
-    else:
-        nicks.append(new_nick)
-        profiles.append(f"<code>{html.escape(new_nick)}</code> (⚠️ <i>не удалось проверить в Roblox</i>)")
-        verified_text = f"<code>{html.escape(new_nick)}</code> (⚠️ <i>Roblox сейчас не отвечает, ник не проверен</i>)"
-
-    await state.update_data(nicks_list=nicks, roblox_profiles=profiles)
-
-    kb = InlineKeyboardMarkup(inline_keyboard=[[
-        IB(text="➡️ Продолжить (перейти к сути)", callback_data="c_nicks_done")
-    ]])
-
-    await message.answer(
-        f"{ICON_CHECK} Добавлен нарушитель: {verified_text}\n\n"
-        f"👤 Всего нарушителей в списке: <b>{len(nicks)}</b>\n\n"
-        "<i>Если нарушителей несколько — отправьте следующий ник сообщением. "
-        "Если нарушитель только один (или вы ввели всех) — нажмите кнопку ниже:</i>",
-        reply_markup=kb,
-        parse_mode="HTML",
-        link_preview_options=LinkPreviewOptions(is_disabled=True)
-    )
-
-@router.callback_query(F.data == "c_nicks_done", Form.complaint_nicknames)
-async def process_c_nicks_done(call: CallbackQuery, state: FSMContext):
-    data = await state.get_data()
-    nicks = data.get("nicks_list", [])
-    if not nicks:
-        await call.answer("Сначала введите хотя бы один ник!", show_alert=True)
-        return
-    await state.set_state(Form.complaint_reason)
-    await call.message.edit_text(
-        f"{NUM_2} <b>Опишите суть нарушения:</b>\n"
-        "<i>(Что именно произошло: ускорение таймера, негативные мутаторы, срыв игры и т.д.)</i>",
-        parse_mode="HTML"
-    )
-    await call.answer()
-
-@router.message(Form.complaint_reason, F.text)
-async def process_c_reason(message: Message, state: FSMContext):
-    await state.update_data(c_reason=message.text.strip())
-    await state.set_state(Form.complaint_place)
-    await message.answer(
-        f"{NUM_3} <b>Где произошло нарушение?</b>\n"
-        "<i>Выберите нужный вариант на кнопках ниже:</i>",
-        reply_markup=complaint_servers_kb(),
-        parse_mode="HTML"
-    )
-
-@router.callback_query(F.data.startswith("cmp_srv_"), Form.complaint_place)
-async def process_c_server_choice(call: CallbackQuery, state: FSMContext):
-    srv_types = {
-        "cmp_srv_secret": "Сервер с секреткой",
-        "cmp_srv_saboteur": "Поиск саботера",
-        "cmp_srv_farm": "Фарм сервер",
-        "cmp_srv_researcher": "Бейдж исследователь",
-        "cmp_srv_mutator": "Бейдж мутатор"
-    }
-    chosen_server = srv_types.get(call.data, "Не указан")
-    await state.update_data(c_place=chosen_server, c_kind=call.data[8:])
-    await state.set_state(Form.complaint_time)
-    await call.message.edit_text(
-        f"Выбран сервер: <b>{chosen_server}</b>{_rules_hint(call.data[8:], 'complaint')}\n\n"
-        f"{NUM_4} {_time_prompt()}",
-        parse_mode="HTML", link_preview_options=LinkPreviewOptions(is_disabled=True)
-    )
-    await call.answer()
-
-# ----------------------------------------------------------------------
-# ВРЕМЯ ПОСТА В ЖАЛОБЕ / ОБЖАЛОВАНИИ: разбор, подтверждение «по МСК», поиск поста ±5 минут
-# ----------------------------------------------------------------------
-_MONTH_WORDS = {"янв": 1, "фев": 2, "мар": 3, "апр": 4, "май": 5, "мая": 5, "июн": 6, "июл": 7, "авг": 8, "сен": 9, "окт": 10, "ноя": 11, "дек": 12}
-_MONTH_GEN = ["января", "февраля", "марта", "апреля", "мая", "июня", "июля", "августа", "сентября", "октября", "ноября", "декабря"]
-POST_TOL_MIN = 5   # допуск поиска поста: плюс-минус столько минут
-
-def _month_from_word(w: str):
-    w = (w or "").lower().replace("ё", "е")
-    for k, v in _MONTH_WORDS.items():
-        if w.startswith(k):
-            return v
-    return None
-
-def parse_post_time(raw: str, now: datetime):
-    """Понимает время и дату в любом порядке и с любыми разделителями: 18:45 5.02, 5 февраля 18:45, 18-45 05,02, вчера 18:45.
-    Возвращает словарь или None, если время распознать нельзя. now: текущее время по МСК (aware)."""
-    s = (raw or "").lower().replace("ё", "е")
-    s = re.sub(r"\b(мск|msk|по москве|москва)\b", " ", s)
-    s = re.sub(r"\b(года?|г)\b\.?", " ", s)
-    s = re.sub(r"[;,]", " ", s)
-    rel = None
-    for word, off in (("позавчера", 2), ("вчера", 1), ("сегодня", 0)):
-        if word in s:
-            rel = off
-            s = s.replace(word, " ")
-            break
-    hour = minute = None
-    sec = None
-    day = month = year = None
-
-    m = re.search(r"(\d{1,2})\s*([а-я]{3,9})", s)
-    if m and _month_from_word(m.group(2)):
-        day, month = int(m.group(1)), _month_from_word(m.group(2))
-        s = s[:m.start()] + " " + s[m.end():]
-    else:
-        m = re.search(r"([а-я]{3,9})\s*(\d{1,2})(?!\d)", s)
-        if m and _month_from_word(m.group(1)):
-            day, month = int(m.group(2)), _month_from_word(m.group(1))
-            s = s[:m.start()] + " " + s[m.end():]
-    m = re.search(r"(?<!\d)(\d{1,2})\s*:\s*(\d{2})(?:\s*:\s*(\d{2}))?(?!\d)", s)
-    if m:
-        hour, minute = int(m.group(1)), int(m.group(2))
-        sec = int(m.group(3)) if m.group(3) else None
-        s = s[:m.start()] + " " + s[m.end():]
-    else:
-        m = re.search(r"(?<!\d)(\d{1,2})\s*ч\w*\s*(\d{1,2})?\s*(?:м\w*)?", s)
-        if m:
-            hour, minute = int(m.group(1)), int(m.group(2) or 0)
-            s = s[:m.start()] + " " + s[m.end():]
-    nums = [int(x) for x in re.findall(r"\d+", s)]
-    longs = [x for x in re.findall(r"\d+", s) if len(x) > 2]
-    if hour is None:
-        # время без двоеточия: 18.45, 18-45, 18 45; дата может стоять перед ним или после
-        small = re.findall(r"\d{1,2}(?!\d)", " ".join(re.findall(r"\d+", s))) if not longs else []
-        small = [int(x) for x in re.findall(r"\b\d{1,2}\b", s)]
-        if len(small) >= 2 and small[0] <= 23 and small[1] <= 59:
-            hour, minute = small[0], small[1]
-            nums = [int(x) for x in re.findall(r"\d+", s)][2:]
-        elif len(small) >= 4 and small[-2] <= 23 and small[-1] <= 59:
-            hour, minute = small[-2], small[-1]
-            nums = [int(x) for x in re.findall(r"\d+", s)][:-2]
-        else:
-            return None
-    if day is None:
-        if len(nums) == 1 and nums[0] <= 31:
-            day, month = nums[0], now.month
-        elif len(nums) in (2, 3):
-            a, b = nums[0], nums[1]
-            day, month = a, b
-            if month > 12 and day <= 12:
-                day, month = b, a
-            if len(nums) == 3:
-                y = nums[2]
-                year = y + 2000 if y < 100 else y
-        elif len(nums) > 3:
-            return None
-    else:
-        for x in nums:
-            if x >= 100 or 20 <= x <= 99 and year is None and len(nums) == 1:
-                year = x + 2000 if x < 100 else x
-    if not (0 <= hour <= 23 and 0 <= minute <= 59 and (sec is None or 0 <= sec <= 59)):
-        return None
-    tz = now.tzinfo
-    date_given = day is not None
-    assumed = None
-    try:
-        if date_given:
-            y = year or now.year
-            dt = datetime(y, month, day, hour, minute, sec or 0, tzinfo=tz)
-            if not year and dt > now + timedelta(days=30):   # дата «из будущего» на пару дней — опечатка (покажем предупреждение), на месяцы — прошлый год
-                dt = dt.replace(year=y - 1)
-        else:
-            base = (now - timedelta(days=rel)).date() if rel is not None else now.date()
-            dt = datetime(base.year, base.month, base.day, hour, minute, sec or 0, tzinfo=tz)
-            if rel is None:
-                assumed = "today"
-                if dt > now + timedelta(minutes=2):
-                    dt -= timedelta(days=1)
-                    assumed = "yesterday"
-            else:
-                date_given = True
-    except ValueError:
-        return None
-    return {"dt": dt, "date_given": date_given, "assumed": assumed, "has_sec": sec is not None, "future": dt > now + timedelta(minutes=5)}
-
-def _fmt_pt(dt: datetime, with_sec: bool = False) -> str:
-    return f"{dt.hour:02d}:{dt.minute:02d}" + (f":{dt.second:02d}" if with_sec else "") + f", {dt.day} {_MONTH_GEN[dt.month - 1]} {dt.year}"
-
-def _fmt_pt_short(dt: datetime, with_sec: bool = False) -> str:
-    return f"{dt.hour:02d}:{dt.minute:02d}" + (f":{dt.second:02d}" if with_sec else "") + f" {dt.day:02d}.{dt.month:02d}.{dt.year}"
-
-def _time_prompt() -> str:
-    now = datetime.now(MSK_TZ)
-    return (
-        f"{ICON_TIMER} <b>Укажите точное время публикации поста по МСК:</b>\n"
-        "Пишите в формате <code>чч:мм дд.мм</code>, например <code>18:45 28.10</code>. Секунды можно не указывать.\n\n"
-        "⚠️ Время на посте в Telegram показывается по <b>вашему</b> часовому поясу. Если он не московский, пересчитайте на Москву (UTC+3).\n"
-        f"<i>Сейчас по МСК: {_fmt_pt(now)}</i>"
-    )
-
-def _time_confirm_kb(prefix: str, parsed: bool = True):
-    return InlineKeyboardMarkup(inline_keyboard=[
-        [IB(text="✅ Да, это время по МСК", callback_data=f"{prefix}time_ok")],
-        [IB(text="✏️ Ввести заново", callback_data=f"{prefix}time_re")],
-    ])
-
-_POST_KIND_TITLES = {"secret": "секретка", "saboteur": "поиск саботёра", "farm": "фарм сервер", "researcher": "бейдж исследователя", "mutator": "бейдж мутатора"}
-
-def _channel_post_link(channel_id, message_id) -> str:
-    if not message_id:
-        return ""
-    cid = str(channel_id or "")
-    if cid.startswith("@"):
-        return f"https://t.me/{cid[1:]}/{message_id}"
-    if cid.startswith("-100"):
-        return f"https://t.me/c/{cid[4:]}/{message_id}"
-    return ""
-
-_KIND_PLACE = {"secret": "Сервер с секреткой", "saboteur": "Поиск саботера", "farm": "Фарм сервер",
-               "researcher": "Бейдж исследователь", "mutator": "Бейдж мутатор"}
-_KIND_BTN = {"secret": "Секретка", "saboteur": "Поиск саботёра", "farm": "Фарм сервер", "researcher": "Бейдж исследователя", "mutator": "Бейдж мутатора"}
-_KIND_DESC = {
-    "secret": "<b>Секретка</b>: секретки, где падают лапки и прочее, а также фарм-секретка, где башня наклонена или имеет Т/Г-форму.",
-    "farm": "<b>Фарм сервер</b>: отдельный сервер, где уровни по 12–18 штук без лазеров.",
-    "saboteur": "<b>Поиск саботёра</b>: сервер, где ищут секретку саботёра для получения карминового нимба.",
-    "researcher": "<b>Бейдж исследователь</b>: сервер для получения бейджа исследователя.",
-    "mutator": "<b>Бейдж мутатор</b>: сервер для получения бейджа мутатора.",
-}
-
-async def find_posts_other_kinds(dt: datetime, with_sec: bool, exclude: str) -> dict:
-    """Посты ДРУГИХ типов в том же окне: {тип: [посты]}. Нужны, когда игрок перепутал тип (в одну минуту два поста не выходят)."""
-    out = {}
-    for k in _KIND_PLACE:
-        if k == exclude:
-            continue
-        try:
-            r = await find_posts_near(k, dt, with_sec)
-        except Exception as e:
-            logging.warning(f"Поиск поста другого типа ({k}): {e}")
-            continue
-        if r:
-            out[k] = r
-    return out
-
-async def find_posts_near(kind: str, dt: datetime, with_sec: bool) -> list:
-    """Посты выбранного типа в окне ±POST_TOL_MIN минут. Возвращает до 4 штук, ближайшие первыми."""
-    lo = dt - timedelta(minutes=POST_TOL_MIN)
-    hi = dt + timedelta(minutes=POST_TOL_MIN, seconds=0 if with_sec else 59)
-    queries = {
-        "secret": "SELECT user_id, created_at, channel_id, message_id FROM secret_posts WHERE created_at BETWEEN %s AND %s "
-                  "ORDER BY ABS(EXTRACT(EPOCH FROM (created_at - %s))) LIMIT 4",
-        "saboteur": "SELECT s.user_id, s.created_at, p.channel_id, p.message_id FROM saboteur_servers s JOIN saboteur_posts p ON p.id = s.post_id "
-                    "WHERE s.created_at BETWEEN %s AND %s ORDER BY ABS(EXTRACT(EPOCH FROM (s.created_at - %s))) LIMIT 4",
-        "farm": "SELECT s.user_id, s.created_at, p.channel_id, p.message_id FROM farm_servers s JOIN farm_posts p ON p.id = s.post_id "
-                "WHERE s.created_at BETWEEN %s AND %s ORDER BY ABS(EXTRACT(EPOCH FROM (s.created_at - %s))) LIMIT 4",
-        "researcher": "SELECT user_id, created_at, channel_id, message_id FROM researcher_badges WHERE created_at BETWEEN %s AND %s "
-                      "ORDER BY ABS(EXTRACT(EPOCH FROM (created_at - %s))) LIMIT 4",
-        "mutator": "SELECT user_id, created_at, channel_id, message_id FROM mutator_badges WHERE created_at BETWEEN %s AND %s "
-                   "ORDER BY ABS(EXTRACT(EPOCH FROM (created_at - %s))) LIMIT 4",
-    }
-    q = queries.get(kind)
-    if not q:
-        return []
-    rows = await _db_all(q, (lo, hi, dt))
-    res = []
-    for uid, ts, ch, mid in rows:
-        gid = None
-        if kind in ("secret", "saboteur", "farm"):
-            try:
-                g = await _db_one(
-                    "SELECT group_msg_id FROM post_log WHERE kind = %s AND user_id = %s AND ABS(EXTRACT(EPOCH FROM (created_at - %s))) < 180 "
-                    "ORDER BY ABS(EXTRACT(EPOCH FROM (created_at - %s))) LIMIT 1", (kind, uid, ts, ts))
-                gid = g[0] if g else None
-            except Exception as e:
-                logging.warning(f"Поиск поста: журнал публикаций: {e}")
-        group_link = f"https://t.me/c/{str(ADMIN_CHAT_ID)[4:]}/{TOPIC_SECRETS_ID}/{gid}" if gid and str(ADMIN_CHAT_ID).startswith("-100") else ""
-        res.append({"user_id": int(uid) if uid else None, "ts": ts.astimezone(MSK_TZ), "group": group_link, "channel": _channel_post_link(ch, mid)})
-    return res
-
-async def plog(kind: str, user_id, group_msg_id):
-    """Запоминает карточку публикации в теме «Секретки»: по ней потом находим пост и публикатора. Не бросает исключений."""
-    try:
-        if group_msg_id:
-            await _db_exec("INSERT INTO post_log (kind, user_id, group_msg_id) VALUES (%s,%s,%s)", (kind, int(user_id), int(group_msg_id)))
-    except Exception as e:
-        logging.warning(f"Журнал публикаций: не записано: {e}")
-
-async def _build_time_result(raw: str, parsed: dict, kind: str, note: str = "", others: dict = None) -> tuple:
-    """Возвращает (html для карточки заявки, post_info для dispatch_ticket_to_admin).
-    note: пометка о выборе игрока по типу; others: посты других типов в том же окне (если игрок настоял на своём типе)."""
-    if not parsed:
-        return (f"<b>{html.escape(raw)}</b>\n⚠️ <i>Время не распознано. Проверьте вручную.</i>", {"nopost": False})
-    dt = parsed["dt"]
-    line = f"<b>{_fmt_pt_short(dt, parsed['has_sec'])} (МСК)</b>"
-    if parsed["assumed"]:
-        line += " <i>(дату игрок не указал, считаем " + ("вчера" if parsed["assumed"] == "yesterday" else "сегодня") + ")</i>"
-    if raw.strip():
-        line += f"\n<i>Как написал игрок: «{html.escape(raw.strip()[:80])}»</i>"
-    try:
-        found = await find_posts_near(kind, dt, parsed["has_sec"])
-    except Exception as e:
-        logging.warning(f"Поиск поста по времени: {e}")
-        return (line + "\n⚠️ <i>Автопоиск поста не сработал, проверьте вручную.</i>", {"nopost": False})
-    title = _POST_KIND_TITLES.get(kind, kind)
-    if note:
-        line += f"\n{note}"
-    if not found:
-        line += (f"\n⚠️ <b>Пост типа «{html.escape(title)}» в это время (±{POST_TOL_MIN} мин) не найден.</b> "
-                 "Возможно, игрок ошибся со временем или поясом. Поищите сами; если поста нет, нажмите «🚫 Нет такого поста» — игроку уйдёт готовый отказ.")
-        for ok_, lst in (others or {}).items():
-            c = lst[0]
-            who = await _mention_html(c["user_id"]) if c["user_id"] else "неизвестно"
-            lk = c["group"] or c["channel"]
-            line += (f"\n↪️ <b>Но в это время вышел пост другого типа: «{html.escape(_POST_KIND_TITLES.get(ok_, ok_))}»</b> "
-                     f"({c['ts'].strftime('%H:%M:%S')}, 👤 {who})" + (f' · <a href="{lk}">ссылка</a>' if lk else "")
-                     + ". Игрок подтвердил свой тип, проверьте, не перепутал ли он.")
-        return (line, {"nopost": True})
-    line += f"\n🔎 <b>Найдено постов: {len(found)}</b> (±{POST_TOL_MIN} мин):"
-    for c in found[:3]:
-        who = await _mention_html(c["user_id"]) if c["user_id"] else "неизвестно"
-        links = []
-        if c["group"]:
-            links.append(f'<a href="{c["group"]}">карточка в чате</a>')
-        if c["channel"]:
-            links.append(f'<a href="{c["channel"]}">пост в канале</a>')
-        line += f"\n• {c['ts'].strftime('%H:%M:%S')} · 👤 {who}" + (" · " + " · ".join(links) if links else "")
-    info = {"nopost": False}
-    if len(found) == 1 and found[0]["user_id"]:
-        info["ping"] = found[0]["user_id"]
-    return (line, info)
-
-async def _time_received(message: Message, state: FSMContext, prefix: str):
-    raw = (message.text or "").strip()
-    parsed = parse_post_time(raw, datetime.now(MSK_TZ))
-    await state.update_data(**{f"{prefix}_time": raw, f"{prefix}_time_iso": parsed["dt"].isoformat() if parsed else "",
-                               f"{prefix}_time_sec": bool(parsed and parsed["has_sec"])})
-    now = datetime.now(MSK_TZ)
-    if not parsed:
-        await message.answer(
-            f"🤔 Не получилось понять «{html.escape(raw[:80])}».\n\n"
-            "Напишите, пожалуйста, <b>точное время</b> в формате <code>чч:мм дд.мм</code>, например <code>18:45 28.10</code>. "
-            "Нужны часы, минуты и дата. Слова вроде «вечером» или «недавно» не подходят: по минуте мы ищем пост.\n"
-            f"<i>Сейчас по МСК: {_fmt_pt(now)}</i>", parse_mode="HTML")
-        return
-    if parsed["future"]:
-        await message.answer(
-            f"⏳ Время <b>{_fmt_pt(parsed['dt'], parsed['has_sec'])}</b> ещё не наступило, пост с таким временем выйти не мог.\n\n"
-            "Проверьте число, месяц и часы и напишите заново: <code>чч:мм дд.мм</code>.\n"
-            f"<i>Сейчас по МСК: {_fmt_pt(now)}</i>", parse_mode="HTML")
-        return
-    else:
-        extra = ""
-        if parsed["assumed"] == "yesterday":
-            extra = "\n📅 Дату вы не указали, а это время сегодня ещё не наступило, поэтому беру <b>вчера</b>. Если пост был в другой день, введите заново с датой."
-        elif parsed["assumed"] == "today":
-            extra = "\n📅 Дату вы не указали, беру <b>сегодня</b>. Если пост был в другой день, введите заново с датой."
-        text = (f"🕒 Вы указали: <b>{_fmt_pt(parsed['dt'], parsed['has_sec'])}</b>{extra}\n\n"
-                "❓ <b>Вы уверены, что это время по МСК (Москва, UTC+3)?</b>\n"
-                "Время на посте в Telegram показывается по вашему часовому поясу. От точной минуты зависит, найдём ли мы пост.\n"
-                f"<i>Сейчас по МСК: {_fmt_pt(now)}</i>")
-    await message.answer(text, reply_markup=_time_confirm_kb(prefix, bool(parsed)), parse_mode="HTML")
-
-async def _parsed_from_state(data: dict, prefix: str):
-    raw = data.get(f"{prefix}_time", "")
-    iso = data.get(f"{prefix}_time_iso", "")
-    if not iso:
-        return raw, None
-    try:
-        parsed = parse_post_time(raw, datetime.now(MSK_TZ))
-        if parsed:
-            parsed["dt"] = datetime.fromisoformat(iso)
-            parsed["has_sec"] = bool(data.get(f"{prefix}_time_sec"))
-        return raw, parsed
-    except Exception:
-        return raw, None
-
-async def _time_ok(call: CallbackQuery, state: FSMContext, prefix: str, kind_decision: str = "") -> bool:
-    """True: время принято, можно идти дальше. False: нужен ещё ответ игрока (непонятное время или уточнение типа поста)."""
-    data = await state.get_data()
-    raw, parsed = await _parsed_from_state(data, prefix)
-    if not parsed:
-        try:
-            await call.message.edit_text(
-                f"🤔 Время «{html.escape(raw[:80])}» не распознано. Напишите его точно в формате <code>чч:мм дд.мм</code>, например <code>18:45 28.10</code>.",
-                parse_mode="HTML")
-        except Exception:
-            pass
-        return False
-    kind = data.get(f"{prefix}_kind", "")
-    note, others = "", None
-    try:
-        found = await find_posts_near(kind, parsed["dt"], parsed["has_sec"]) if kind in _KIND_PLACE else [1]
-    except Exception as e:
-        logging.warning(f"Проверка типа поста: {e}")
-        found = [1]
-    if not found and not kind_decision and kind in _KIND_PLACE:
-        others = await find_posts_other_kinds(parsed["dt"], parsed["has_sec"], kind)
-        if others:
-            # пост в это время есть, но другого типа: в одну минуту два поста не выходят, значит игрок мог перепутать тип
-            lines = [f"❓ Вы выбрали тип «<b>{html.escape(_KIND_BTN[kind])}</b>», но в это время (±{POST_TOL_MIN} мин по МСК) такого поста нет. "
-                     "Зато вышел пост другого типа: " + ", ".join(f"«<b>{html.escape(_KIND_BTN[k])}</b>»" for k in others) + ".", "",
-                     "Чем отличаются типы:", "• " + _KIND_DESC[kind]]
-            lines += ["• " + _KIND_DESC[k] for k in others]
-            lines += ["", f"Вы уверены, что это именно «{html.escape(_KIND_BTN[kind])}»?"]
-            rows = [[IB(text=f"✅ Да, это «{_KIND_BTN[kind]}»", callback_data=f"{prefix}kind_keep")]]
-            for k in list(others)[:3]:
-                rows.append([IB(text=f"🔁 Нет, это «{_KIND_BTN[k]}»", callback_data=f"{prefix}kind_to_{k}")])
-            rows.append([IB(text="✏️ Изменить время", callback_data=f"{prefix}time_re")])
-            try:
-                await call.message.edit_text("\n".join(lines), reply_markup=InlineKeyboardMarkup(inline_keyboard=rows), parse_mode="HTML")
-            except Exception as e:
-                logging.warning(f"Не удалось показать уточнение типа: {e}")
-                await call.message.answer("\n".join(lines), reply_markup=InlineKeyboardMarkup(inline_keyboard=rows), parse_mode="HTML")
-            return False
-    if kind_decision == "keep":
-        others = await find_posts_other_kinds(parsed["dt"], parsed["has_sec"], kind)
-        if others:
-            note = "🗣 <i>Игрок подтвердил выбранный тип после подсказки.</i>"
-    elif kind_decision.startswith("to_"):
-        new_kind = kind_decision[3:]
-        if new_kind in _KIND_PLACE and new_kind != kind:
-            old_kind = kind
-            kind = new_kind
-            await state.update_data(**{f"{prefix}_kind": kind, f"{prefix}_place": _KIND_PLACE[kind]})
-            note = f"🔁 <i>Игрок сначала выбрал «{html.escape(_KIND_BTN.get(old_kind, old_kind))}», но после подсказки сменил тип на «{html.escape(_KIND_BTN[kind])}».</i>"
-    txt, info = await _build_time_result(raw, parsed, kind, note=note, others=others)
-    await state.update_data(**{f"{prefix}_time_txt": txt, f"{prefix}_post_info": info})
-    try:
-        await call.message.edit_text(f"{ICON_CHECK} Время принято: <b>{html.escape(raw[:80])}</b> (по МСК)."
-                                     + (f"\nТип: <b>{html.escape(_KIND_PLACE[kind])}</b>." if kind_decision.startswith("to_") else ""), parse_mode="HTML")
-    except Exception:
-        pass
-    return True
-
-async def _time_again(call: CallbackQuery):
-    try:
-        await call.message.edit_text(_time_prompt(), parse_mode="HTML")
-    except Exception:
-        await call.message.answer(_time_prompt(), parse_mode="HTML")
-
-async def _c_next(call: CallbackQuery, state: FSMContext):
-    await state.set_state(Form.complaint_photos)
-    await call.message.answer(
-        f"{NUM_5} {ICON_PHOTO} <b>Прикрепите доказательства (до 5 фото или видео):</b>\n\n"
-        "⚠️ <b>Важно:</b> фото строго запрещено обрезать! Плашка уровней и чат сервера должны быть отчётливо видны.",
-        reply_markup=skip_photo_kb("complaint"), parse_mode="HTML")
-
-async def _a_next(call: CallbackQuery, state: FSMContext):
-    await state.set_state(Form.appeal_reason)
-    await call.message.answer(
-        f"{NUM_4} <b>Почему мы должны снять с вас бан?</b>\n"
-        "<i>(Подробно опишите вашу ситуацию и почему вы считаете блокировку ошибочной)</i>",
-        parse_mode="HTML")
-
-@router.callback_query(F.data == "ctime_ok", Form.complaint_time)
-async def ctime_ok(call: CallbackQuery, state: FSMContext):
-    if await _time_ok(call, state, "c"):
-        await _c_next(call, state)
-    await call.answer()
-
-@router.callback_query(F.data.regexp(r"^ckind_(keep|to_[a-z]+)$"), Form.complaint_time)
-async def ckind_choice(call: CallbackQuery, state: FSMContext):
-    decision = call.data[len("ckind_"):]
-    if await _time_ok(call, state, "c", kind_decision=decision):
-        await _c_next(call, state)
-    await call.answer()
-
-@router.callback_query(F.data == "ctime_re", Form.complaint_time)
-async def ctime_re(call: CallbackQuery):
-    await _time_again(call)
-    await call.answer()
-
-@router.callback_query(F.data == "atime_ok", Form.appeal_time)
-async def atime_ok(call: CallbackQuery, state: FSMContext):
-    if await _time_ok(call, state, "a"):
-        await _a_next(call, state)
-    await call.answer()
-
-@router.callback_query(F.data.regexp(r"^akind_(keep|to_[a-z]+)$"), Form.appeal_time)
-async def akind_choice(call: CallbackQuery, state: FSMContext):
-    decision = call.data[len("akind_"):]
-    if await _time_ok(call, state, "a", kind_decision=decision):
-        await _a_next(call, state)
-    await call.answer()
-
-@router.callback_query(F.data == "atime_re", Form.appeal_time)
-async def atime_re(call: CallbackQuery):
-    await _time_again(call)
-    await call.answer()
-
-NOPOST_REASON = ("Указанный вами пост не найден: в это время по МСК такой публикации не было. "
-                 "Проверьте время и подайте заявку заново. Время нужно писать точно и по МСК в формате чч:мм дд.мм (например 18:45 28.10).")
-
-@router.callback_query(F.data.startswith("nopost_"))
-async def nopost_handler(call: CallbackQuery):
-    try:
-        ticket_id = int(call.data.split("_")[1])
-    except (IndexError, ValueError):
-        await call.answer(); return
-    if call.message.chat.id != ADMIN_CHAT_ID and not await is_support_member(call.from_user.id):
-        await call.answer("❌ У вас нет прав хелпера!", show_alert=True)
-        return
-    info = await get_ticket_info(ticket_id)
-    if not info:
-        await call.answer("❌ Заявка не найдена в базе!", show_alert=True)
-        return
-    user_id, adm_id, status, card = info
-    if status not in ("pending", "active"):
-        await call.answer("❌ Заявка уже обработана!", show_alert=True)
-        return
-    if status == "active" and adm_id != call.from_user.id and not await is_main_admin(call.from_user.id):
-        await call.answer("❌ Эту заявку ведёт другой админ.", show_alert=True)
-        return
-    await call.answer("Отказ отправлен игроку.")
-    agent_no = await get_or_create_agent_number(call.from_user.id)
-    await close_ticket_db(ticket_id, "rejected", admin_id=call.from_user.id)
-    await alog(call.from_user.id, "ticket_reject", f"№{ticket_id}", "пост не найден (автоотказ)")
-    await tlog(ticket_id, "admin", call.from_user.id, f"Причина отказа: {NOPOST_REASON}")
-    try:
-        await bot.send_message(user_id, f"{ICON_CROSS} Заявка <b>№{ticket_id}</b> отклонена.\n<b>Причина:</b> {html.escape(NOPOST_REASON)}",
-                               parse_mode="HTML", reply_markup=await main_keyboard(user_id))
-    except Exception as e:
-        logging.warning(f"Не удалось отправить автоотказ пользователю {user_id}: {e}")
-    base = card or call.message.caption or call.message.text or f"Заявка <b>№{ticket_id}</b>"
-    new_text = (f"{base}\n\n🔴 <b>Заявка №{ticket_id} отклонена</b> администратором {call.from_user.mention_html()} (Агент #{agent_no}).\n"
-                "<b>Причина:</b> пост не найден (автоответ).")
-    try:
-        if call.message.photo or call.message.video:
-            await call.message.edit_caption(caption=html_cut(new_text, 1024), reply_markup=None, parse_mode="HTML")
-        else:
-            await call.message.edit_text(text=html_cut(new_text, 4096), reply_markup=None, parse_mode="HTML")
-    except Exception as e:
-        logging.error(f"Не удалось обновить карточку после автоотказа №{ticket_id}: {e}")
-
-@router.message(Form.complaint_time, F.text)
-async def process_c_time(message: Message, state: FSMContext):
-    await _time_received(message, state, "c")
-
-
-@router.callback_query(F.data == "skip_photo_complaint", Form.complaint_photos)
-async def skip_c_photos(call: CallbackQuery, state: FSMContext):
-    async with creation_lock:
-        if await check_active_ticket(call.message):
-            await state.clear()
-            await call.answer()
-            return
-        data = await state.get_data()
-        profiles_list = data.get("roblox_profiles", [])
-        if profiles_list:
-            nicks_formatted = ", ".join(profiles_list)
-        else:
-            nicks_formatted = ", ".join([f"<code>{html.escape(n)}</code>" for n in data.get("nicks_list", [])])
-
-        text = (
-            f"Нарушитель(и): {nicks_formatted}\n"
-            f"Суть нарушения: {html.escape(data.get('c_reason', ''))}\n"
-            f"Где произошло нарушение: {html.escape(data.get('c_place', ''))}\n"
-            f"Время публикации поста: {(data.get('c_time_txt') or html.escape(data.get('c_time', '')))}"
-        )
-        ticket_id = await dispatch_ticket_to_admin(call.from_user.id, call.from_user, "complaint", text, [], post_info=data.get("c_post_info"))
-        night_txt = get_night_notice()
-        await call.message.edit_text(f"{ICON_CHECK} Жалоба №{ticket_id} отправлена!{night_txt}", reply_markup=user_cancel_kb(ticket_id), parse_mode="HTML")
-        await state.clear()
-        await call.answer()
-
-@router.message(Form.complaint_photos, F.photo | F.video)
-async def process_c_photo(message: Message, state: FSMContext):
-    if await check_active_ticket(message):
-        await state.clear()
-        return
-
-    photos = await collect_media_photos(message, state, "c_photos")
-    if len(photos) > 5:
-        await message.answer(f"{ICON_CROSS} Лимит превышен! Прикрепите не более 5 файлов (фото/видео).", parse_mode="HTML")
-        await state.clear()
-        return
-
-    mg_id = message.media_group_id
-    if mg_id:
-        await asyncio.sleep(1.2)
-        async with creation_lock:
-            if mg_id in processed_media_groups:
-                return
-            processed_media_groups.add(mg_id)
-            if len(processed_media_groups) > 500:
-                processed_media_groups.clear()
-
-            cur_data = await state.get_data()
-            photos = cur_data.get("c_photos", photos)
-
-            if await check_active_ticket(message):
-                await state.clear()
-                return
-
-            profiles_list = cur_data.get("roblox_profiles", [])
-            if profiles_list:
-                nicks_formatted = ", ".join(profiles_list)
-            else:
-                nicks_formatted = ", ".join([f"<code>{html.escape(n)}</code>" for n in cur_data.get("nicks_list", [])])
-
-            text = (
-                f"Нарушитель(и): {nicks_formatted}\n"
-                f"Суть нарушения: {html.escape(cur_data.get('c_reason', ''))}\n"
-                f"Где произошло нарушение: {html.escape(cur_data.get('c_place', ''))}\n"
-                f"Время публикации поста: {(cur_data.get('c_time_txt') or html.escape(cur_data.get('c_time', '')))}"
-            )
-            ticket_id = await dispatch_ticket_to_admin(message.from_user.id, message.from_user, "complaint", text, photos, post_info=cur_data.get("c_post_info"))
-            await state.clear()
-            night_txt = get_night_notice()
-            await message.answer(f"{ICON_CHECK} Жалоба №{ticket_id} отправлена! (Прикреплено файлов: {len(photos)}){night_txt}", reply_markup=user_cancel_kb(ticket_id), parse_mode="HTML")
-            return
-
-    async with creation_lock:
-        if await check_active_ticket(message):
-            await state.clear()
-            return
-        data = await state.get_data()
-        profiles_list = data.get("roblox_profiles", [])
-        if profiles_list:
-            nicks_formatted = ", ".join(profiles_list)
-        else:
-            nicks_formatted = ", ".join([f"<code>{html.escape(n)}</code>" for n in data.get("nicks_list", [])])
-
-        text = (
-            f"Нарушитель(и): {nicks_formatted}\n"
-            f"Суть нарушения: {html.escape(data.get('c_reason', ''))}\n"
-            f"Где произошло нарушение: {html.escape(data.get('c_place', ''))}\n"
-            f"Время публикации поста: {(data.get('c_time_txt') or html.escape(data.get('c_time', '')))}"
-        )
-        ticket_id = await dispatch_ticket_to_admin(message.from_user.id, message.from_user, "complaint", text, photos, post_info=data.get("c_post_info"))
-        await state.clear()
-        night_txt = get_night_notice()
-        await message.answer(f"{ICON_CHECK} Жалоба №{ticket_id} отправлена! (Прикреплено файлов: {len(photos)}){night_txt}", reply_markup=user_cancel_kb(ticket_id), parse_mode="HTML")
-
-# --- 2. ОБЖАЛОВАНИЕ ---
-@router.message(F.text.in_(btn_texts(BTN_APPEAL)), F.chat.type == "private")
-async def start_appeal(message: Message, state: FSMContext):
-    await register_user(message.from_user.id)
-    if await is_banned(message.from_user.id) or await check_active_ticket(message): return
-    await state.clear()
-    await state.set_state(Form.appeal_nickname)
-    await message.answer(
-        f"{NUM_1} <b>Ваш ник в игре:</b>\n"
-        "<i>(Укажите ваш точный никнейм в Roblox, на который был выдан бан)</i>",
-        parse_mode="HTML"
-    )
-
-@router.message(Form.appeal_nickname, F.text)
-async def process_a_nickname(message: Message, state: FSMContext):
-    status, nick_input, rbx_info = await lookup_roblox(message.text)
-    if status == "notfound":
-        await message.answer(NICK_NOT_FOUND_TEXT.format(nick=html.escape(nick_input or message.text.strip()[:30])), parse_mode="HTML")
-        return
-    
-    if rbx_info:
-        official_name = rbx_info["name"]
-        rbx_id = rbx_info["id"]
-        formatted_profile = f"<a href='https://www.roblox.com/users/{rbx_id}/profile'>{official_name}</a> (ID: <code>{rbx_id}</code>)"
-        confirm_text = f"Профиль найден: <a href='https://www.roblox.com/users/{rbx_id}/profile'><b>{official_name}</b></a> (ID: <code>{rbx_id}</code>)"
-    else:
-        official_name = nick_input
-        formatted_profile = f"<code>{html.escape(nick_input)}</code> (⚠️ <i>не удалось проверить в Roblox</i>)"
-        confirm_text = f"<code>{html.escape(nick_input)}</code> (⚠️ <i>Roblox сейчас не отвечает, ник не проверен</i>)"
-
-    await state.update_data(a_nickname=official_name, a_profile=formatted_profile)
-    await state.set_state(Form.appeal_place)
-
-    # игрок в чёрном списке — предупреждаем и говорим причину; обжалование всё равно принимаем
-    try:
-        import blacklist_mod
-        hit = await blacklist_mod.find_entry(rbx_info["id"] if rbx_info else None, official_name)
-    except Exception as e:
-        logging.warning(f"Обжалование: проверка чёрного списка не сработала: {e}")
-        hit = None
-    if hit:
-        confirm_text += (f"\n\n⛔ <b>Этот игрок внесён в чёрный список</b> ({hit['added']}).\n"
-                         f"<b>Причина:</b> {html.escape(hit['reason'] or '—')}\n"
-                         "<i>Обжалование всё равно принято, но учитывайте это.</i>")
-
-    await message.answer(
-        f"{ICON_CHECK} Ник зафиксирован: {confirm_text}\n\n"
-        f"{NUM_2} <b>На каком сервере произошла блокировка?</b>\n"
-        "<i>Выберите нужный вариант на кнопках ниже:</i>",
-        reply_markup=appeal_servers_kb(),
-        parse_mode="HTML",
-        link_preview_options=LinkPreviewOptions(is_disabled=True)
-    )
-
-@router.callback_query(F.data.startswith("app_srv_"), Form.appeal_place)
-async def process_a_server_choice(call: CallbackQuery, state: FSMContext):
-    srv_types = {
-        "app_srv_secret": "Сервер с секреткой",
-        "app_srv_saboteur": "Поиск саботера",
-        "app_srv_farm": "Фарм сервер",
-        "app_srv_researcher": "Бейдж исследователь",
-        "app_srv_mutator": "Бейдж мутатор"
-    }
-    chosen_server = srv_types.get(call.data, "Не указан")
-    await state.update_data(a_place=chosen_server, a_kind=call.data[8:])
-    await state.set_state(Form.appeal_time)
-    await call.message.edit_text(
-        f"Выбран сервер: <b>{chosen_server}</b>{_rules_hint(call.data[8:], 'appeal')}\n\n"
-        f"{NUM_3} {_time_prompt()}",
-        parse_mode="HTML", link_preview_options=LinkPreviewOptions(is_disabled=True)
-    )
-    await call.answer()
-
-@router.message(Form.appeal_time, F.text)
-async def process_a_time(message: Message, state: FSMContext):
-    await _time_received(message, state, "a")
-
-@router.message(Form.appeal_reason, F.text)
-async def process_a_reason(message: Message, state: FSMContext):
-    await state.update_data(a_reason=message.text.strip())
-    await state.set_state(Form.appeal_photos)
-    await message.answer(
-        f"{NUM_5} {ICON_PHOTO} <b>Прикрепите доказательства или скриншоты (до 5 фото или видео):</b>\n\n"
-        "<i>(Если у вас есть доказательства невиновности — отправьте скриншоты, либо нажмите кнопку ниже)</i>",
-        reply_markup=skip_photo_kb("appeal"),
-        parse_mode="HTML"
-    )
-
-@router.callback_query(F.data == "skip_photo_appeal", Form.appeal_photos)
-async def skip_a_photos(call: CallbackQuery, state: FSMContext):
-    async with creation_lock:
-        if await check_active_ticket(call.message):
-            await state.clear()
-            await call.answer()
-            return
-        data = await state.get_data()
-        profile_str = data.get("a_profile") or f"<code>{html.escape(data.get('a_nickname', ''))}</code>"
-        text = (
-            f"Ник: {profile_str}\n"
-            f"Сервер бана: {html.escape(data.get('a_place', ''))}\n"
-            f"Время публикации поста: {(data.get('a_time_txt') or html.escape(data.get('a_time', '')))}\n"
-            f"Причина разбана: {html.escape(data.get('a_reason', ''))}"
-        )
-        ticket_id = await dispatch_ticket_to_admin(call.from_user.id, call.from_user, "appeal", text, [], post_info=data.get("a_post_info"))
-        night_txt = get_night_notice()
-        await call.message.edit_text(f"{ICON_CHECK} Обжалование №{ticket_id} отправлено!{night_txt}", reply_markup=user_cancel_kb(ticket_id), parse_mode="HTML")
-        await state.clear()
-        await call.answer()
-
-@router.message(Form.appeal_photos, F.photo | F.video)
-async def process_a_photo(message: Message, state: FSMContext):
-    if await check_active_ticket(message):
-        await state.clear()
-        return
-
-    photos = await collect_media_photos(message, state, "a_photos")
-    if len(photos) > 5:
-        await message.answer(f"{ICON_CROSS} Лимит превышен! Прикрепите не более 5 файлов (фото/видео).", parse_mode="HTML")
-        await state.clear()
-        return
-
-    mg_id = message.media_group_id
-    if mg_id:
-        await asyncio.sleep(1.2)
-        async with creation_lock:
-            if mg_id in processed_media_groups:
-                return
-            processed_media_groups.add(mg_id)
-            if len(processed_media_groups) > 500:
-                processed_media_groups.clear()
-
-            cur_data = await state.get_data()
-            photos = cur_data.get("a_photos", photos)
-
-            if await check_active_ticket(message):
-                await state.clear()
-                return
-
-            profile_str = cur_data.get("a_profile") or f"<code>{html.escape(cur_data.get('a_nickname', ''))}</code>"
-            text = (
-                f"Ник: {profile_str}\n"
-                f"Сервер бана: {html.escape(cur_data.get('a_place', ''))}\n"
-                f"Время публикации поста: {(cur_data.get('a_time_txt') or html.escape(cur_data.get('a_time', '')))}\n"
-                f"Причина разбана: {html.escape(cur_data.get('a_reason', ''))}"
-            )
-            ticket_id = await dispatch_ticket_to_admin(message.from_user.id, message.from_user, "appeal", text, photos, post_info=cur_data.get("a_post_info"))
-            await state.clear()
-            night_txt = get_night_notice()
-            await message.answer(f"{ICON_CHECK} Обжалование №{ticket_id} отправлено! (Прикреплено файлов: {len(photos)}){night_txt}", reply_markup=user_cancel_kb(ticket_id), parse_mode="HTML")
-            return
-
-    async with creation_lock:
-        if await check_active_ticket(message):
-            await state.clear()
-            return
-        data = await state.get_data()
-        profile_str = data.get("a_profile") or f"<code>{html.escape(data.get('a_nickname', ''))}</code>"
-        text = (
-            f"Ник: {profile_str}\n"
-            f"Сервер бана: {html.escape(data.get('a_place', ''))}\n"
-            f"Время публикации поста: {(data.get('a_time_txt') or html.escape(data.get('a_time', '')))}\n"
-            f"Причина разбана: {html.escape(data.get('a_reason', ''))}"
-        )
-        ticket_id = await dispatch_ticket_to_admin(message.from_user.id, message.from_user, "appeal", text, photos, post_info=data.get("a_post_info"))
-        await state.clear()
-        night_txt = get_night_notice()
-        await message.answer(f"{ICON_CHECK} Обжалование №{ticket_id} отправлено! (Прикреплено файлов: {len(photos)}){night_txt}", reply_markup=user_cancel_kb(ticket_id), parse_mode="HTML")
 
 # --- 3. ВОПРОС ---
 @router.message(F.text.in_(btn_texts(BTN_QUESTION)), F.chat.type == "private")
@@ -12910,57 +6345,6 @@ async def process_question(message: Message, state: FSMContext):
             night_txt = get_night_notice()
             await message.answer(f"{ICON_CHECK} Вопрос №{ticket_id} отправлен!{night_txt}", reply_markup=user_cancel_kb(ticket_id), parse_mode="HTML")
 
-# --- 4. ДРУЗЬЯ ---
-@router.message(F.text.in_(btn_texts(BTN_FRIENDS)), F.chat.type == "private")
-async def start_friends(message: Message, state: FSMContext):
-    await register_user(message.from_user.id)
-    if await is_banned(message.from_user.id) or await check_active_ticket(message): return
-    if await get_setting("friend_active", "false") != "true":
-        await message.answer(f"{ICON_WARN} Раздел добавления в друзья временно закрыт на технические работы.", parse_mode="HTML")
-        return
-    await state.clear()
-    friend_nick = await get_setting("friend_nickname", "Администратор")
-    await state.set_state(Form.friends_nickname)
-    await message.answer(f"{ICON_USERS} Добавьтесь в друзья к игроку: <code>{html.escape(friend_nick)}</code>\n\n{NUM_1} Укажите ваш ник в игре:", parse_mode="HTML")
-
-@router.message(Form.friends_nickname, F.text)
-async def process_friends_nickname(message: Message, state: FSMContext):
-    status, f_nick, rbx_info = await lookup_roblox(message.text)
-    if status == "notfound":
-        await message.answer(NICK_NOT_FOUND_TEXT.format(nick=html.escape(f_nick or message.text.strip()[:30])), parse_mode="HTML")
-        return
-    async with creation_lock:
-        if await check_active_ticket(message):
-            await state.clear()
-            return
-        if rbx_info:
-            f_nick = rbx_info["name"]
-            text = f"Ник: <a href='https://www.roblox.com/users/{rbx_info['id']}/profile'>{html.escape(f_nick)}</a> (ID: <code>{rbx_info['id']}</code>)"
-        else:
-            text = f"Ник: <code>{html.escape(f_nick)}</code> (⚠️ <i>не проверен</i>)"
-        ticket_id = await dispatch_ticket_to_admin(message.from_user.id, message.from_user, "friends", text, [])
-        night_txt = get_night_notice()
-        await message.answer(f"{ICON_CHECK} Заявка №{ticket_id} создана!{night_txt}", reply_markup=user_cancel_kb(ticket_id), parse_mode="HTML")
-        await state.clear()
-
-# ----------------------------------------------------------------------
-# ОШИБКИ ПРИ «НЕ ТОМ» ТИПЕ СООБЩЕНИЯ В ДИАЛОГАХ ЗАЯВОК
-# ----------------------------------------------------------------------
-_TEXT_ONLY_STATES = (
-    Form.complaint_nicknames, Form.complaint_reason, Form.complaint_time,
-    Form.appeal_nickname, Form.appeal_time, Form.appeal_reason,
-    Form.friends_nickname,
-    Form.helper_name, Form.helper_age, Form.helper_time, Form.helper_why,
-    Form.secret_name, Form.secret_age, Form.secret_vip_date, Form.secret_vip_until, Form.secret_time, Form.secret_why,
-)
-
-@router.message(StateFilter(*_TEXT_ONLY_STATES), ~F.text, F.chat.type == "private")
-async def wrong_type_need_text(message: Message):
-    await message.answer(
-        f"{ICON_CROSS} <b>Здесь нужен текстовый ответ.</b>\n"
-        "Фото, видео и файлы на этом шаге не принимаются. Отправьте ответ обычным сообщением.",
-        parse_mode="HTML"
-    )
 
 @router.message(Form.question_content, ~(F.text | F.photo), F.chat.type == "private")
 async def wrong_type_question(message: Message):
@@ -12970,22 +6354,6 @@ async def wrong_type_question(message: Message):
         parse_mode="HTML"
     )
 
-@router.message(StateFilter(Form.complaint_photos, Form.appeal_photos), ~(F.photo | F.video), F.chat.type == "private")
-async def wrong_type_proofs(message: Message):
-    await message.answer(
-        f"{ICON_CROSS} <b>На этом шаге нужны фото или видео-доказательства.</b>\n"
-        "Отправьте их сюда либо нажмите кнопку «Пропустить» под предыдущим сообщением.",
-        parse_mode="HTML"
-    )
-
-@router.message(StateFilter(Form.complaint_place, Form.appeal_place), F.chat.type == "private")
-async def wrong_type_choose_server(message: Message):
-    # текст кнопок главного меню должен обрабатываться своими хендлерами выше, сюда доходит остальное
-    await message.answer(
-        f"{ICON_CROSS} <b>Выберите вариант на кнопках под вопросом.</b>\n"
-        "Текст и файлы на этом шаге не принимаются.",
-        parse_mode="HTML"
-    )
 
 # ----------------------------------------------------------------------
 # КНОПКИ УПРАВЛЕНИЯ ТИКЕТАМИ
@@ -13583,9 +6951,9 @@ async def cmd_my_stats(message: Message):
         await message.answer("❌ Не нашёл такого игрока. Попробуйте @ник из базы бота или ответьте на его сообщение.", parse_mode="HTML")
         return
     sup, pub = await _ms_roles(uid)
-    if not sup and not pub:
+    if not sup:
         who = "У вас" if uid == message.from_user.id else "У этого человека"
-        await message.answer(f"❌ {who} нет статистики: это не агент поддержки и не публикатор секреток.", parse_mode="HTML")
+        await message.answer(f"❌ {who} нет статистики: это не агент поддержки.", parse_mode="HTML")
         return
     text, kb = await _ms_render(uid, "sum", sup, pub, message.from_user.id)
     await message.answer(text, parse_mode="HTML", reply_markup=kb)
@@ -13622,8 +6990,7 @@ _MS_CAT = {"complaint": "Жалоба", "appeal": "Обжалование", "que
 
 async def _ms_roles(uid: int) -> tuple:
     sup = bool(await is_support_member(uid) or await is_main_admin(uid))
-    pub = bool(await is_secret_publisher(uid) or await is_main_admin(uid))
-    return sup, pub
+    return sup, False
 
 
 def _ms_sync(uid: int, sup: bool, pub: bool) -> dict:
@@ -13666,21 +7033,6 @@ def _ms_sync(uid: int, sup: bool, pub: bool) -> dict:
                     ORDER BY avg_sc DESC, cnt DESC
                 """, (OWNER_ID,))
                 out["ranking_sup"] = cur.fetchall()
-            if pub:
-                cur.execute("SELECT COUNT(*) FROM secret_posts WHERE user_id = %s", (uid,))
-                out["sec_all"] = cur.fetchone()[0]
-                cur.execute("""SELECT COUNT(*) FROM secret_posts WHERE user_id = %s
-                               AND created_at >= CURRENT_TIMESTAMP - INTERVAL '24 hours'""", (uid,))
-                out["sec_24h"] = cur.fetchone()[0]
-                cur.execute("""SELECT COUNT(*) FROM secret_posts WHERE user_id = %s
-                               AND created_at >= CURRENT_TIMESTAMP - INTERVAL '7 days'""", (uid,))
-                out["sec_7d"] = cur.fetchone()[0]
-                cur.execute("""SELECT secret_type, COUNT(*) AS cnt FROM secret_posts
-                               WHERE user_id = %s AND secret_type IS NOT NULL
-                               GROUP BY secret_type ORDER BY cnt DESC""", (uid,))
-                out["types"] = cur.fetchall()
-                cur.execute("SELECT user_id, COUNT(*) AS cnt FROM secret_posts GROUP BY user_id ORDER BY cnt DESC")
-                out["ranking_sec"] = cur.fetchall()
     return out
 
 
@@ -13704,8 +7056,6 @@ async def _ms_render(uid: int, screen: str, sup: bool, pub: bool, invoker: int) 
     d = await asyncio.to_thread(_ms_sync, uid, sup, pub)
     if sup:
         d["ranking_sup"] = await filter_in_admin_chat(d.get("ranking_sup", []))
-    if pub:
-        d["ranking_sec"] = await filter_in_admin_chat(d.get("ranking_sec", []))
 
     if screen == "sum":
         parts = [f"📊 <b>Статистика</b>\n👤 {mention}"]
@@ -13717,14 +7067,6 @@ async def _ms_render(uid: int, screen: str, sup: bool, pub: bool, invoker: int) 
                 f"⭐ Оценка: <code>{d['avg']} / 5</code> ({d['rated']} оц.)\n"
                 f"🏆 Место: <b>{_ms_place(d['ranking_sup'], uid)}</b>"
             )
-        if pub:
-            fav = f"{html.escape(d['types'][0][0])}" if d["types"] else "нет данных"
-            parts.append(
-                f"\n🔮 <b>Секретки</b>\n"
-                f"📝 Опубликовано: <code>{d['sec_all']}</code> · за сутки <code>{d['sec_24h']}</code>\n"
-                f"🌟 Любимый тип: <b>{fav}</b>\n"
-                f"🏆 Место в топе: <b>{_ms_place(d['ranking_sec'], uid)}</b>"
-            )
         parts.append("\n<i>Подробности — кнопка ниже.</i>")
         return "\n".join(parts), kb([btn("🔍 Подробная статистика", "menu")])
 
@@ -13732,9 +7074,6 @@ async def _ms_render(uid: int, screen: str, sup: bool, pub: bool, invoker: int) 
         rows = []
         if sup:
             rows.append([btn("🛠 Поддержка", "sup")])
-        if pub:
-            rows.append([btn("🔮 Секретки", "sec")])
-            rows.append([btn("🧩 Типы секреток", "typ")])
         rows.append([btn("⬅️ К сводке", "sum")])
         return "🔍 <b>Подробная статистика</b>\n\nВыберите раздел:", kb(*rows)
 
@@ -13752,22 +7091,6 @@ async def _ms_render(uid: int, screen: str, sup: bool, pub: bool, invoker: int) 
             f"📂 Закрытые по категориям:\n{cats}"
         )
         return text, kb(back)
-
-    if screen == "sec":
-        text = (
-            f"🔮 <b>Секретки: подробно</b>\n\n"
-            f"📝 Опубликовано:\n"
-            f"   всего <code>{d['sec_all']}</code> · за сутки <code>{d['sec_24h']}</code> · за неделю <code>{d['sec_7d']}</code>\n"
-            f"🏆 Место в топе искателей: <b>{_ms_place(d['ranking_sec'], uid)}</b>"
-        )
-        return text, kb(back)
-
-    if screen == "typ":
-        total = sum(n for _, n in d["types"]) or 1
-        lines = "\n".join(
-            f"• {html.escape(t)} — <code>{n}</code> ({round(n * 100 / total)}%)" for t, n in d["types"]
-        ) or "Пока нет опубликованных секреток."
-        return f"🧩 <b>Типы секреток</b> (за всё время)\n\n{lines}", kb(back)
 
     return "Раздел не найден.", kb(back)
 
@@ -13832,74 +7155,6 @@ async def cmd_supp_top(message: Message):
 
     await message.answer(text, parse_mode="HTML")
 
-@router.message(Command("sectop"), F.chat.id == ADMIN_CHAT_ID)
-async def cmd_sec_top(message: Message):
-    if not await is_main_admin(message.from_user.id):
-        await message.answer("❌ Только главные администраторы могут просматривать общий рейтинг искателей секреток!", parse_mode="HTML")
-        return
-
-    def _query():
-        with get_db() as conn:
-            with conn.cursor() as cur:
-                cur.execute("""
-                    SELECT 
-                        sp.user_id,
-                        COUNT(sp.id) as total_cnt
-                    FROM secret_posts sp
-                    GROUP BY sp.user_id
-                    ORDER BY total_cnt DESC
-                """)
-                rows = cur.fetchall()
-
-                full_data = []
-                for uid, t_cnt in rows:
-                    cur.execute("""
-                        SELECT secret_type, COUNT(*) as scnt 
-                        FROM secret_posts 
-                        WHERE user_id = %s AND secret_type IS NOT NULL
-                        GROUP BY secret_type 
-                        ORDER BY scnt DESC LIMIT 1
-                    """, (uid,))
-                    fav_row = cur.fetchone()
-                    fav_str = f"{fav_row[0]} ({fav_row[1]} шт.)" if fav_row else "—"
-                    full_data.append((uid, t_cnt, fav_str))
-
-                return full_data
-
-    try:
-        top_list = await asyncio.to_thread(_query)
-        # убираем тех, кто и не в группе админов, и уже не публикатор
-        kept = []
-        for row in top_list:
-            if await in_admin_chat(row[0]) or await is_secret_publisher(row[0]):
-                kept.append(row)
-        top_list = kept
-    except Exception as e:
-        await message.answer(f"❌ Ошибка получения топа секреток: {e}")
-        return
-
-    if not top_list:
-        await message.answer("📭 В базе пока нет опубликованных секреток.", parse_mode="HTML")
-        return
-
-    medials = ["🥇", "🥈", "🥉"]
-    text = "🔮 <b>Общий рейтинг искателей секреток (за всё время):</b>\n\n"
-
-    for idx, (uid, total_cnt, fav_type) in enumerate(top_list, 1):
-        medal = medials[idx - 1] if idx <= 3 else f"<b>{idx}.</b>"
-        try:
-            chat_info = await bot.get_chat(uid)
-            name = chat_info.full_name
-        except Exception:
-            name = f"ID: {uid}"
-
-        text += (
-            f"{medal} <b>{html.escape(name)}</b> (<code>{uid}</code>)\n"
-            f"   📝 Всего постов: <code>{total_cnt}</code>\n"
-            f"   🌟 Любимый тип: <i>{html.escape(fav_type)}</i>\n\n"
-        )
-
-    await message.answer(text, parse_mode="HTML")
 
 @router.message(Command("note"), F.chat.id == ADMIN_CHAT_ID)
 async def cmd_admin_note(message: Message):
@@ -14370,36 +7625,6 @@ async def handle_admin_group_messages(message: Message):
                 except Exception as e:
                     await message.answer(f"❌ Ошибка отправки: {e}")
 
-# ----------------------------------------------------------------------
-# ФОНОВЫЕ ВОРКЕРЫ: НАПОМИНАНИЯ, СЕКРЕТКИ И АВТОЗАКРЫТИЕ
-# ----------------------------------------------------------------------
-async def secret_timer_worker():
-    logging.info("Фоновый воркер секреток запущен.")
-    while True:
-        try:
-            timer_sec = await get_setting("timer_seconds", "510")
-            dur = int(timer_sec) if timer_sec.isdigit() else 510
-
-            def _get_expired_posts():
-                with get_db() as conn:
-                    with conn.cursor() as cur:
-                        cur.execute("""
-                            SELECT id, channel_id, message_id, secret_type
-                            FROM secret_posts
-                            WHERE is_expired = FALSE
-                              AND message_id != 0
-                              AND created_at <= CURRENT_TIMESTAMP - (%s * INTERVAL '1 second')
-                        """, (dur,))
-                        return cur.fetchall()
-
-            expired_rows = await asyncio.to_thread(_get_expired_posts)
-            for pid, ch_id, mid, stype in expired_rows:
-                await expire_secret_post(bot, pid, ch_id, mid, stype)
-
-        except Exception as err:
-            logging.error(f"Ошибка в secret_timer_worker: {err}")
-
-        await asyncio.sleep(15)
 
 _userbot_alert = {"bad": False, "last": 0.0}
 
@@ -14578,12 +7803,6 @@ async def health_watchdog_worker():
                         await alog(None, "incident", "", f"восстановлено, сбой длился {_fmt_minutes(dur)}")
                     _health.update(bad_since=None, reason="", alerted=False)
                 await set_setting("last_heartbeat", str(int(now)))
-                if PUBLISH_PAUSED and now - max(_PAUSE_REMIND["t"], PUBLISH_PAUSED_SINCE) > 6 * 3600:
-                    _PAUSE_REMIND["t"] = now
-                    await _notify_ops(
-                        f"⏸ <b>Публикации в канал остановлены уже {_fmt_minutes(now - PUBLISH_PAUSED_SINCE) if PUBLISH_PAUSED_SINCE else 'давно'}.</b>\n"
-                        "Не забыли возобновить? Админ-панель ➔ Секретки ➔ «Возобновить публикацию»."
-                    )
                 if now - _LOG_PRUNE["t"] > 3600:
                     _LOG_PRUNE["t"] = now
                     await _db_exec(f"DELETE FROM admin_log WHERE ts < CURRENT_TIMESTAMP - INTERVAL '{int(ALOG_KEEP_DAYS)} days'")
@@ -14591,91 +7810,6 @@ async def health_watchdog_worker():
             logging.error(f"Ошибка в health_watchdog_worker: {e}", exc_info=True)
         await asyncio.sleep(60)
 
-# ----------------------------------------------------------------------
-# СЛЕЖЕНИЕ ЗА ОБНОВЛЕНИЯМИ TOWER OF HELL (оповещение стаффа в теме «Секретки», в канал не пишет)
-# ----------------------------------------------------------------------
-TOH_PLACE_ID = 1962086868
-_TOH_UNIVERSE = {"id": None}
-TOH_LIVE = {"playing": None, "visits": None, "updated": "", "checked": 0.0}
-
-async def toh_fetch_info() -> dict | None:
-    """Публичный API Roblox: дата обновления игры, онлайн, посещения."""
-    try:
-        timeout = aiohttp.ClientTimeout(total=10)
-        async with aiohttp.ClientSession(timeout=timeout) as session:
-            if not _TOH_UNIVERSE["id"]:
-                async with session.get(f"https://apis.roblox.com/universes/v1/places/{TOH_PLACE_ID}/universe") as r:
-                    if r.status != 200:
-                        return None
-                    _TOH_UNIVERSE["id"] = (await r.json()).get("universeId")
-            async with session.get("https://games.roblox.com/v1/games", params={"universeIds": _TOH_UNIVERSE["id"]}) as r:
-                if r.status != 200:
-                    return None
-                data = (await r.json()).get("data") or []
-                if not data:
-                    return None
-                g = data[0]
-                return {"updated": g.get("updated") or "", "playing": g.get("playing"), "visits": g.get("visits")}
-    except Exception as e:
-        logging.info(f"Roblox API (Tower of Hell) недоступен: {e}")
-        return None
-
-def _toh_fmt_date(iso: str) -> str:
-    try:
-        d = datetime.fromisoformat(iso.replace("Z", "+00:00")).astimezone(MSK_TZ)
-        return d.strftime("%d.%m.%Y %H:%M МСК")
-    except Exception:
-        return iso
-
-async def toh_check_once() -> str:
-    """Один проход. Возвращает 'first' / 'same' / 'changed' / 'error'."""
-    info = await toh_fetch_info()
-    if not info or not info["updated"]:
-        return "error"
-    TOH_LIVE.update(playing=info["playing"], visits=info["visits"], updated=info["updated"], checked=time.time())
-    last = (await get_setting("toh_last_updated", "")) or ""
-    if not last:
-        await set_setting("toh_last_updated", info["updated"])
-        return "first"       # первое значение запоминаем, оповещения нет
-    if last == info["updated"]:
-        return "same"
-    await set_setting("toh_last_updated", info["updated"])
-    await call_staff(
-        "🛠 <b>Tower of Hell обновился!</b>\n"
-        f"Дата обновления в Roblox: <b>{_toh_fmt_date(info['updated'])}</b>.\n"
-        "Секретки могут вести себя иначе, проверьте перед публикацией."
-    )
-    await alog(None, "toh_update", "tower_of_hell", info["updated"])
-    return "changed"
-
-async def toh_watch_worker():
-    logging.info("Воркер слежения за обновлением Tower of Hell запущен.")
-    await asyncio.sleep(75)
-    while True:
-        try:
-            if (await get_setting("toh_watch", "true")) == "true":
-                await toh_check_once()
-        except Exception as err:
-            logging.error(f"Ошибка в toh_watch_worker: {err}", exc_info=True)
-        await asyncio.sleep(300)
-
-@router.message(Command("tohwatch"), F.chat.type == "private")
-async def cmd_tohwatch(message: Message):
-    """/tohwatch — статус; /tohwatch on|off — включить или выключить оповещения об обновлении игры."""
-    if not await is_main_admin(message.from_user.id):
-        return
-    parts = (message.text or "").split()
-    if len(parts) > 1 and parts[1].lower() in ("on", "off"):
-        await set_setting("toh_watch", "true" if parts[1].lower() == "on" else "false")
-        await alog(message.from_user.id, "toh_watch", "", parts[1].lower())
-    on = (await get_setting("toh_watch", "true")) == "true"
-    last = (await get_setting("toh_last_updated", "")) or ""
-    await message.answer(
-        "🛠 <b>Слежение за обновлением Tower of Hell</b>\n"
-        f"Состояние: <b>{'включено' if on else 'выключено'}</b>\n"
-        f"Последнее известное обновление игры: <b>{_toh_fmt_date(last) if last else 'ещё не определено'}</b>\n\n"
-        "Выключить/включить: <code>/tohwatch off</code> / <code>/tohwatch on</code>",
-        parse_mode="HTML")
 
 # ----------------------------------------------------------------------
 # АНАЛИТИКА КАНАЛА (через юзербота): подписчики, просмотры, лучшие часы
@@ -14795,9 +7929,7 @@ def _period_row(screen, p):
 def stats_root_kb():
     return InlineKeyboardMarkup(inline_keyboard=[
         [IB(text="📊 Поддержка", callback_data="stv:sup:d"), IB(text="👥 Хелперы", callback_data="stv:hlp:d")],
-        [IB(text="📈 Канал", callback_data="stv:chn:d"), IB(text="🧾 Посты", callback_data="stv:pst:d")],
-        [IB(text="👤 Публикаторы по людям", callback_data="stv:prs:d")],
-        [IB(text="🛠 Вручную (владелец)", callback_data="sadj_menu")],
+        [IB(text="📈 Канал", callback_data="stv:chn:d")],
         [IB(text="🔙 Назад", callback_data="back_to_adm")],
     ])
 
@@ -14857,94 +7989,6 @@ async def _hlp_text(p):
                      f"   • Средняя оценка: <code>{round(float(avg_score), 2)} / 5.0</code>")
     return head + "\n\n".join(lines)
 
-async def _pst_text(p):
-    since = _since_dt(p)
-    head = f"🧾 <b>Посты · {_ST_LABEL[p]}</b>\n\n"
-    def _query_detail():
-        with get_db() as conn:
-            with conn.cursor() as cur:
-                cur.execute("SELECT user_id, channel_id, message_id, secret_type, created_at FROM secret_posts "
-                            "WHERE created_at >= %s ORDER BY created_at DESC", (since,))
-                return cur.fetchall()
-    def _query_counts():
-        with get_db() as conn:
-            with conn.cursor() as cur:
-                w = " WHERE created_at >= %s" if since else ""
-                ps = (since,) if since else ()
-                cur.execute(f"SELECT COUNT(*) FROM secret_posts{w}", ps)
-                total = cur.fetchone()[0]
-                cur.execute(f"SELECT user_id, COUNT(*) FROM secret_posts{w} GROUP BY user_id ORDER BY 2 DESC, 1 LIMIT 30", ps)
-                return total, cur.fetchall()
-    if p == "d":
-        posts = await asyncio.to_thread(_query_detail)
-        if not posts:
-            return head + "За сутки постов не публиковалось."
-        by_user = {}
-        for u_id, ch_id, mid, stype, c_time in posts:
-            by_user.setdefault(u_id, []).append((ch_id, mid, stype, c_time))
-        names = await asyncio.gather(*[_plain_name(int(x)) for x in by_user], return_exceptions=True)
-        name_map = dict(zip(by_user.keys(), names))
-        text = head
-        for i, (u_id, plist) in enumerate(by_user.items(), 1):
-            nm = name_map.get(u_id)
-            nm = html.escape(nm if isinstance(nm, str) else "Неизвестно")
-            text += f"{i}. <a href='tg://openmessage?user_id={u_id}'>{u_id}</a> - {nm} - <b>{len(plist)} пост(ов)</b>:\n"
-            for idx, (ch_id, mid, stype, c_time) in enumerate(plist, 1):
-                time_str = c_time.astimezone(MSK_TZ).strftime("%H:%M:%S %d.%m.%Y")
-                post_url = _channel_post_link(ch_id, mid)
-                if not post_url:
-                    clean_ch = str(ch_id or "").replace("@", "")
-                    if clean_ch.startswith("https://t.me/"):
-                        post_url = f"{clean_ch}/{mid}"
-                    elif clean_ch.lstrip("-").isdigit() and mid:
-                        post_url = f"https://t.me/c/{clean_ch.lstrip('-')}/{mid}"
-                if post_url:
-                    text += f"   {idx}. {time_str} ({html.escape(stype)}) — <a href='{post_url}'>ссылка</a>\n"
-                else:
-                    text += f"   {idx}. {time_str} ({html.escape(stype)}) — <i>ссылки нет</i>\n"
-            text += "\n"
-        if len(text) > 4000:
-            text = text[:3900].rsplit("\n", 1)[0] + "\n... <i>(список сокращен)</i>"
-        return text
-    per = await counters.per_user(p)
-    total = sum(c["sec"] for c in per.values())
-    rows = sorted(((u, c["sec"]) for u, c in per.items() if c["sec"]), key=lambda x: -x[1])[:30]
-    if not rows:
-        return head + "За этот период постов не было."
-    names = await asyncio.gather(*[_plain_name(int(r[0])) for r in rows], return_exceptions=True)
-    lines = [f"{i}. {html.escape(nm if isinstance(nm, str) else 'ID')} (<code>{u}</code>) — <b>{n}</b>"
-             for i, ((u, n), nm) in enumerate(zip(rows, names), 1)]
-    return head + f"Всего постов: <b>{total}</b>\n\n" + "\n".join(lines)
-
-_PRS_COLS = ["№", "Человек", "Всего", "Секретки", "Саботёр", "Фарм", "Мутатор", "Исслед."]
-
-def _prs_table_html(rows, p) -> str:
-    """Rich-HTML таблица: кто сколько провёл по типам за период."""
-    head = f"<p><b>Публикаторы по людям · {_ST_LABEL[p]}</b></p>"
-    if not rows:
-        return head + "<p>За этот период никто ничего не провёл.</p>"
-    th = "".join(f"<th>{c}</th>" for c in _PRS_COLS)
-    trs = []
-    for i, r in enumerate(rows, 1):
-        cells = [str(i), f"{html.escape(r['name'])} ({r['id']})", str(r["total"]),
-                 str(r["sec"]), str(r["sab"]), str(r["farm"]), str(r["mut"]), str(r["res"])]
-        trs.append("<tr>" + "".join(f"<td>{c}</td>" for c in cells) + "</tr>")
-    return head + "<table><tr>" + th + "</tr>" + "".join(trs) + "</table>"
-
-async def _prs_text(p):
-    """Запасной вариант, если rich-таблица не ушла: моноширинная таблица в обычном сообщении."""
-    rows = await _people_kind_stats(limit=30, period=p)
-    head = f"👤 <b>Публикаторы по людям · {_ST_LABEL[p]}</b>\n\n"
-    if not rows:
-        return head + "За этот период никто ничего не провёл."
-    data = [[str(i), (html.escape(r["name"])[:18] + f" ({r['id']})"), str(r["total"]),
-             str(r["sec"]), str(r["sab"]), str(r["farm"]), str(r["mut"]), str(r["res"])]
-            for i, r in enumerate(rows, 1)]
-    widths = [max(len(_PRS_COLS[j]), *(len(line[j]) for line in data)) for j in range(len(_PRS_COLS))]
-    def fmt(line):
-        return "  ".join(str(c).ljust(widths[j]) if j == 1 else str(c).rjust(widths[j]) for j, c in enumerate(line))
-    table = [fmt(_PRS_COLS), "  ".join("-" * w for w in widths)] + [fmt(line) for line in data]
-    return head + "<pre>" + "\n".join(table) + "</pre>"
 
 async def _stat_view(screen, p, force=False):
     if screen == "sup":
@@ -14953,10 +7997,8 @@ async def _stat_view(screen, p, force=False):
         text = await _hlp_text(p)
     elif screen == "chn":
         text = _chan_text(await channel_analytics(force=force), p)
-    elif screen == "pst":
-        text = await _pst_text(p)
     else:
-        text = await _prs_text(p)
+        text = await _sup_text(p)
     rows = [_period_row(screen, p)]
     if screen == "chn":
         rows.append([IB(text="🔄 Обновить", callback_data=f"stv_r:chn:{p}")])
@@ -14985,28 +8027,13 @@ async def callback_stats(call: CallbackQuery):
         await call.message.answer(text, reply_markup=stats_root_kb(), parse_mode="HTML")   # из rich-сообщения редактировать нельзя
     await call.answer()
 
-@router.callback_query(F.data.regexp(r"^stv(_r)?:(sup|hlp|chn|pst|prs):(d|w|a)$"))
+@router.callback_query(F.data.regexp(r"^stv(_r)?:(sup|hlp|chn):(d|w|a)$"))
 async def stv_view(call: CallbackQuery):
     if not await is_main_admin(call.from_user.id):
         await call.answer("❌ Нет доступа", show_alert=True)
         return
     parts = call.data.split(":")
     screen, p = parts[1], parts[2]
-    if screen == "prs":
-        rows = await _people_kind_stats(limit=30, period=p)
-        kb = InlineKeyboardMarkup(inline_keyboard=[_period_row("prs", p),
-                                                   [IB(text="🔙 К статистике", callback_data="adm_stats")]])
-        res = await _send_rich_raw(call.message.chat.id, {"html": _prs_table_html(rows, p)},
-                                   reply_markup=kb.model_dump(exclude_none=True))
-        if res.startswith("ok"):
-            await call.answer()
-            try:
-                await call.message.delete()   # старый экран убираем, таблица приходит новым сообщением
-            except Exception:
-                pass
-            return
-        logging.warning(f"Rich-таблица публикаторов не ушла: {res}")
-        # запасной вариант — обычный текст в этом же экране
     await _stv_show(call, screen, p, force=parts[0] == "stv_r")
 
 # старые кнопки из прошлых сообщений ведут в новые экраны
@@ -15017,12 +8044,6 @@ async def callback_admin_list_stats(call: CallbackQuery):
         return
     await _stv_show(call, "hlp", "d")
 
-@router.callback_query(F.data == "sec_stats")
-async def sec_stats(call: CallbackQuery):
-    if not await is_main_admin(call.from_user.id):
-        await call.answer("❌ Нет доступа", show_alert=True)
-        return
-    await _stv_show(call, "pst", "d")
 
 @router.callback_query(F.data.in_({"adm_chan_stats", "adm_chan_stats_refresh"}))
 async def adm_chan_stats(call: CallbackQuery):
@@ -15038,7 +8059,7 @@ async def adm_access_screen(call: CallbackQuery):
         await call.answer("❌ Нет доступа", show_alert=True)
         return
     await call.message.edit_text(
-        "👥 <b>Доступ</b>\n\nКто публикует секретки, кому видны предссылки, наборы, наблюдатели и отгулы норматива, главные админы и чёрный список.",
+        "👥 <b>Доступ</b>\n\nНаборы, наблюдатели, главные админы и чёрный список.",
         reply_markup=access_kb(), parse_mode="HTML")
     await call.answer()
 
@@ -15048,7 +8069,7 @@ async def adm_pay_screen(call: CallbackQuery):
         await call.answer("❌ Нет доступа", show_alert=True)
         return
     await call.message.edit_text(
-        "💎 <b>Платное и рефералка</b>\n\nПлатные услуги за Stars и реферальная программа.",
+        "💎 <b>Платные услуги</b>\n\nУслуги за Stars, тарифы и промокоды.",
         reply_markup=pay_kb(), parse_mode="HTML")
     await call.answer()
 
@@ -15057,7 +8078,7 @@ async def adm_pay_screen(call: CallbackQuery):
 # ----------------------------------------------------------------------
 EVENTS = {
     "winter": {"title": "Зима", "icon": "❄️",
-               "line": "❄️ <b>Зима в Tower of Secrets!</b> Ищите праздничные акции в «Платных услугах»."},
+               "line": "❄️ <b>Зима в Brookhaven!</b> Ищите праздничные акции в «Платных услугах»."},
 }
 _EVENT_CACHE = {"t": 0.0, "name": ""}
 
@@ -15086,22 +8107,6 @@ async def _event_line() -> str:
     ev = await current_event()
     return ("\n\n" + EVENTS[ev]["line"]) if ev else ""
 
-_RICH_TESTS = [
-    ("markdown: заголовки, список, цитата",
-     {"markdown": "# Заголовок 1\n\n## Заголовок 2\n\nОбычный текст, **жирный**, *курсив*, ~~зачёркнутый~~.\n\n- пункт один\n- пункт два\n\n1. первый\n2. второй\n\n> Цитата"}),
-    ("markdown: таблица",
-     {"markdown": "| Тип | Награда |\n|---|---|\n| Тропы | нимб |\n| Сейф | монеты |"}),
-    ("html: сворачиваемый блок и разделитель",
-     {"html": "<h2>Блок HTML</h2><p>Текст перед разделителем</p><hr><details><summary>Нажми, чтобы раскрыть</summary><p>Скрытый текст</p></details>"}),
-    ("html: <br>, подчёркнутый, зачёркнутый, спойлер",
-     {"html": "<p>Строка 1<br>Строка 2 <u>подчёркнутый</u> <s>зачёркнутый</s> <tg-spoiler>спойлер</tg-spoiler></p>"}),
-    ("html: таблица",
-     {"html": "<table><tr><th>Тип</th><th>Награда</th></tr><tr><td>Тропы</td><td>нимб</td></tr></table>"}),
-    ("html: цитата и ссылка",
-     {"html": "<blockquote><p>Цитата</p></blockquote><p><a href=\"https://t.me/\">ссылка</a></p>"}),
-    ("html: кастомный эмодзи (как в наших шаблонах)",
-     {"html": "<p>Проверка эмодзи: <tg-emoji emoji-id=\"5346300789558101141\">✅</tg-emoji> и обычный ✅</p>"}),
-]
 
 async def _send_rich_raw(chat_id, rich_message: dict, reply_markup: dict = None) -> str:
     """Сырой вызов Bot API sendRichMessage (не зависит от версии aiogram). Возвращает 'ok …' или текст ошибки."""
@@ -15137,15 +8142,12 @@ async def _on_widget_query(wq: dict):
     qid, data = wq.get("id"), wq.get("data")
     if not qid:
         return
-    if _WP is not None and await _WP.handle_query(wq):
-        return
     who = (wq.get("from") or {}).get("first_name", "")
     answer = f"pong, {who}, {datetime.now(MSK_TZ).strftime('%H:%M:%S')} МСК" if data == "ping" else "неизвестный запрос"
     ok, res = await _bot_api_raw("answerWidgetQuery", {"widget_query_id": qid, "data": answer[:200]})
     if not ok:
         logging.warning(f"answerWidgetQuery: {res}")
 
-_WP = None   # widget_panel, если подключён
 
 class WidgetQueryMiddleware(BaseMiddleware):
     """aiogram 3.31 знает Bot API только до 10.3 и пропускает update widget_query. Перехватываем его до диспетчера."""
@@ -15159,698 +8161,20 @@ class WidgetQueryMiddleware(BaseMiddleware):
 
 dp.update.outer_middleware(WidgetQueryMiddleware())
 
-async def _ub_rich_send(peer, kind: str, text: str):
-    """Отправка «богатого» сообщения юзерботом (Telethon 1.44+). kind: 'html' или 'markdown'."""
-    import inspect
-    import random as _rnd
-    from telethon.tl import types as tt, functions as tf
-    cls = getattr(tt, "InputRichMessageHTML" if kind == "html" else "InputRichMessageMarkdown", None)
-    if cls is None:
-        raise RuntimeError("в установленном Telethon нет типов богатых сообщений (нужна 1.44+)")
-    params = [pn for pn in inspect.signature(tf.messages.SendMessageRequest.__init__).parameters if "rich" in pn.lower()]
-    if not params:
-        raise RuntimeError("у SendMessageRequest нет параметра для богатых сообщений")
-    first = next((pn for pn, pp in inspect.signature(cls.__init__).parameters.items()
-                  if pn != "self" and pp.default is inspect._empty), kind)
-    req = tf.messages.SendMessageRequest(peer=peer, message="", random_id=_rnd.getrandbits(63),
-                                         **{params[0]: cls(**{first: text})})
-    return await asyncio.wait_for(userbot(req), 30)
-
-async def _richtest_photo(message: Message, args: list):
-    """/richtest photo имя [chat] — богатое сообщение с фото из базы (/photo имя). Показывает точную ошибку, если не вышло."""
-    if not userbot:
-        await message.answer("Юзербот не подключён.")
-        return
-    if not args:
-        await message.answer("Формат: <code>/richtest photo имя [chat_id]</code>. Имена: <code>/photos</code>.", parse_mode="HTML")
-        return
-    name = args[0]
-    target = args[1] if len(args) > 1 else (TEST_CHANNEL_ID or "me")
-    if isinstance(target, str) and target.lstrip("-").isdigit():
-        target = int(target)
-    try:
-        if not userbot.is_connected():
-            await asyncio.wait_for(userbot.connect(), 20)
-        res = await _ub_send_rich_text("[Проба фото]", target, html_to_rich(f"# Проба фото\nТекст до картинки\n[фото:{name}|Подпись]\nТекст после"))
-        await message.answer(f"{ICON_CHECK} Отправлено, сообщение №{res.id}. Проверьте, что фото на месте.")
-    except Exception as ex:
-        await message.answer(f"{ICON_CROSS} Не вышло: <code>{html.escape(repr(ex)[:700])}</code>\nПришлите этот текст и ответ <code>/richuser</code>.", parse_mode="HTML")
-
-_SAB_ITEM_DEFAULT = "🔹 <b>Сервер #[Номер_Сервера]:</b>\n• Искатель: [Искатель]\n• Ник в Roblox: [Ник_Роблокс]\n• Метод: [Метод]\n• В друзья: [Друзья]\n• Ссылка: [Ссылка]\n"
-
-async def _richtest_templates(message: Message, args: list):
-    """/richtest tpl [chat] — присылает все текстовые шаблоны постов так, как они выглядели бы в богатом формате."""
-    if not userbot:
-        await message.answer("Юзербот не подключён.")
-        return
-    target = args[0] if args else (TEST_CHANNEL_ID or "me")
-    if isinstance(target, str) and target.lstrip("-").isdigit():
-        target = int(target)
-    join_br = await _rich_join_br()
-    sab_item = (await _get_setting_raw("template_saboteur_item", _SAB_ITEM_DEFAULT)) or _SAB_ITEM_DEFAULT
-    sab_active = (await _get_setting_raw("template_saboteur_active", "🕵️ <b>Поиск саботера</b>\n\n[Список_Серверов]")) or "[Список_Серверов]"
-    items = [
-        ("Саботёр: пост", sab_active.replace("[Список_Серверов]", sab_item)),
-        ("Саботёр: закрыт", await _get_setting_raw("template_saboteur_closed", "🕵️ <b>Поиск саботеров завершен!</b>")),
-        ("Фарм: пост", await _get_setting_raw("template_farm_live_active", DEFAULT_FARM_LIVE_ACTIVE)),
-        ("Фарм: блок сервера", await _get_setting_raw("template_farm_live_item", DEFAULT_FARM_LIVE_ITEM)),
-        ("Фарм: блок сервера (с эффектом)", await _get_setting_raw("template_farm_live_item_fx", DEFAULT_FARM_LIVE_ITEM_FX)),
-        ("Фарм: закрыт", await _get_setting_raw("template_farm_live_closed", DEFAULT_FARM_LIVE_CLOSED)),
-        ("Мутатор: пост", await _get_setting_raw("template_mutator_active", DEFAULT_MUTATOR_ACTIVE)),
-        ("Мутатор: истёк", await _get_setting_raw("template_mutator_expired", DEFAULT_MUTATOR_EXPIRED)),
-        ("Исследователь: пост", await _get_setting_raw("template_researcher_active", DEFAULT_RESEARCHER_ACTIVE)),
-        ("Исследователь: закрыт", await _get_setting_raw("template_researcher_expired", DEFAULT_RESEARCHER_EXPIRED)),
-    ]
-    try:
-        if not userbot.is_connected():
-            await asyncio.wait_for(userbot.connect(), 20)
-        await asyncio.wait_for(userbot.get_input_entity(target), 20)
-    except Exception as ex:
-        await message.answer(f"Не удалось найти чат <code>{html.escape(str(target))}</code>: <code>{html.escape(repr(ex)[:300])}</code>", parse_mode="HTML")
-        return
-    report = [f"Шаблоны в богатом формате, цель: <code>{html.escape(str(target))}</code>, перенос строк: {'br' if join_br else 'абзацы'}\n"]
-    for title, tmpl in items:
-        if not (tmpl or "").strip():
-            report.append(f"• {html.escape(title)}: <code>пустой шаблон, пропущен</code>")
-            continue
-        try:
-            await _ub_send_rich_text(f"[Проба шаблона: {title}]", target, html_to_rich(tmpl, join_br))
-            res = "ok"
-        except Exception as ex:
-            res = f"ОШИБКА {repr(ex)[:300]}"
-        report.append(f"• {html.escape(title)}: <code>{html.escape(res)}</code>")
-        await asyncio.sleep(0.7)
-    report.append("\nСекретки с фото (шаблоны «активного», «фарм-секретки» и «истекшего» поста) остаются обычными: у фото подпись богатой быть не может.")
-    await message.answer("\n".join(report), parse_mode="HTML")
-
-_RICH_HELP = (
-    "<b>Как писать шаблон для богатого формата</b> (в обычном редакторе шаблонов, в начале строки):\n"
-    "<code># Заголовок</code>, <code>## Подзаголовок</code>\n"
-    "<code>- пункт</code> маркированный список, <code>1. пункт</code> нумерованный\n"
-    "<code>| Тип | Награда |</code> строки таблицы; вторая строка <code>|---|---|</code> делает первую заголовком\n"
-    "<code>---</code> разделитель\n"
-    "<code>&gt; текст</code> цитата (обычная цитата Telegram тоже работает)\n"
-    "<code>+++ Название</code> … <code>+++</code> сворачиваемый блок\n"
-    "<code>[фото:имя]</code> сохранённая картинка (<code>/photo</code>), <code>[фото]</code> место для фото поста\n"
-    "Можно просто отправить боту сообщение, набранное в редакторе с расширенным форматированием: он сам превратит блоки в такой шаблон, "
-    "а фото из него поставит на место. У мутатора и исследователя на место любого фото встанет их картинка из репозитория, "
-    "у секреток фото публикатора.\n"
-    "Жирный, курсив, ссылки, кастомные эмодзи пишите как обычно.\n"
-    "Пока богатый формат выключен (или при сбое), такие строки в посте будут видны как есть, с символами # и -."
-)
-
-_PHOTO_NAME_RE = re.compile(r"[A-Za-z0-9_-]{1,64}")
-
-# ----------------------------------------------------------------------
-# РАЗДЕЛ АДМИН-ПАНЕЛИ «🧪 ТЕСТ»: тест-пост со своими шаблонами и все тест-функции бота в одном месте
-# ----------------------------------------------------------------------
-TEST_POST_TTL = 120   # через столько секунд тест-пост меняется на «истекший» шаблон
-DEFAULT_TEST_ACTIVE = (
-    "🧪 <b>Тестовый пост</b>\n\n"
-    "Время: [Время] МСК\n"
-    "Формат: [Режим]\n\n"
-    "Через [Таймер] сек. пост сменится на «истекший» шаблон."
-)
-DEFAULT_TEST_EXPIRED = "🧪 <b>Тестовый пост</b>\n\nВремя вышло!"
-_TEST_FMT_LABEL = {"rich": "Богатый", "classic": "Обычный", "flag": "Как на боевых постах"}
-
-async def _test_fmt() -> str:
-    v = await _get_setting_raw("test_post_fmt", "rich")
-    return v if v in _TEST_FMT_LABEL else "rich"
-
-async def _test_rich_wanted() -> bool:
-    fmt = await _test_fmt()
-    return fmt == "rich" or (fmt == "flag" and (await _get_setting_raw("rich_posts", "0")) == "1")
-
-def _test_fill(tmpl: str, rich: bool) -> str:
-    return (tmpl.replace("[Время]", datetime.now(MSK_TZ).strftime("%H:%M:%S"))
-                .replace("[Режим]", "богатый" if rich else "обычный")
-                .replace("[Таймер]", str(TEST_POST_TTL)))
-
-async def _test_last() -> dict:
-    try:
-        return json.loads(await _get_setting_raw("test_post_last", "") or "{}") or {}
-    except Exception:
-        return {}
-
-async def publish_test_post():
-    """Публикует тест-пост в тест-канал (всегда, независимо от тест-режима). Возвращает (успех, текст для админа)."""
-    ch = TEST_CHANNEL_ID
-    if not ch:
-        return False, "Сначала задайте канал тест-режима (кнопка «📡 Канал тест-режима», только владелец)."
-    rich_wanted = await _test_rich_wanted()
-    tmpl = (await _get_setting_raw("test_tmpl_active", DEFAULT_TEST_ACTIVE)) or DEFAULT_TEST_ACTIVE
-    text = _test_fill(tmpl, rich_wanted)
-    try:
-        if userbot:
-            if not userbot.is_connected():
-                await asyncio.wait_for(userbot.connect(), 20)
-            parsed, ents = await parse_telethon_custom_emojis(userbot, text)
-            sent = await _ub_send_text("[Тест]", _channel_peer(ch), parsed, ents,
-                                       rich_src=text if rich_wanted else None, force_rich=rich_wanted, slot=MUTATOR_PHOTO)
-            mid, used_rich = sent.id, bool(getattr(sent, "rich", False))
-        else:
-            sent = await bot.send_message(chat_id=ch, text=strip_nt(text), parse_mode="HTML",
-                                          link_preview_options=LinkPreviewOptions(is_disabled=True))
-            mid, used_rich = sent.message_id, False
-    except Exception as ex:
-        logging.error(f"Тест-пост не опубликован: {ex!r}")
-        return False, f"Не вышло: {type(ex).__name__}: {str(ex)[:300]}"
-    await set_setting("test_post_last", json.dumps({"ch": str(ch), "id": mid, "rich": used_rich, "expired": False, "t": time.time()}))
-    spawn(_test_expire_timer(mid))
-    link = _channel_post_link(ch, mid)
-    how = "богатым сообщением" if used_rich else ("обычным (богатый не сработал, см. уведомление)" if rich_wanted else "обычным")
-    return True, f"Опубликован {how}, №{mid}. Через {TEST_POST_TTL} сек. он сменится на «истекший» шаблон." + (f"\n{link}" if link else "")
-
-async def _test_expire_timer(mid: int):
-    await asyncio.sleep(TEST_POST_TTL)
-    last = await _test_last()
-    if last.get("id") == mid and not last.get("expired"):
-        ok, msg = await expire_test_post()
-        if not ok:
-            await _notify_owner(f"⚠️ Тест-пост №{mid} не удалось сменить на «истекший»: {html.escape(msg)}")
-
-async def expire_test_post():
-    """Меняет последний тест-пост на «истекший» шаблон. Возвращает (успех, текст)."""
-    d = await _test_last()
-    if not d or d.get("expired") or not d.get("id"):
-        return False, "Нет активного тест-поста."
-    d["expired"] = True
-    await set_setting("test_post_last", json.dumps(d))
-    tmpl = (await _get_setting_raw("test_tmpl_expired", DEFAULT_TEST_EXPIRED)) or DEFAULT_TEST_EXPIRED
-    use_rich = bool(d.get("rich"))
-    text = _test_fill(tmpl, use_rich)
-    try:
-        if userbot:
-            if not userbot.is_connected():
-                await asyncio.wait_for(userbot.connect(), 20)
-            parsed, ents = await parse_telethon_custom_emojis(userbot, text)
-            await _ub_edit_text("[Тест, истёк]", _channel_peer(d["ch"]), d["id"], parsed, ents,
-                                rich_src=text if use_rich else None, force_rich=use_rich, slot=MUTATOR_PHOTO)
-        else:
-            await bot.edit_message_text(chat_id=d["ch"], message_id=d["id"], text=strip_nt(text), parse_mode="HTML",
-                                        link_preview_options=LinkPreviewOptions(is_disabled=True))
-    except MessageNotModifiedError:
-        pass
-    except Exception as ex:
-        return False, f"{type(ex).__name__}: {str(ex)[:300]}"
-    return True, "Тест-пост сменён на «истекший» шаблон."
-
-def _as_cmd(call: CallbackQuery, text: str) -> Message:
-    """Копия сообщения от имени нажавшего: чтобы кнопки раздела вызывали те же обработчики, что и команды."""
-    return call.message.model_copy(update={"text": text, "from_user": call.from_user})
-
-async def _test_menu():
-    fmt = await _test_fmt()
-    rich_prod = (await _get_setting_raw("rich_posts", "0")) == "1"
-    last = await _test_last()
-    link = _channel_post_link(TEST_CHANNEL_ID, last.get("id")) if last.get("id") and str(last.get("ch")) == str(TEST_CHANNEL_ID) else ""
-    last_s = ""
-    if last.get("id"):
-        last_s = f"\nПоследний тест-пост: №{last['id']}" + (" (истёк)" if last.get("expired") else " (идёт)") + (f"\n{link}" if link else "")
-    text = (
-        "🧪 <b>Тест</b>\n\n"
-        f"Канал: <code>{html.escape(TEST_CHANNEL_ID or 'не задан')}</code>\n"
-        f"Тест-режим: <b>{'ВКЛЮЧЁН' if TEST_MODE_ON else 'выключен'}</b>\n"
-        f"Формат тест-поста: <b>{_TEST_FMT_LABEL[fmt]}</b>\n"
-        f"Богатый формат боевых постов: <b>{'включён' if rich_prod else 'выключен'}</b>"
-        + last_s +
-        "\n\nТест-пост всегда уходит в тест-канал. В шаблонах работают теги <code>[Время]</code>, <code>[Режим]</code>, <code>[Таймер]</code> "
-        "и строки <code># заголовок</code>, <code>- список</code>, <code>| таблица |</code>, <code>---</code>, <code>[фото:имя]</code>, <code>[фото]</code> "
-        "(на место [фото] встаёт картинка мутатора). Справка по форматированию: /rich"
-    )
-    kb = InlineKeyboardMarkup(inline_keyboard=[
-        [IB(text="🚀 Опубликовать тест-пост", callback_data="test_post_pub"),
-         IB(text="⏭ Сменить на истекший", callback_data="test_post_exp")],
-        [IB(text="📝 Тест-шаблон", callback_data="test_tmpl_act"),
-         IB(text="⌛ Истекший тест-шаблон", callback_data="test_tmpl_exp")],
-        [IB(text="👁 Показать шаблоны", callback_data="test_tmpl_view"),
-         IB(text=f"🔀 Формат: {_TEST_FMT_LABEL[fmt]}", callback_data="test_fmt_cycle")],
-        [IB(text=f"{'🟢' if rich_prod else '🔴'} Богатый формат боевых постов", callback_data="test_rich_toggle")],
-        [IB(text=f"🧪 Тест-режим: {'ВКЛЮЧЁН' if TEST_MODE_ON else 'Выкл'}", callback_data="toggle_testmode"),
-         IB(text="📡 Канал тест-режима", callback_data="set_test_channel")],
-        [IB(text="🩺 Самопроверка", callback_data="test_selfcheck"),
-         IB(text="📊 Сводка теста", callback_data="test_summary")],
-        [IB(text="🔔 Тест предссылок (1 мин)", callback_data="test_prelink"),
-         IB(text="💳 Тест оплаты", callback_data="test_pay")],
-        [IB(text="🧪 Пробы форматирования", callback_data="test_richtest"),
-         IB(text="📚 Все шаблоны в богатом виде", callback_data="test_richtpl")],
-        [IB(text="🧾 Диагностика Telethon", callback_data="test_richuser"),
-         IB(text="🖼 Сохранённые фото", callback_data="test_photos")],
-        [IB(text="🔙 Назад", callback_data="back_to_adm")],
-    ])
-    return text, kb
-
-async def _test_show(call: CallbackQuery):
-    text, kb = await _test_menu()
-    try:
-        await call.message.edit_text(text, reply_markup=kb, parse_mode="HTML", link_preview_options=LinkPreviewOptions(is_disabled=True))
-    except Exception:
-        await call.message.answer(text, reply_markup=kb, parse_mode="HTML", link_preview_options=LinkPreviewOptions(is_disabled=True))
-
-TEST_TMPL_CANCEL_KB = InlineKeyboardMarkup(inline_keyboard=[[IB(style="danger", text="❌ Отменить", callback_data="test_tmpl_cancel")]])
-
-@router.callback_query(F.data == "adm_test")
-async def adm_test_screen(call: CallbackQuery):
-    if not await is_main_admin(call.from_user.id): return
-    if OWNER_ID and call.from_user.id != OWNER_ID:
-        return await call.answer("🧪 Тест доступен только создателю бота.", show_alert=True)
-    await _test_show(call)
-    await call.answer()
-
-@router.callback_query(F.data == "test_tmpl_cancel")
-async def test_tmpl_cancel(call: CallbackQuery, state: FSMContext):
-    if not await is_main_admin(call.from_user.id): return
-    await state.clear()
-    await call.answer("Отменено")
-    await _test_show(call)
-
-@router.callback_query(F.data == "test_post_pub")
-async def test_post_pub_cb(call: CallbackQuery):
-    if not await is_main_admin(call.from_user.id): return
-    await call.answer("Публикую…")
-    ok, msg = await publish_test_post()
-    await alog(call.from_user.id, "testpost", "", "ok" if ok else "ошибка")
-    await call.message.answer(("🚀 " if ok else f"{ICON_CROSS} ") + html.escape(msg), parse_mode="HTML",
-                              link_preview_options=LinkPreviewOptions(is_disabled=True))
-    await _test_show(call)
-
-@router.callback_query(F.data == "test_post_exp")
-async def test_post_exp_cb(call: CallbackQuery):
-    if not await is_main_admin(call.from_user.id): return
-    ok, msg = await expire_test_post()
-    await call.answer(("✅ " if ok else "❌ ") + msg[:180], show_alert=True)
-    await _test_show(call)
-
-@router.callback_query(F.data == "test_fmt_cycle")
-async def test_fmt_cycle_cb(call: CallbackQuery):
-    if not await is_main_admin(call.from_user.id): return
-    order = ["rich", "classic", "flag"]
-    cur = await _test_fmt()
-    new = order[(order.index(cur) + 1) % 3]
-    await set_setting("test_post_fmt", new)
-    await call.answer(f"Формат тест-поста: {_TEST_FMT_LABEL[new]}")
-    await _test_show(call)
-
-@router.callback_query(F.data == "test_rich_toggle")
-async def test_rich_toggle_cb(call: CallbackQuery):
-    if not _is_owner(call.from_user.id):
-        await call.answer("❌ Богатый формат боевых постов включает только создатель бота.", show_alert=True)
-        return
-    on = (await _get_setting_raw("rich_posts", "0")) == "1"
-    if not on and not (_rich_req_params()["send"] and _rich_req_params()["cls"]):
-        await call.answer("❌ Установленный Telethon не умеет богатые сообщения (нужна 1.44+).", show_alert=True)
-        return
-    await set_setting("rich_posts", "0" if on else "1")
-    await alog(call.from_user.id, "rich", "off" if on else "on")
-    await call.answer("Богатый формат боевых постов " + ("выключен" if on else "включён"), show_alert=True)
-    await _test_show(call)
-
-@router.callback_query(F.data.in_({"test_tmpl_act", "test_tmpl_exp"}))
-async def test_tmpl_edit_prompt(call: CallbackQuery, state: FSMContext):
-    if not await is_main_admin(call.from_user.id): return
-    active = call.data == "test_tmpl_act"
-    key, dflt = ("test_tmpl_active", DEFAULT_TEST_ACTIVE) if active else ("test_tmpl_expired", DEFAULT_TEST_EXPIRED)
-    cur = (await _get_setting_raw(key, dflt)) or dflt
-    await state.set_state(SecretAdminStates.test_tmpl_active if active else SecretAdminStates.test_tmpl_expired)
-    await call.message.answer(
-        f"{ICON_PENCIL} <b>Текущий {'тест-шаблон' if active else 'истекший тест-шаблон'}:</b>\n\n{cur}\n\n"
-        "Отправьте новый текст: обычное сообщение или сообщение с расширенным форматированием. "
-        "Теги: <code>[Время]</code>, <code>[Режим]</code>, <code>[Таймер]</code>. "
-        "Фото: добавьте картинку в сообщение (на её место встанет картинка мутатора) или пишите <code>[фото:имя]</code>.",
-        parse_mode="HTML", reply_markup=TEST_TMPL_CANCEL_KB
-    )
-    await call.answer()
-
-@router.message(SecretAdminStates.test_tmpl_active)
-async def test_tmpl_active_proc(message: Message, state: FSMContext):
-    if not await is_main_admin(message.from_user.id): return
-    saved = extract_text_with_custom_emojis(message)
-    if not saved.strip():
-        await message.answer(f"{ICON_CROSS} Не нашёл текста. Отправьте шаблон ещё раз или нажмите «Отменить».", parse_mode="HTML", reply_markup=TEST_TMPL_CANCEL_KB)
-        return
-    await set_setting("test_tmpl_active", saved)
-    await state.clear()
-    await alog(message.from_user.id, "testtmpl", "active")
-    await message.answer(f"{ICON_CHECK} Тест-шаблон сохранён! Опубликуйте тест-пост в разделе «🧪 Тест».", parse_mode="HTML",
-                         reply_markup=InlineKeyboardMarkup(inline_keyboard=[[IB(text="🧪 К тесту", callback_data="adm_test")]]))
-
-@router.message(SecretAdminStates.test_tmpl_expired)
-async def test_tmpl_expired_proc(message: Message, state: FSMContext):
-    if not await is_main_admin(message.from_user.id): return
-    saved = extract_text_with_custom_emojis(message)
-    if not saved.strip():
-        await message.answer(f"{ICON_CROSS} Не нашёл текста. Отправьте шаблон ещё раз или нажмите «Отменить».", parse_mode="HTML", reply_markup=TEST_TMPL_CANCEL_KB)
-        return
-    await set_setting("test_tmpl_expired", saved)
-    await state.clear()
-    await alog(message.from_user.id, "testtmpl", "expired")
-    await message.answer(f"{ICON_CHECK} Истекший тест-шаблон сохранён!", parse_mode="HTML",
-                         reply_markup=InlineKeyboardMarkup(inline_keyboard=[[IB(text="🧪 К тесту", callback_data="adm_test")]]))
-
-@router.callback_query(F.data == "test_tmpl_view")
-async def test_tmpl_view_cb(call: CallbackQuery):
-    if not await is_main_admin(call.from_user.id): return
-    a = (await _get_setting_raw("test_tmpl_active", DEFAULT_TEST_ACTIVE)) or DEFAULT_TEST_ACTIVE
-    e = (await _get_setting_raw("test_tmpl_expired", DEFAULT_TEST_EXPIRED)) or DEFAULT_TEST_EXPIRED
-    for title, body in (("Тест-шаблон", a), ("Истекший тест-шаблон", e)):
-        try:
-            await call.message.answer(f"<b>{title}</b> (как хранится):\n\n{strip_nt(body)}", parse_mode="HTML")
-        except Exception:
-            await call.message.answer(f"{title} (как хранится, без разметки):\n\n{strip_nt(body)}")
-    await call.answer()
-
-@router.callback_query(F.data == "test_selfcheck")
-async def test_selfcheck_cb(call: CallbackQuery):
-    if not await is_main_admin(call.from_user.id): return
-    await call.answer("Проверяю…")
-    try:
-        report = await run_selfcheck()
-    except Exception as e:
-        report = f"🧪 Самопроверка не удалась: {html.escape(str(e))[:300]}"
-    await call.message.answer(report, parse_mode="HTML")
-
-@router.callback_query(F.data == "test_summary")
-async def test_summary_cb(call: CallbackQuery):
-    if not await is_main_admin(call.from_user.id): return
-    if not TEST_CHANNEL_ID:
-        await call.answer("❌ Канал тест-режима не задан.", show_alert=True)
-        return
-    started = TEST_STARTED_AT or (datetime.now(timezone.utc) - timedelta(hours=1))
-    await call.answer()
-    await call.message.answer(await build_test_summary(started), parse_mode="HTML")
-
-@router.callback_query(F.data == "test_prelink")
-async def test_prelink_cb(call: CallbackQuery):
-    if not _is_owner(call.from_user.id):
-        await call.answer("❌ Тест предссылок доступен только создателю бота.", show_alert=True)
-        return
-    expires = datetime.now(timezone.utc) + timedelta(minutes=1)
-    def _add():
-        with get_db() as conn:
-            with conn.cursor() as cur:
-                cur.execute(
-                    "INSERT INTO prelink_users (user_id, expires_at, is_test) VALUES (%s, %s, TRUE) "
-                    "ON CONFLICT (user_id) DO UPDATE SET expires_at = EXCLUDED.expires_at, is_test = TRUE",
-                    (call.from_user.id, expires))
-    await asyncio.to_thread(_add)
-    await alog(call.from_user.id, "testprelink", "", "1 мин")
-    await call.answer("Вам выданы предссылки на 1 минуту, потом придёт уведомление об окончании.", show_alert=True)
-    try:
-        await bot.send_message(call.from_user.id,
-            "🔔 <b>Тест предссылок.</b> Доступ действует 1 минуту, потом придёт уведомление об окончании.", parse_mode="HTML")
-    except Exception:
-        pass
-
-@router.callback_query(F.data == "test_pay")
-async def test_pay_cb(call: CallbackQuery):
-    if not _is_owner(call.from_user.id):
-        await call.answer("❌ Тест оплаты доступен только создателю бота.", show_alert=True)
-        return
-    await call.answer()
-    await call.message.answer(await _testpay_list_text(), parse_mode="HTML")
-
-@router.callback_query(F.data == "test_richtest")
-async def test_richtest_cb(call: CallbackQuery):
-    if not _is_owner(call.from_user.id):
-        await call.answer("❌ Только для создателя бота.", show_alert=True)
-        return
-    await call.answer("Отправляю пробы…")
-    await cmd_richtest(_as_cmd(call, "/richtest"))
-
-@router.callback_query(F.data == "test_richtpl")
-async def test_richtpl_cb(call: CallbackQuery):
-    if not _is_owner(call.from_user.id):
-        await call.answer("❌ Только для создателя бота.", show_alert=True)
-        return
-    await call.answer("Отправляю шаблоны…")
-    await _richtest_templates(_as_cmd(call, "/richtest tpl"), [])
-
-@router.callback_query(F.data == "test_richuser")
-async def test_richuser_cb(call: CallbackQuery):
-    if not _is_owner(call.from_user.id):
-        await call.answer("❌ Только для создателя бота.", show_alert=True)
-        return
-    await call.answer("Проверяю…")
-    await cmd_richuser(_as_cmd(call, "/richuser"))
-
-@router.callback_query(F.data == "test_photos")
-async def test_photos_cb(call: CallbackQuery):
-    if not _is_owner(call.from_user.id):
-        await call.answer("❌ Только для создателя бота.", show_alert=True)
-        return
-    await call.answer()
-    await cmd_photos(_as_cmd(call, "/photos"))
-
-@router.message(F.photo, F.caption.regexp(r"^/photo(?:@\w+)?\s+\S+"), F.chat.type == "private")
-async def photo_save_by_caption(message: Message):
-    """Фото с подписью «/photo имя» запоминает картинку под этим именем."""
-    if message.from_user.id != OWNER_ID:
-        return
-    name = (message.caption or "").split()[1]
-    if not _PHOTO_NAME_RE.fullmatch(name):
-        await message.answer(f"{ICON_CROSS} Имя: латиница, цифры, _ и -, до 64 символов.")
-        return
-    await _db_exec("INSERT INTO rich_photos (name, file_id) VALUES (%s, %s) "
-                   "ON CONFLICT (name) DO UPDATE SET file_id = EXCLUDED.file_id", (name, message.photo[-1].file_id))
-    await alog(message.from_user.id, "rich", f"photo {name}")
-    await message.answer(f"{ICON_CHECK} Фото сохранено как <code>{html.escape(name)}</code>. В шаблоне: строка <code>[фото:{html.escape(name)}]</code>.", parse_mode="HTML")
-
-@router.message(Command("photo"), F.chat.type == "private")
-async def cmd_photo(message: Message):
-    """/photo имя — ответом на фото запоминает его; без ответа показывает сохранённое. Фото с подписью «/photo имя» тоже сохраняется."""
-    if message.from_user.id != OWNER_ID:
-        return
-    parts = (message.text or "").split()
-    name = parts[1] if len(parts) > 1 else ""
-    if not name or not _PHOTO_NAME_RE.fullmatch(name):
-        await message.answer("Формат: отправьте фото с подписью <code>/photo имя</code> или ответьте так на фото. "
-                             "Имя: латиница, цифры, _ и -. Показать сохранённое: <code>/photo имя</code>. Список: <code>/photos</code>.", parse_mode="HTML")
-        return
-    rp = message.reply_to_message
-    if rp and rp.photo:
-        await _db_exec("INSERT INTO rich_photos (name, file_id) VALUES (%s, %s) "
-                       "ON CONFLICT (name) DO UPDATE SET file_id = EXCLUDED.file_id", (name, rp.photo[-1].file_id))
-        await alog(message.from_user.id, "rich", f"photo {name}")
-        await message.answer(f"{ICON_CHECK} Фото сохранено как <code>{html.escape(name)}</code>. В шаблоне: строка <code>[фото:{html.escape(name)}]</code>.", parse_mode="HTML")
-        return
-    row = await _db_one("SELECT file_id FROM rich_photos WHERE name = %s", (name,))
-    if not row:
-        await message.answer(f"{ICON_CROSS} Фото <code>{html.escape(name)}</code> не найдено.", parse_mode="HTML")
-        return
-    try:
-        await message.answer_photo(row[0], caption=f"<code>[фото:{html.escape(name)}]</code>", parse_mode="HTML")
-    except Exception as ex:
-        await message.answer(f"{ICON_CROSS} Не удалось показать: <code>{html.escape(repr(ex)[:200])}</code>", parse_mode="HTML")
-
-@router.message(Command("photos"), F.chat.type == "private")
-async def cmd_photos(message: Message):
-    if message.from_user.id != OWNER_ID:
-        return
-    rows = await _db_all("SELECT name FROM rich_photos ORDER BY created_at DESC LIMIT 60")
-    if not rows:
-        await message.answer("Сохранённых фото нет. Отправьте фото с подписью <code>/photo имя</code>.", parse_mode="HTML")
-        return
-    await message.answer("Сохранённые фото (в шаблоне пишутся как <code>[фото:имя]</code>):\n" + "\n".join(f"• <code>{html.escape(r[0])}</code>" for r in rows)
-                         + "\n\nУдалить: <code>/photodel имя</code>", parse_mode="HTML")
-
-@router.message(Command("photodel"), F.chat.type == "private")
-async def cmd_photodel(message: Message):
-    if message.from_user.id != OWNER_ID:
-        return
-    parts = (message.text or "").split()
-    if len(parts) < 2:
-        await message.answer("Формат: <code>/photodel имя</code>", parse_mode="HTML")
-        return
-    await _db_exec("DELETE FROM rich_photos WHERE name = %s", (parts[1],))
-    await alog(message.from_user.id, "rich", f"photodel {parts[1]}")
-    await message.answer(f"{ICON_CHECK} Удалено: <code>{html.escape(parts[1])}</code>", parse_mode="HTML")
-
-@router.message(Command("rich"), F.chat.type == "private")
-async def cmd_rich(message: Message):
-    """/rich — статус; /rich on|off — богатый формат текстовых постов; /rich br|p — перенос строк (<br> или абзацы). Только владелец."""
-    if message.from_user.id != OWNER_ID:
-        return
-    arg = ((message.text or "").split() + [""])[1].lower()
-    note = ""
-    P = _rich_req_params()
-    supported = bool(P["send"] and P["cls"])
-    if arg == "on":
-        if not supported:
-            note = f"{ICON_CROSS} Установленный Telethon не умеет богатые сообщения (нужна версия 1.44+). Выполните <code>/richuser</code>.\n\n"
-        else:
-            await set_setting("rich_posts", "1")
-            await alog(message.from_user.id, "rich", "on")
-            note = f"{ICON_CHECK} Богатый формат <b>включён</b>.\n\n"
-    elif arg == "off":
-        await set_setting("rich_posts", "0")
-        await alog(message.from_user.id, "rich", "off")
-        note = f"{ICON_CHECK} Богатый формат <b>выключен</b>, посты уходят как раньше.\n\n"
-    elif arg in ("br", "p"):
-        await set_setting("rich_join", arg)
-        await alog(message.from_user.id, "rich", f"join={arg}")
-        note = f"{ICON_CHECK} Перенос строк: <b>{'тег br' if arg == 'br' else 'отдельные абзацы'}</b>.\n\n"
-    on = (await _get_setting_raw("rich_posts", "0")) == "1"
-    join = (await _get_setting_raw("rich_join", "p")) == "br"
-    await message.answer(
-        note
-        + f"Богатый формат постов: <b>{'включён' if on else 'выключен'}</b>\n"
-        + f"Поддержка в Telethon: <b>{'есть' if supported else 'нет'}</b>"
-        + (f" (правка постов: {'есть' if P['edit'] else 'нет'})" if supported else "") + "\n"
-        + f"Перенос строк: <b>{'тег br' if join else 'отдельные абзацы'}</b>\n\n"
-        + "Что публикуется богатым: саботёр, фарм, бейджи без фото и их закрытые версии. Секретки и бейджи с фото остаются обычными.\n\n"
-        + "Команды: <code>/rich on</code>, <code>/rich off</code>, <code>/rich br</code>, <code>/rich p</code>, "
-        + "<code>/richtest</code> (пробы), <code>/richtest tpl</code> (все шаблоны), <code>/richuser</code> (диагностика).\n\n"
-        + _RICH_HELP,
-        parse_mode="HTML",
-    )
-
-@router.message(Command("richtest"), F.chat.type == "private")
-async def cmd_richtest(message: Message):
-    """/richtest [chat_id|@канал] — проба «богатых» сообщений через юзербот (Telethon). Только владелец.
-    Без аргумента: тест-канал, а если не задан — «Избранное» юзербота. /richtest bot [chat_id] — то же через обычного бота."""
-    if message.from_user.id != OWNER_ID:
-        return
-    parts = (message.text or "").split()[1:]
-    if parts and parts[0].lower() == "tpl":
-        await _richtest_templates(message, parts[1:])
-        return
-    if parts and parts[0].lower() == "photo":
-        await _richtest_photo(message, parts[1:])
-        return
-    via_bot = bool(parts) and parts[0].lower() == "bot"
-    if via_bot:
-        parts = parts[1:]
-    if via_bot:
-        target = message.chat.id
-    else:
-        target = parts[0] if parts else (TEST_CHANNEL_ID or "me")
-    if parts and via_bot:
-        target = parts[0]
-    if isinstance(target, str) and target.lstrip("-").isdigit():
-        target = int(target)
-    report = [f"Способ: {'обычный бот' if via_bot else 'юзербот (Telethon)'}", f"Цель: <code>{html.escape(str(target))}</code>\n"]
-    peer = None
-    if not via_bot:
-        if not userbot:
-            await message.answer("Юзербот не подключён.")
-            return
-        try:
-            if not userbot.is_connected():
-                await asyncio.wait_for(userbot.connect(), 20)
-            peer = await asyncio.wait_for(userbot.get_input_entity(target), 20)
-        except Exception as ex:
-            await message.answer(f"Не удалось найти чат <code>{html.escape(str(target))}</code>: <code>{html.escape(repr(ex)[:300])}</code>", parse_mode="HTML")
-            return
-    for title, payload in _RICH_TESTS:
-        if via_bot:
-            res = await _send_rich_raw(target, payload)
-        else:
-            kind, text = next(iter(payload.items()))
-            try:
-                await _ub_rich_send(peer, kind, text)
-                res = "ok"
-            except Exception as ex:
-                res = f"ОШИБКА {repr(ex)[:300]}"
-        report.append(f"• {html.escape(title)}: <code>{html.escape(res)}</code>")
-        await asyncio.sleep(0.7)
-    await message.answer("\n".join(report), parse_mode="HTML")
-
-_RICH_USER_HTML = ('<h2>Проба юзербота</h2><p>Эмодзи: <tg-emoji emoji-id="5346300789558101141">✅</tg-emoji> '
-                   'и <b>жирный</b>, <i>курсив</i></p><ul><li>пункт один</li><li>пункт два</li></ul>')
-
-@router.message(Command("richuser"), F.chat.type == "private")
-async def cmd_richuser(message: Message):
-    """/richuser [chat_id|@канал] — проба «богатых» сообщений через юзербот (Telethon, MTProto). Только владелец.
-    Без аргумента: в тест-канал, а если он не задан — в «Избранное» юзербота. Сначала выводит, что умеет установленный Telethon."""
-    if message.from_user.id != OWNER_ID:
-        return
-    if not userbot:
-        await message.answer("Юзербот не подключён.")
-        return
-    import inspect
-    import telethon
-    from telethon.tl import types as tt, functions as tf
-    try:
-        from telethon.tl.alltlobjects import LAYER
-    except Exception:
-        LAYER = "?"
-    info = [f"Telethon <code>{html.escape(str(getattr(telethon, '__version__', '?')))}</code>, слой <code>{LAYER}</code>"]
-    rich_types = sorted(n for n in dir(tt) if "rich" in n.lower())
-    info.append("Типы: " + (", ".join(f"<code>{html.escape(n)}</code>" for n in rich_types[:12]) or "<b>нет</b>"))
-    rich_param = None
-    msgs_mod = tf.messages
-    for rn in ("SendMessageRequest", "SendMediaRequest", "EditMessageRequest"):
-        cls = getattr(msgs_mod, rn, None)
-        params = []
-        if cls is not None:
-            try:
-                params = [pn for pn in inspect.signature(cls.__init__).parameters if "rich" in pn.lower()]
-            except Exception:
-                pass
-        info.append(f"{rn}: " + (", ".join(f"<code>{pn}</code>" for pn in params) or "параметра нет"))
-        if rn == "SendMessageRequest" and params:
-            rich_param = params[0]
-    extra = sorted(n for n in dir(msgs_mod) if "rich" in n.lower())
-    if extra:
-        info.append("Запросы: " + ", ".join(f"<code>{html.escape(n)}</code>" for n in extra))
-    dump = []
-    for n in sorted(dir(tt)):
-        if n.startswith(("InputRich", "RichMessage", "MessageMediaRich")):
-            try:
-                ps = [pn for pn in inspect.signature(getattr(tt, n).__init__).parameters if pn != "self"]
-            except Exception:
-                ps = ["?"]
-            dump.append(f"{n}({', '.join(ps)})")
-    if dump:
-        info.append("\nКонструкторы:\n" + "\n".join(f"<code>{html.escape(d)}</code>" for d in dump[:25]))
-    html_cls = getattr(tt, "InputRichMessageHTML", None)
-    if not (rich_param and html_cls):
-        info.append("\nОтправить пробу нельзя: установленный Telethon не умеет богатые сообщения (нужна версия 1.44+).")
-        await message.answer("\n".join(info), parse_mode="HTML")
-        return
-    parts = (message.text or "").split()[1:]
-    target = parts[0] if parts else (TEST_CHANNEL_ID or "me")
-    try:
-        target = int(target) if str(target).lstrip("-").isdigit() else target
-    except Exception:
-        pass
-    try:
-        if not userbot.is_connected():
-            await asyncio.wait_for(userbot.connect(), 20)
-        peer = await asyncio.wait_for(userbot.get_input_entity(target), 20)
-        try:
-            sig = inspect.signature(html_cls.__init__)
-            first = next(pn for pn, pp in sig.parameters.items() if pn != "self" and pp.default is inspect._empty)
-        except Exception:
-            first = "html"
-        rich_obj = html_cls(**{first: _RICH_USER_HTML})
-        import random as _rnd
-        req = tf.messages.SendMessageRequest(peer=peer, message="", random_id=_rnd.getrandbits(63), **{rich_param: rich_obj})
-        res = await asyncio.wait_for(userbot(req), 30)
-        info.append(f"\nОтправка в <code>{html.escape(str(target))}</code>: <b>ok</b> ({html.escape(type(res).__name__)})")
-    except Exception as ex:
-        info.append(f"\nОтправка в <code>{html.escape(str(target))}</code>: <b>ОШИБКА</b> <code>{html.escape(repr(ex)[:500])}</code>")
-    await message.answer("\n".join(info), parse_mode="HTML")
 
 # ───────── /commands — полный список команд бота (для главных админов) ─────────
 _CMD_REGISTRY = [
     ("👤 Для всех (личка с ботом)", False, [
         ("/start", "главное меню поддержки"),
-        ("/ref", "реферальная ссылка, приглашение друзей"),
         ("/promocode", "ввести промокод"),
         ("/donate", "поддержать проект"),
         ("/paysupport", "помощь по оплатам и возвратам"),
     ]),
     ("🛠 Чат админов/поддержки (только в рабочей группе)", False, [
         ("/topic_id", "узнать ID текущей темы (любой участник)"),
-        ("/mystats", "моя статистика: поддержка и секретки (агент/публикатор/гл. админ)"),
-        ("/norm", "мой норматив по секреткам: норма дня, предупреждения"),
-        ("/normtop", "таблица норматива всего стаффа"),
-        ("/normrec", "топ искателей и рекорды (день, неделя, месяц)"),
+        ("/mystats", "моя статистика поддержки (агент/гл. админ)"),
         ("/blremove ник", "убрать игрока из чёрного списка (гл. админ или тот, кто внёс; внесение: меню секреток → «🚫 Внести игрока в ЧС»)"),
         ("/antiraid", "антирейд: порог, щит, проверка новичков, тест оповещения, права бота (гл. админ, ЛС или чат стаффа)"),
-        ("/otgul", "заявка на отгул от норматива (болезнь, нет випки, поездка)"),
         ("/givetik №", "передать тикет другому хелперу"),
         ("/note текст", "заметка игроку (Reply на тикет/сообщение)"),
         ("/ban [ID|@ник] [причина]", "бан игрока (или Reply на тикет)"),
@@ -15860,26 +8184,17 @@ _CMD_REGISTRY = [
         ("/opentickets", "неразобранные тикеты"),
         ("/worktickets", "тикеты в работе"),
         ("/supptop", "топ агентов поддержки"),
-        ("/sectop", "топ искателей за всё время"),
-        ("/normadmin", "настройка норматива: on/off, percent, warn, excuse, run"),
         ("/deletenote", "удалить заметку игрока (Reply)"),
         ("/news текст", "рассылка всем пользователям (или Reply на пост/медиа)"),
     ]),
     ("👑 Главные админы — личка с ботом", True, [
         ("/commands", "этот список"),
-        ("/tohwatch [on|off]", "слежение за Tower of Hell"),
         ("/theme [winter|off]", "зимнее оформление сайта (включить/выключить)"),
         ("/monitor", "мониторинг/состояние бота"),
     ]),
     ("🔑 Только создатель", None, [
         ("/testpay [id] [1] [promo]", "тестовая оплата"),
         ("/refund ID_платежа", "возврат платежа"),
-        ("/photo имя", "сохранить фото для шаблонов (фото с подписью «/photo имя»)"),
-        ("/photos", "список сохранённых фото"),
-        ("/photodel имя", "удалить сохранённое фото"),
-        ("/rich [on|off|br|p]", "расширенное форматирование постов"),
-        ("/richtest [bot|tpl|photo] [чат]", "тест расширенного форматирования"),
-        ("/richuser [чат]", "тест через юзербота"),
         ("/emojipack [sync|on|off|anim on|off]", "пак тгп-эмодзи из папки emoji_pack на GitHub"),
     ]),
 ]
@@ -16339,87 +8654,6 @@ async def cmd_monitor(message: Message):
                   "(например UptimeRobot) на адрес /health сайта: он ответит ошибкой при сбое.</i>"]
     await message.answer("\n".join(lines), parse_mode="HTML")
 
-async def prelink_expiry_worker():
-    logging.info("Фоновый воркер срока предссылок запущен.")
-    while True:
-        try:
-            def _take():
-                with get_db() as conn:
-                    with conn.cursor() as cur:
-                        cur.execute("""
-                            DELETE FROM prelink_users
-                            WHERE expires_at IS NOT NULL AND expires_at <= CURRENT_TIMESTAMP
-                            RETURNING user_id, COALESCE(is_test, FALSE)
-                        """)
-                        return cur.fetchall()
-            expired = await asyncio.to_thread(_take)
-            for uid, is_test in expired:
-                try:
-                    await bot.send_message(
-                        uid,
-                        "⏳ <b>Срок вашего доступа к Предссылкам закончился.</b>\n\n"
-                        "Вы больше не получаете ссылки раньше канала. "
-                        "Чтобы продлить доступ, обратитесь к администратору.",
-                        parse_mode="HTML"
-                    )
-                except Exception as e:
-                    logging.warning(f"Не удалось уведомить {uid} об окончании предссылок: {e}")
-        except Exception as err:
-            logging.error(f"Ошибка в prelink_expiry_worker: {err}")
-        await asyncio.sleep(15)
-
-PRELINK_RENEW_BEFORE_H = 24      # за сколько часов до конца напомнить о продлении
-PRELINK_RENEW_MIN_AGE_H = 12     # не напоминать, пока с последней покупки не прошло столько часов
-
-async def prelink_renew_reminder_worker():
-    """Один раз за период доступа напоминает покупателю (оплата звёздами) за сутки до конца предссылок.
-    Тем, кому доступ выдали вручную, напоминание не приходит."""
-    logging.info("Воркер напоминаний о продлении предссылок запущен.")
-    await asyncio.sleep(40)
-    while True:
-        try:
-            def _find():
-                with get_db() as conn:
-                    with conn.cursor() as cur:
-                        cur.execute(f"""
-                            SELECT pu.user_id, pu.expires_at, sp.service_id
-                            FROM prelink_users pu
-                            JOIN LATERAL (
-                                SELECT p.service_id, p.created_at FROM shop_payments p
-                                JOIN shop_services s ON s.id = p.service_id
-                                WHERE p.user_id = pu.user_id AND s.kind = 'prelinks' AND p.status = 'paid'
-                                ORDER BY p.created_at DESC LIMIT 1
-                            ) sp ON TRUE
-                            WHERE pu.expires_at IS NOT NULL AND COALESCE(pu.is_test, FALSE) = FALSE
-                              AND pu.expires_at > CURRENT_TIMESTAMP
-                              AND pu.expires_at <= CURRENT_TIMESTAMP + INTERVAL '{PRELINK_RENEW_BEFORE_H} hours'
-                              AND (pu.renew_reminded_for IS NULL OR pu.renew_reminded_for <> pu.expires_at)
-                              AND sp.created_at <= CURRENT_TIMESTAMP - INTERVAL '{PRELINK_RENEW_MIN_AGE_H} hours'
-                        """)
-                        return cur.fetchall()
-            for uid, exp, sid in await asyncio.to_thread(_find):
-                marked = await _db_exec(
-                    "UPDATE prelink_users SET renew_reminded_for = expires_at WHERE user_id = %s AND expires_at = %s "
-                    "AND (renew_reminded_for IS NULL OR renew_reminded_for <> expires_at) RETURNING user_id", (uid, exp)
-                )
-                if not marked:
-                    continue
-                sv = await shop_get_service(sid)
-                kb = None
-                if sv and sv[4]:
-                    kb = InlineKeyboardMarkup(inline_keyboard=[[IB(text="🔄 Продлить доступ", callback_data=f"shop_s_{sid}")]])
-                try:
-                    await bot.send_message(
-                        uid,
-                        f"⏳ <b>Ваш доступ к Предссылкам скоро закончится:</b> {fmt_prelink_until(exp)}.\n\n"
-                        "Продлите заранее, и новый срок прибавится к текущему. Это единственное напоминание.",
-                        reply_markup=kb, parse_mode="HTML", disable_notification=is_night_time()
-                    )
-                except Exception as e:
-                    logging.warning(f"Не удалось напомнить {uid} о продлении предссылок: {e}")
-        except Exception as err:
-            logging.error(f"Ошибка в prelink_renew_reminder_worker: {err}", exc_info=True)
-        await asyncio.sleep(600)
 
 # ----------------------------------------------------------------------
 # ЕЖЕДНЕВНАЯ СВОДКА ДЛЯ ГЛАВНЫХ АДМИНОВ
@@ -16483,29 +8717,18 @@ async def build_daily_summary() -> str:
             lines.append(f"• №{tid} ({score}/5): <i>{html.escape(r[:140])}{'…' if len(r) > 140 else ''}</i>")
 
     lines.append("")
-    pub = []
-    for label, sql in (
-        ("секреток", f"SELECT COUNT(*) FROM secret_posts WHERE created_at >= {day}"),
-        ("серверов саботёра", f"SELECT COUNT(*) FROM saboteur_servers WHERE created_at >= {day}"),
-        ("фарм-серверов", f"SELECT COUNT(*) FROM farm_servers WHERE created_at >= {day}"),
-        ("бейджей мутатор", f"SELECT COUNT(*) FROM mutator_badges WHERE created_at >= {day}"),
-        ("бейджей исследователь", f"SELECT COUNT(*) FROM researcher_badges WHERE created_at >= {day}"),
-    ):
-        r = await one(sql)
-        if r and int(r[0]):
-            pub.append(f"{label} {int(r[0])}")
-    lines.append("🔮 Опубликовано: " + (", ".join(pub) if pub else "ничего"))
-
     apps = dict(await many("SELECT kind, COUNT(*) FROM applications_pending GROUP BY kind"))
-    lines.append(f"📝 Заявки ждут решения: хелперы <b>{int(apps.get('helper', 0))}</b>, искатели <b>{int(apps.get('secret', 0))}</b>")
+    lines.append("📝 Заявки ждут решения: " + ", ".join(f"{t.lower()} <b>{int(apps.get(k, 0))}</b>" for k, (_s, t, _g) in RECRUIT_KINDS.items()))
 
     pay = await one(f"SELECT COUNT(*), COALESCE(SUM(stars), 0) FROM shop_payments WHERE status = 'paid' AND created_at >= {day}")
     if pay and int(pay[0]):
         lines.append(f"💎 Оплат за сутки: <b>{int(pay[0])}</b> на <b>{int(pay[1])} ⭐</b>")
 
-    h_on = (await get_setting("helper_recruitment", "true")) == "true"
-    s_on = (await get_setting("secret_recruitment", "true")) == "true"
-    lines.append(f"🚪 Наборы: хелперы {'открыт' if h_on else 'закрыт'}, искатели {'открыт' if s_on else 'закрыт'}")
+    _st = lambda on: "открыт" if on else "закрыт"
+    _parts = []
+    for _k, (_sett, _title, _go) in RECRUIT_KINDS.items():
+        _parts.append(f"{_title.lower()} {_st((await get_setting(_sett, 'false')) == 'true')}")
+    lines.append("🚪 Наборы: " + ", ".join(_parts))
     return "\n".join(lines)
 
 async def daily_summary_worker():
@@ -16817,9 +9040,7 @@ async def _site_flags() -> dict:
     if _SITE_FLAGS["data"] and now - _SITE_FLAGS["t"] < 30:
         return _SITE_FLAGS["data"]
     try:
-        helpers = (await get_setting("helper_recruitment", "true")) == "true"
-        seekers = (await get_setting("secret_recruitment", "true")) == "true"
-        data = {"recruit": {"helpers": helpers, "seekers": seekers}, "ref": bool(_REF_CFG.get("ref")),
+        data = {"recruit": {k: (await get_setting(v[0], "false")) == "true" for k, v in RECRUIT_KINDS.items()},
                 "event": await current_event()}
         _SITE_FLAGS.update(t=now, data=data)
         return data
@@ -16827,47 +9048,7 @@ async def _site_flags() -> dict:
         logging.warning(f"/api/status: не удалось прочитать настройки: {e}")
         return _SITE_FLAGS["data"] or {}
 
-_SITE_SECRETS = {"t": 0.0, "data": None}
 _SITE_SHOP = {"t": 0.0, "data": None}
-
-async def _site_secrets() -> dict:
-    """Лента секреток для сайта: только тип, возраст и статус. Ссылок и серверов тут нет и быть не должно. Кэш 15 с."""
-    now = time.time()
-    if _SITE_SECRETS["data"] is not None and now - _SITE_SECRETS["t"] < 15:
-        return _SITE_SECRETS["data"]
-    data = {"items": [], "farm": None, "saboteur": None}
-    if TEST_MODE_ON:
-        # в тест-режиме посты идут в тестовый канал, сайту их показывать не нужно
-        _SITE_SECRETS.update(t=now, data=data)
-        return data
-    try:
-        rows = await _db_all(
-            "SELECT secret_type, EXTRACT(EPOCH FROM (CURRENT_TIMESTAMP - created_at)), is_expired "
-            "FROM secret_posts WHERE message_id > 0 AND created_at > CURRENT_TIMESTAMP - INTERVAL '24 hours' "
-            "ORDER BY created_at DESC LIMIT 8"
-        )
-        for stype, age, expired in rows:
-            age = max(0, int(age or 0))
-            data["items"].append({
-                "type": str(stype or "Секретка")[:40],
-                "age": age,
-                # если пометка «истекла» почему-то не поставилась, через 30 минут пост всё равно считаем закрытым
-                "open": (not expired) and age < 1800,
-            })
-    except Exception as e:
-        logging.warning(f"/api/secrets: не удалось прочитать секретки: {e}")
-        return _SITE_SECRETS["data"] or {"items": [], "farm": None, "saboteur": None, "error": True}
-    for key, sql in (
-        ("farm", "SELECT COUNT(*) FROM farm_servers s JOIN farm_posts p ON p.id = s.post_id WHERE s.is_active = TRUE AND p.is_active = TRUE"),
-        ("saboteur", "SELECT COUNT(*) FROM saboteur_servers s JOIN saboteur_posts p ON p.id = s.post_id WHERE s.is_active = TRUE AND p.is_active = TRUE"),
-    ):
-        try:
-            r = await _db_one(sql)
-            data[key] = int(r[0]) if r else 0
-        except Exception as e:
-            logging.warning(f"/api/secrets: счётчик {key}: {e}")
-    _SITE_SECRETS.update(t=now, data=data)
-    return data
 
 async def _site_shop() -> dict:
     """Витрина услуг для сайта: то же, что видит человек в боте (активные услуги и тарифы). Кэш 30 с."""
@@ -16894,9 +9075,6 @@ async def _site_shop() -> dict:
         logging.warning(f"/api/shop: не удалось прочитать услуги: {e}")
         return _SITE_SHOP["data"] or {"services": [], "channel": SHOP_DEFAULT_CHANNEL, "error": True}
 
-async def handle_api_secrets(request):
-    return web.json_response(await _site_secrets(), headers={"Cache-Control": "no-store"})
-
 async def handle_api_shop(request):
     return web.json_response(await _site_shop(), headers={"Cache-Control": "no-store"})
 
@@ -16914,7 +9092,7 @@ _SESS_DAYS_STAFF = 3     # у команды сессия короче: на с�
 
 async def _login_is_staff(uid: int) -> bool:
     try:
-        return bool(await is_main_admin(uid) or await _is_staff_cached(uid) or await is_secret_publisher(uid))
+        return bool(await is_main_admin(uid) or await _is_staff_cached(uid))
     except Exception:
         return True      # при сомнении считаем стаффом: сессия короче, это безопаснее
 
@@ -17038,25 +9216,8 @@ async def _cabinet_data(uid: int) -> dict:
     except Exception:
         data["banned"] = False
         data["ban_reason"] = ""
-    try:
-        if _REF_CFG.get("ref"):
-            cnt = await _ref_counts(uid)
-            uname = await _bot_username()
-            data["ref"] = {
-                "link": f"https://t.me/{uname}?start=ref_{uid}" if uname else "",
-                "confirmed": cnt.get("confirmed", 0), "waiting": cnt.get("waiting", 0),
-                "pending": cnt.get("pending", 0), "rewards": cnt.get("rewards", 0),
-            }
-        else:
-            data["ref"] = None
-    except Exception as e:
-        logging.warning(f"/api/me: рефералка: {e}")
-        data["ref"] = None
-    try:
-        pl = await _db_one("SELECT expires_at FROM prelink_users WHERE user_id = %s AND (expires_at IS NULL OR expires_at > CURRENT_TIMESTAMP)", (uid,))
-        data["prelinks"] = {"active": True, "until": fmt_prelink_until(pl[0])} if pl else {"active": False, "until": ""}
-    except Exception:
-        data["prelinks"] = {"active": False, "until": ""}
+    data["ref"] = None
+    data["prelinks"] = {"active": False, "until": ""}
     try:
         pay = await _db_all(
             "SELECT service_title, tariff_label, stars, created_at FROM shop_payments WHERE user_id = %s AND status = 'paid' ORDER BY id DESC LIMIT 5", (uid,)
@@ -17151,62 +9312,6 @@ async def _site_helper_stats(uid: int) -> dict:
         "reviews": [{"ticket": int(x[0]), "score": int(x[1]), "text": str(x[2])[:300], "at": int(x[3])} for x in revs],
     }
 
-_BADGE_TABLES = (("saboteur", "saboteur_servers"), ("farm", "farm_servers"), ("mutator", "mutator_badges"), ("researcher", "researcher_badges"))
-
-_MANUAL_KEY = {"sec": "secret", "sab": "saboteur", "farm": "farm", "mut": "mutator", "res": "researcher"}
-
-async def _manual_counts(uid=None) -> dict:
-    """Вручную выданные зачёты (manual_grants) по типу: {kind: (всего, за 24 ч)}. uid=None — по всем."""
-    sql = ("SELECT kind, COUNT(*), COUNT(*) FILTER (WHERE ts >= CURRENT_TIMESTAMP - INTERVAL '24 hours') "
-           "FROM manual_grants" + (" WHERE user_id = %s" if uid is not None else "") + " GROUP BY kind")
-    try:
-        rows = await _db_all(sql, (uid,) if uid is not None else ())
-    except Exception as e:
-        logging.warning(f"Статистика: ручные зачёты: {e}")
-        rows = []
-    return {str(k): (int(t), int(d)) for k, t, d in rows}
-
-async def _site_publisher_stats(uid: int) -> dict:
-    tot = await _db_one(
-        "SELECT COUNT(*), COUNT(*) FILTER (WHERE created_at >= CURRENT_TIMESTAMP - INTERVAL '24 hours') FROM secret_posts WHERE user_id = %s", (uid,))
-    types = await _db_all("SELECT secret_type, COUNT(*) FROM secret_posts WHERE user_id = %s AND secret_type IS NOT NULL GROUP BY secret_type ORDER BY 2 DESC, 1 LIMIT 5", (uid,))
-    ranks = await _db_all("SELECT user_id, COUNT(*) FROM secret_posts GROUP BY user_id ORDER BY 2 DESC, 1")
-    rank = next((i for i, r in enumerate(ranks, 1) if r[0] == uid), None)
-    manual = await _manual_counts(uid)
-    sec_t, sec_d = manual.get("sec", (0, 0))
-    tot_total, tot_day = int(tot[0]) + sec_t, int(tot[1]) + sec_d
-    other = {}
-    for key, table in _BADGE_TABLES:
-        mk = next((k for k, v in _MANUAL_KEY.items() if v == key), None)
-        m_t, m_d = manual.get(mk, (0, 0)) if mk else (0, 0)
-        try:
-            r = await _db_one(
-                f"SELECT COUNT(*), COUNT(*) FILTER (WHERE created_at >= CURRENT_TIMESTAMP - INTERVAL '24 hours') FROM {table} WHERE user_id = %s", (uid,))
-            other[key] = {"total": int(r[0]) + m_t, "day": int(r[1]) + m_d}
-        except Exception as e:
-            logging.warning(f"Кабинет: статистика {table}: {e}")
-            other[key] = {"total": m_t, "day": m_d}
-    recent = await _db_all(
-        "SELECT secret_type, EXTRACT(EPOCH FROM created_at), is_expired FROM secret_posts WHERE user_id = %s AND message_id > 0 "
-        "ORDER BY created_at DESC LIMIT 8", (uid,))
-    return {
-        "total": tot_total, "day": tot_day, "rank": rank, "of": len(ranks),
-        "types": [{"type": str(t[0] or "Секретка")[:40], "count": int(t[1])} for t in types],
-        "other": other,
-        "recent": [{"type": str(x[0] or "Секретка")[:40], "at": int(x[1]), "expired": bool(x[2])} for x in recent],
-    }
-
-async def _people_kind_stats(limit: int = 15, period: str = "a") -> list:
-    """Кто сколько провёл по типам (секретки, саботёр, фарм, мутатор, исследователь) с ручными зачётами.
-    Берётся из дневных счётчиков: period 'd' — сегодня, 'w' — неделя, 'a' — всё время. Топ по сумме."""
-    per = await counters.per_user(period)
-    rows = sorted(per.items(), key=lambda x: -sum(x[1].values()))[:limit]
-    out = []
-    for uid_, c in rows:
-        out.append({"id": uid_, "name": await _plain_name(uid_), "sec": c["sec"], "sab": c["sab"], "farm": c["farm"],
-                    "mut": c["mut"], "res": c["res"], "total": sum(c.values())})
-    return out
-
 async def _site_admin_stats() -> dict:
     """Полная статистика проекта для главных админов. Кэш 60 с (общий для всех админов)."""
     now = time.time()
@@ -17257,29 +9362,6 @@ async def _site_admin_stats_compute() -> dict:
     for aid, cnt, avg_sc, agent, rated in await _support_ranking():
         team.append({"id": aid, "name": await _plain_name(aid), "agent": agent, "closed": cnt, "avg": avg_sc, "rated": rated})
     out["team"] = team
-    pubs = []
-    for uid_, cnt, d24 in await _db_all(
-            "SELECT user_id, COUNT(*), COUNT(*) FILTER (WHERE created_at >= CURRENT_TIMESTAMP - INTERVAL '24 hours') "
-            "FROM secret_posts GROUP BY user_id ORDER BY 2 DESC, 1 LIMIT 10"):
-        pubs.append({"id": int(uid_), "name": await _plain_name(int(uid_)), "count": int(cnt), "day": int(d24)})
-    out["publishers"] = pubs
-    sp = await _db_one(
-        "SELECT COUNT(*), COUNT(*) FILTER (WHERE created_at >= CURRENT_TIMESTAMP - INTERVAL '24 hours'), "
-        "COUNT(*) FILTER (WHERE created_at >= CURRENT_TIMESTAMP - INTERVAL '7 days') FROM secret_posts")
-    manual = await _manual_counts()
-    m_sec = manual.get("sec", (0, 0))
-    published = {"secrets": {"total": int(sp[0]) + m_sec[0], "day": int(sp[1]) + m_sec[1], "week": int(sp[2])}}
-    for key, table in _BADGE_TABLES:
-        mk = next((k for k, v in _MANUAL_KEY.items() if v == key), None)
-        m_t, m_d = manual.get(mk, (0, 0)) if mk else (0, 0)
-        try:
-            r = await _db_one(f"SELECT COUNT(*), COUNT(*) FILTER (WHERE created_at >= CURRENT_TIMESTAMP - INTERVAL '24 hours') FROM {table}")
-            published[key] = {"total": int(r[0]) + m_t, "day": int(r[1]) + m_d}
-        except Exception as e:
-            logging.warning(f"Кабинет: статистика {table}: {e}")
-            published[key] = {"total": m_t, "day": m_d}
-    out["people"] = await _people_kind_stats(period="a")
-    out["published"] = published
     pay = {}
     for key, interval in (("week", "7 days"), ("month", "30 days")):
         try:
@@ -17304,7 +9386,7 @@ async def _site_admin_stats_compute() -> dict:
     except Exception as e:
         logging.warning(f"Кабинет: статистика FAQ: {e}")
         out["faq"] = []
-    out["recruit_subs"] = {"helper": await recruit_sub_count("helper"), "secret": await recruit_sub_count("secret")}
+    out["recruit_subs"] = {k: await recruit_sub_count(k) for k in RECRUIT_KINDS}
     _ADMIN_STATS_CACHE.update(t=time.time(), data=out)
     return out
 
@@ -17315,22 +9397,15 @@ async def _site_staff(uid: int):
         return c[1]
     is_main = await is_main_admin(uid)
     is_helper = is_main or await _is_staff_cached(uid)
-    is_pub = is_main or await is_secret_publisher(uid)
     res = None
-    if is_helper or is_pub or is_main:
-        res = {"roles": [], "helper": None, "publisher": None, "admin": None}
+    if is_helper or is_main:
+        res = {"roles": [], "helper": None, "admin": None}
         if is_helper:
             res["roles"].append("helper")
             try:
                 res["helper"] = await _site_helper_stats(uid)
             except Exception as e:
                 logging.warning(f"/api/me: статистика хелпера {uid}: {e}")
-        if is_pub:
-            res["roles"].append("publisher")
-            try:
-                res["publisher"] = await _site_publisher_stats(uid)
-            except Exception as e:
-                logging.warning(f"/api/me: статистика публикатора {uid}: {e}")
         if is_main:
             res["roles"].append("admin")
             try:
@@ -17486,12 +9561,9 @@ async def handle_adm_overview(request):
     if err: return err
     out = dict(await _site_admin_stats())
     out["flags"] = {
-        "paused": bool(PUBLISH_PAUSED), "paused_since": int(PUBLISH_PAUSED_SINCE or 0),
-        "maintenance": bool(MAINTENANCE_ON), "test_mode": bool(TEST_MODE_ON),
-        "helpers_open": (await get_setting("helper_recruitment", "true")) == "true",
-        "seekers_open": (await get_setting("secret_recruitment", "true")) == "true",
+        "maintenance": bool(MAINTENANCE_ON),
+        "recruit": {k: (await get_setting(v[0], "false")) == "true" for k, v in RECRUIT_KINDS.items()},
         "event": await current_event(),
-        "toh": {"updated": (await get_setting("toh_last_updated", "")) or "", "playing": TOH_LIVE.get("playing")},
     }
     out["me"] = {"id": uid, "owner": bool(OWNER_ID and uid == OWNER_ID)}
     return web.json_response(out, headers=_NOSTORE)
@@ -17695,46 +9767,17 @@ async def handle_adm_close(request):
     await mark_ticket_card_closed(tid, f"🔒 <b>Заявка №{tid} закрыта</b> главным админом через сайт (Агент #{agent_no}).")
     return web.json_response({"ok": True}, headers=_NOSTORE)
 
-async def handle_adm_pause(request):
-    global PUBLISH_PAUSED, PUBLISH_PAUSED_SINCE
-    uid, err = await _adm_auth(request, write=True)
-    if err: return err
-    body = await _read_json(request)
-    if not isinstance(body.get("on"), bool):
-        return _jerr(400, "bad_request")
-    new_state = body["on"]
-    since = time.time() if new_state else 0.0
-    try:
-        await set_setting("publish_paused", "true" if new_state else "false")
-        await set_setting("publish_paused_since", str(int(since)))
-    except Exception as e:
-        logging.error(f"Админка: не удалось сохранить паузу публикаций: {e}")
-        return _jerr(503, "db")
-    PUBLISH_PAUSED, PUBLISH_PAUSED_SINCE = new_state, since
-    _PAUSE_REMIND["t"] = 0.0
-    await alog(uid, "publish_pause", "", ("остановлены" if new_state else "возобновлены") + " (сайт)")
-    from types import SimpleNamespace   # то, что нужно _notify_pause_change: id и full_name
-    spawn(_notify_pause_change(SimpleNamespace(id=uid, full_name=await _plain_name(uid)), new_state))
-    return web.json_response({"ok": True, "paused": new_state}, headers=_NOSTORE)
-
 async def handle_adm_recruit(request):
     uid, err = await _adm_auth(request, write=True)
     if err: return err
     body = await _read_json(request)
     kind, op = body.get("kind"), body.get("open")
-    if kind not in ("helper", "secret") or not isinstance(op, bool):
+    if kind not in RECRUIT_KINDS or not isinstance(op, bool):
         return _jerr(400, "bad_request")
-    key = "helper_recruitment" if kind == "helper" else "secret_recruitment"
-    await set_setting(key, "true" if op else "false")
-    if op and kind == "secret":
-        try:
-            ep = int((await get_setting("secret_recruit_epoch", "0")) or 0)
-        except ValueError:
-            ep = 0
-        await set_setting("secret_recruit_epoch", str(ep + 1))
+    await set_setting(RECRUIT_KINDS[kind][0], "true" if op else "false")
     if op:
         spawn(notify_recruit_open(kind, uid))
-    await alog(uid, "recruit_helper" if kind == "helper" else "recruit_secret", "", ("открыт" if op else "закрыт") + " (сайт)")
+    await alog(uid, f"recruit_{kind}", "", ("открыт" if op else "закрыт") + " (сайт)")
     _SITE_FLAGS["t"] = 0.0
     return web.json_response({"ok": True}, headers=_NOSTORE)
 
@@ -17825,7 +9868,6 @@ async def web_server():
     app.router.add_get("/", handle_ping)
     app.router.add_get("/health", handle_health)
     app.router.add_get("/api/status", handle_api_status)
-    app.router.add_get("/api/secrets", handle_api_secrets)
     app.router.add_get("/api/shop", handle_api_shop)
     app.router.add_get("/api/me", handle_api_me)
     app.router.add_post("/api/faq/vote", handle_faq_vote)
@@ -17838,7 +9880,6 @@ async def web_server():
     app.router.add_get("/api/admin/channel", handle_adm_channel)
     app.router.add_post("/api/admin/ticket/{id}/reply", handle_adm_reply)
     app.router.add_post("/api/admin/ticket/{id}/close", handle_adm_close)
-    app.router.add_post("/api/admin/pause", handle_adm_pause)
     app.router.add_post("/api/admin/recruit", handle_adm_recruit)
     app.router.add_post("/api/admin/event", handle_adm_event)
     app.router.add_post("/api/login/start", handle_login_start)
@@ -17857,40 +9898,14 @@ async def web_server():
 router.message.register(user_private_message, F.chat.type == "private")
 
 async def main():
-    global MAINTENANCE_ON, TEST_MODE_ON, TEST_CHANNEL_ID, TEST_STARTED_AT, PUBLISH_PAUSED, PUBLISH_PAUSED_SINCE
+    global MAINTENANCE_ON
     # по умолчанию у asyncio всего cpu+4 потока (на 2 ядрах их 6): запросы к БД стояли в очереди друг за другом.
     # Пул соединений на 20, поэтому потоков столько же.
     asyncio.get_running_loop().set_default_executor(ThreadPoolExecutor(max_workers=20, thread_name_prefix="bot"))
     MAINTENANCE_ON = (await get_setting("maintenance_mode", "false")) == "true"
-    PUBLISH_PAUSED = (await get_setting("publish_paused", "false")) == "true"
-    try:
-        PUBLISH_PAUSED_SINCE = float(await get_setting("publish_paused_since", "0") or 0) if PUBLISH_PAUSED else 0.0
-    except ValueError:
-        PUBLISH_PAUSED_SINCE = 0.0
-    if PUBLISH_PAUSED:
-        logging.warning("Публикации в канал ОСТАНОВЛЕНЫ (включено ранее админом). Возобновить: админ-панель, Секретки.")
-    TEST_CHANNEL_ID = (await get_setting("test_channel_id", "")) or ""
-    TEST_MODE_ON = (await get_setting("test_mode", "false")) == "true" and bool(TEST_CHANNEL_ID)
-    if TEST_MODE_ON:
-        logging.warning("Бот запущен в ТЕСТ-РЕЖИМЕ: публикации идут в тест-канал.")
-        try:
-            TEST_STARTED_AT = datetime.fromisoformat(await get_setting("test_started_at", ""))
-        except Exception:
-            TEST_STARTED_AT = datetime.now(timezone.utc)
+    await _ref_cfg_load()
     if MAINTENANCE_ON:
         logging.warning("Бот запущен в режиме ТЕХНИЧЕСКОГО ПЕРЕРЫВА (включён ранее).")
-    await _ref_cfg_load()
-    try:
-        import widget_panel
-        widget_panel.setup(dp, _bot_api_raw, get_db, is_main_admin, _plain_name,
-                           lambda: {"maint": MAINTENANCE_ON, "pause": PUBLISH_PAUSED, "userbot": bool(userbot)},
-                           lambda: _STARTUP, ADMIN_CHAT_ID, can_use_tests)
-        global _WP
-        _WP = widget_panel
-        _su("Виджет-панель /wpanel", True)
-    except Exception as e:
-        logging.error(f"Виджет-панель не подключена: {e}")
-        _su("Виджет-панель /wpanel", False, e)
     try:
         import punish
         punish.setup(dp, bot, is_main_admin, resolve_username)
@@ -17899,15 +9914,6 @@ async def main():
     except Exception as e:
         logging.error(f"Ручные наказания не подключены: {e}")
         _su("Бан и мут командами", False, e)
-    try:
-        import norm_mod
-        norm_mod.setup(dp, bot, get_db, is_main_admin, is_secret_publisher, _mention_html, ADMIN_CHAT_ID, TOPIC_SECRETS_ID)
-        await norm_mod.init_tables()
-        logging.info("Модуль норматива секреток подключён.")
-        _su("Норматив", True)
-    except Exception as e:
-        logging.error(f"Модуль норматива не подключён: {e}")
-        _su("Норматив", False, e)
     try:
         import antiraid
         antiraid.setup(dp, bot, get_db, is_main_admin, ADMIN_CHAT_ID, OWNER_ID, build_admin_hidden_pings)
@@ -17919,7 +9925,7 @@ async def main():
         _su("Антирейд", False, e)
     try:
         import blacklist_mod
-        blacklist_mod.setup(dp, bot, get_db, is_secret_publisher, is_main_admin, lookup_roblox, ADMIN_CHAT_ID, [TOPIC_SUPPORT_ID, TOPIC_INFO_ID], call_fn=_bl_call_topic)
+        blacklist_mod.setup(dp, bot, get_db, is_main_admin, is_main_admin, lookup_roblox, ADMIN_CHAT_ID, [TOPIC_SUPPORT_ID, TOPIC_INFO_ID], call_fn=_bl_call_topic)
         await blacklist_mod.init_tables()
         asyncio.create_task(blacklist_mod.rebuild())
         asyncio.create_task(blacklist_mod.run_seed(OWNER_ID))
@@ -17950,35 +9956,13 @@ async def main():
     spawn(_supervised(reminder_worker))
     spawn(_supervised(daily_summary_worker))
     try:
-        import norm_mod
-        spawn(_supervised(norm_mod.norm_worker))
-        counters.setup(get_db)
-        spawn(_supervised(counters.worker))
-    except Exception as e:
-        logging.error(f"Воркер норматива не запущен: {e}")
-        _su("Воркер норматива и счётчиков", False, e)
-    try:
-        import secret_adjust
-        secret_adjust.setup(dp, get_db, OWNER_ID, resolve_user_refs, get_user_label)
-        await secret_adjust.init()
-        _su("Ручные секретки", True)
-    except Exception as e:
-        logging.error(f"Ручные секретки не подключены: {e}")
-        _su("Ручные секретки", False, e)
-    try:
         import antiraid
         spawn(_supervised(antiraid.worker))
     except Exception as e:
         logging.error(f"Воркер антирейда не запущен: {e}")
-    spawn(_supervised(secret_timer_worker))
-    spawn(_supervised(mutator_timer_worker))
-    spawn(_supervised(prelink_expiry_worker))
     spawn(_supervised(userbot_watchdog_worker))
     spawn(_supervised(promo_hold_worker))
     spawn(_supervised(health_watchdog_worker))
-    spawn(_supervised(prelink_renew_reminder_worker))
-    spawn(_supervised(referral_worker))
-    spawn(_supervised(toh_watch_worker))
     spawn(_supervised(channel_stats_worker))
     spawn(_supervised(userbot_keepalive_worker))
     for _try in range(1, 7):   # Telegram может на минуту отдать Bad Gateway: ждём и повторяем
@@ -17992,7 +9976,6 @@ async def main():
             if "Unauthorized" in str(e):
                 break
             await asyncio.sleep(min(5 * _try, 20))
-    spawn(_restore_delayed_publishes())
     logging.info("Бот успешно запущен и готов к работе!")
     spawn(_startup_report())
     
@@ -18002,8 +9985,7 @@ async def main():
             _t0 = time.monotonic()
             try:
                 # сессию бота не закрываем между попытками: сбой Telegram не должен ронять весь процесс
-                await dp.start_polling(bot, close_bot_session=False,
-                                       allowed_updates=[*dp.resolve_used_update_types(), "widget_query", "shared_widget_query"])
+                await dp.start_polling(bot, close_bot_session=False)
                 break   # штатная остановка
             except (KeyboardInterrupt, SystemExit, asyncio.CancelledError):
                 raise
