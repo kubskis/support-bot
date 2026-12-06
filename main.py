@@ -2070,21 +2070,11 @@ async def setup_bot_commands(bot: Bot):
     try:
         default_commands = [
             BotCommand(command="start", description="🔄 Главное меню поддержки"),
-            BotCommand(command="promocode", description="🎟 Ввести промокод на скидку"),
-            BotCommand(command="paysupport", description="💬 Помощь по оплатам и возвратам"),
         ]
         await bot.set_my_commands(default_commands, scope=BotCommandScopeAllPrivateChats())
 
         admin_commands = [
-            BotCommand(command="topic_id", description="🔍 Узнать реальный ID текущей темы"),
-            BotCommand(command="mystats", description="📊 Моя статистика"),
-            BotCommand(command="antiraid", description="🛡 Антирейд: настройки и проверка"),
-            BotCommand(command="supptop", description="🏆 Топ агентов поддержки (Гл. Админ)"),
-            BotCommand(command="opentickets", description="📋 Неразобранные тикеты (Гл. Админ)"),
-            BotCommand(command="worktickets", description="🛠 Тикеты в работе (Гл. Админ)"),
-            BotCommand(command="givetik", description="🔄 Передать тикет другому хелперу (/givetik №)"),
             BotCommand(command="note", description="📌 Добавить заметку игроку (Reply)"),
-            BotCommand(command="deletenote", description="🗑 Удалить заметку игрока (Гл. Админ)"),
             BotCommand(command="ban", description="🔨 Заблокировать игрока"),
             BotCommand(command="unban", description="🔓 Разблокировать игрока"),
             BotCommand(command="news", description="📢 Рассылка новости всем (Гл. Админ)"),
@@ -2831,7 +2821,6 @@ async def userbot_keepalive_worker():
 class Form(StatesGroup):
     question_content = State()
 
-    rating_comment = State()
 
     add_main_admin_id = State()
     del_main_admin_id = State()
@@ -2980,16 +2969,6 @@ def user_cancel_kb(ticket_id: int):
     return InlineKeyboardMarkup(inline_keyboard=[[
         IB(text="❌ Закрыть заявку", callback_data=f"user_cancel_{ticket_id}")
     ]])
-
-def rating_kb(ticket_id: int):
-    return InlineKeyboardMarkup(inline_keyboard=[[
-        IB(text="⭐ 1", callback_data=f"rate_{ticket_id}_1"),
-        IB(text="⭐ 2", callback_data=f"rate_{ticket_id}_2"),
-        IB(text="⭐ 3", callback_data=f"rate_{ticket_id}_3"),
-        IB(text="⭐ 4", callback_data=f"rate_{ticket_id}_4"),
-        IB(text="⭐ 5", callback_data=f"rate_{ticket_id}_5"),
-    ]])
-
 
 SITE_URL = (os.getenv("SITE_URL") or "https://towerofsecrets.run.place").rstrip("/")
 
@@ -3827,7 +3806,7 @@ def _fmt_days(days) -> str:
 # ----------------------------------------------------------------------
 # ОБЯЗАТЕЛЬНАЯ ПОДПИСКА НА КАНАЛ + РЕФЕРАЛЬНАЯ СИСТЕМА + КОНКУРСЫ
 # ----------------------------------------------------------------------
-SUB_CHANNEL = os.getenv("SUB_CHANNEL", "@ToHSecretss")
+SUB_CHANNEL = "@beb1sa"   # обязательная подписка
 SUB_CHANNEL_URL = "https://t.me/" + SUB_CHANNEL.lstrip("@")
 REF_CONFIRM_MIN = 60        # через сколько минут после подписки приглашение подтверждается
 REF_PENDING_DAYS = 7        # сколько дней ждём, пока приглашённый подпишется
@@ -3839,7 +3818,7 @@ _REF_CFG = {"gate": False}   # обязательная подписка на к
 
 async def _ref_cfg_load():
     try:
-        _REF_CFG["gate"] = (await get_setting("sub_gate_enabled", "false")) == "true"
+        _REF_CFG["gate"] = True   # обязательная подписка всегда включена
     except Exception as e:
         logging.error(f"Не удалось прочитать настройку обязательной подписки: {e}")
     logging.info(f"Обязательная подписка: {'ВКЛ' if _REF_CFG['gate'] else 'выкл'}")
@@ -4311,18 +4290,6 @@ async def promo_hold_worker():
 
 _PROMO_CANCEL_KB = InlineKeyboardMarkup(inline_keyboard=[[IB(style="danger", text="❌ Отмена", callback_data="shop_promocancel")]])
 
-@router.message(Command("promocode"), F.chat.type == "private")
-async def cmd_promocode(message: Message, command: CommandObject, state: FSMContext):
-    await register_user(message.from_user.id)
-    if await is_banned(message.from_user.id): return
-    await state.clear()
-    arg = (command.args or "").strip()
-    if arg:
-        await _promo_redeem_reply(message, arg.split()[0])
-        return
-    await state.set_state(ShopUserStates.waiting_promo)
-    await message.answer("🎟 Отправьте <b>промокод</b> одним сообщением:", reply_markup=_PROMO_CANCEL_KB, parse_mode="HTML")
-
 @router.callback_query(F.data == "shop_promo")
 async def shop_promo_button(call: CallbackQuery, state: FSMContext):
     if await is_banned(call.from_user.id):
@@ -4606,12 +4573,6 @@ async def donate_menu(call: CallbackQuery, state: FSMContext):
     await call.message.edit_text(_DONATE_TEXT, reply_markup=_donate_kb(), parse_mode="HTML")
     await call.answer()
 
-@router.message(Command("donate"), F.chat.type == "private")
-async def cmd_donate(message: Message, state: FSMContext):
-    if await is_banned(message.from_user.id): return
-    await state.clear()
-    await message.answer(_DONATE_TEXT, reply_markup=_donate_kb(), parse_mode="HTML")
-
 async def _send_donate_invoice(chat_id: int, amount: int):
     await bot.send_invoice(
         chat_id=chat_id, title="Поддержка проекта", description="Добровольный донат команде. Спасибо! 💖",
@@ -4760,37 +4721,6 @@ async def _testpay_list_text() -> str:
     return ("🧪 <b>Тест оплаты без звёзд</b>\nИмитирует успешную оплату выбранного тарифа: запись в историю, уведомления вам и админам.\n\n"
             + ("\n".join(lines) if rows else "Тарифов пока нет."))
 
-@router.message(Command("testpay"), F.chat.type == "private")
-async def cmd_testpay(message: Message, command: CommandObject, state: FSMContext):
-    """Только для владельца: имитация успешной оплаты без звёзд (вся цепочка выдачи и уведомлений)."""
-    if message.from_user.id != OWNER_ID:
-        return
-    args = (command.args or "").split()
-    arg = args[0] if args else ""
-    want_addon = "1" in args[1:]
-    want_promo = "promo" in [a.lower() for a in args[1:]]
-    if not arg.isdigit():
-        await message.answer(await _testpay_list_text(), parse_mode="HTML")
-        return
-    t = await shop_get_tariff(int(arg))
-    if not t:
-        await message.answer(f"{ICON_CROSS} Тариф не найден. Список: /testpay", parse_mode="HTML")
-        return
-    ad = _tariff_addon(t)
-    take = bool(want_addon and ad)
-    if want_addon and not ad:
-        await message.answer("У этой услуги нет включённой допуслуги, проверяю без неё.")
-    total = int(t[3]) + (ad[2] if take else 0)
-    promo = None
-    if want_promo:
-        promo = await _best_promo(message.from_user.id, t[1], t[0])
-        if not promo:
-            await message.answer("У вас нет активированного промокода для этой услуги (сначала /promocode КОД), проверяю без него.")
-        else:
-            total = _disc(total, promo[2])
-    sp = SimpleNamespace(invoice_payload=f"shop:{t[0]}:{1 if take else 0}:{promo[0] if promo else 0}", total_amount=total, telegram_payment_charge_id="TEST-" + uuid.uuid4().hex[:12])
-    await _process_shop_payment(message, sp, True, state)
-
 @router.message(Command("paysupport"), F.chat.type == "private")
 async def cmd_paysupport(message: Message):
     url = await shop_channel_url()
@@ -4800,45 +4730,6 @@ async def cmd_paysupport(message: Message):
         parse_mode="HTML", link_preview_options=LinkPreviewOptions(is_disabled=True)
     )
 
-
-@router.message(Command("refund"), F.chat.type == "private")
-async def cmd_refund(message: Message, command: CommandObject):
-    if message.from_user.id != OWNER_ID:
-        return
-    charge = (command.args or "").strip()
-    if not charge:
-        await message.answer("Использование: <code>/refund ID_платежа</code> (ID виден в уведомлении об оплате и в «Последних оплатах»).", parse_mode="HTML")
-        return
-    row = await _db_one("SELECT user_id, status, stars, kind, grant_days, tariff_id FROM shop_payments WHERE charge_id = %s", (charge,))
-    if not row:
-        await message.answer(f"{ICON_CROSS} Платёж не найден.", parse_mode="HTML")
-        return
-    if row[1] == "test":
-        await message.answer("Это тестовый платёж, возвращать нечего.")
-        return
-    if row[1] == "refunded":
-        await message.answer("Этот платёж уже возвращён.")
-        return
-    try:
-        await bot.refund_star_payment(user_id=row[0], telegram_payment_charge_id=charge)
-    except Exception as e:
-        await message.answer(f"{ICON_CROSS} Возврат не удался: {html.escape(str(e))}", parse_mode="HTML")
-        return
-    await _db_exec("UPDATE shop_payments SET status = 'refunded' WHERE charge_id = %s", (charge,))
-
-    revoke_note = ""
-    await message.answer(
-        f"{ICON_CHECK} Возврат {row[2]} ⭐ выполнен." + (f"\n{html.escape(revoke_note)}" if revoke_note else ""),
-        parse_mode="HTML"
-    )
-    try:
-        await bot.send_message(
-            row[0],
-            f"↩️ Оплата {row[2]} ⭐ возвращена на ваш счёт Stars.",
-            parse_mode="HTML"
-        )
-    except Exception:
-        pass
 
 # ---------- админка ----------
 async def _shopa_menu_screen():
@@ -5925,7 +5816,7 @@ async def notify_recruit_open(kind: str, admin_id: int = 0):
 # ----------------------------------------------------------------------
 # НАБОРЫ: АКТЁР, ОПЕРАТОР, ПРОВОДЯЩИЙ
 # ----------------------------------------------------------------------
-# Тексты вопросов анкет пока не написаны. Анкета устроена как список шагов (RECRUIT_FORMS):
+# Анкета устроена как список шагов (RECRUIT_FORMS):
 # чтобы добавить вопрос, достаточно дописать шаг в нужный набор.
 #   type "text"   : текстовый ответ
 #   type "photos" : фото, нужно не меньше "min" штук (человек присылает их и жмёт «Готово»)
@@ -5936,11 +5827,34 @@ OPERATOR_MIN_VIDEO_SECONDS = 25   # оператор: минимальная д�
 RECRUIT_MAX_PHOTOS = 10           # больше фото в одной анкете не принимаем
 
 RECRUIT_FORMS = {
-    "actor": {"title": "Актёр", "steps": [
-        {"key": "photos", "type": "photos", "label": "Фото", "min": ACTOR_MIN_PHOTOS, "prompt": None},
+    "actor": {"title": "Актёр",
+        "intro": ("<b>Требования:</b>\n"
+                  "• быть подписанным на наш ТГК и ТТ;\n"
+                  f"• скинуть минимум {ACTOR_MIN_PHOTOS} разных скина (можно из Roblox или Brookhaven);\n"
+                  "• иметь свободное время и желание сниматься в проектах."),
+        "steps": [
+        {"key": "name", "type": "text", "label": "Псевдоним или имя", "prompt": "Псевдоним или ваше имя"},
+        {"key": "age", "type": "text", "label": "Возраст", "prompt": "Ваш возраст"},
+        {"key": "exp", "type": "text", "label": "Опыт в съёмках", "prompt": "Есть ли опыт в съёмках?"},
+        {"key": "other", "type": "text", "label": "Другой проект", "prompt": "Состоите в другом проекте?"},
+        {"key": "before", "type": "text", "label": "Были у нас раньше", "prompt": "Были раньше у нас?"},
+        {"key": "skins", "type": "photos", "label": "Скины", "min": ACTOR_MIN_PHOTOS,
+         "prompt": f"Покажите ваши скины: пришлите не меньше {ACTOR_MIN_PHOTOS} фото (не больше {RECRUIT_MAX_PHOTOS}) и нажмите «Готово»."},
+        {"key": "style", "type": "text", "label": "Стиль в Roblox", "prompt": "Какой у вас стиль в Roblox?"},
+        {"key": "free", "type": "text", "label": "Как часто свободны", "prompt": "Как часто вы свободны?"},
+        {"key": "priority", "type": "text", "label": "Отложит дела ради съёмок", "prompt": "Вы сможете откладывать свои дела ради съёмок?"},
     ]},
-    "operator": {"title": "Оператор", "steps": [
-        {"key": "video", "type": "video", "label": "Видео", "min_seconds": OPERATOR_MIN_VIDEO_SECONDS, "prompt": None},
+    "operator": {"title": "Оператор",
+        "intro": ("<b>Требования:</b>\n"
+                  "• быть подписанным на наш ТГК и ТТ;\n"
+                  "• иметь ПК или ноутбук (снимающих с телефона не принимаем)."),
+        "steps": [
+        {"key": "name", "type": "text", "label": "Псевдоним или имя", "prompt": "Псевдоним или ваше имя"},
+        {"key": "age", "type": "text", "label": "Возраст", "prompt": "Ваш возраст"},
+        {"key": "exp", "type": "text", "label": "Опыт в съёмках", "prompt": "Есть ли опыт в съёмках?"},
+        {"key": "other", "type": "text", "label": "Другой проект", "prompt": "Состоите в другом проекте?"},
+        {"key": "video", "type": "video", "label": "Видео", "min_seconds": OPERATOR_MIN_VIDEO_SECONDS,
+         "prompt": "Пришлите запись из Brookhaven на публичном сервере с людьми (видео, не файлом)."},
     ]},
     "host": {"title": "Проводящий", "steps": []},
 }
@@ -5995,7 +5909,10 @@ async def _recruit_ask(message: Message, kind: str, idx: int):
     form = RECRUIT_FORMS[kind]
     step = form["steps"][idx]
     kb = _recruit_done_kb() if step["type"] == "photos" else None
-    await message.answer(_recruit_step_prompt(form, step), reply_markup=kb, parse_mode="HTML")
+    text = _recruit_step_prompt(form, step)
+    if idx == 0 and form.get("intro"):
+        text = form["intro"] + "\n\n" + text
+    await message.answer(text, reply_markup=kb, parse_mode="HTML")
 
 async def _recruit_start(kind: str, message: Message, state: FSMContext):
     uid = message.from_user.id
@@ -6464,9 +6381,8 @@ async def close_ticket_handler(call: CallbackQuery):
     try:
         await bot.send_message(
             ticket_info[0],
-            f"{ICON_LOCK} Ваша заявка <b>№{ticket_id}</b> закрыта поддержкой.\nОцените качество обслуживания:",
-            parse_mode="HTML",
-            reply_markup=rating_kb(ticket_id)
+            f"{ICON_LOCK} Ваша заявка <b>№{ticket_id}</b> закрыта поддержкой.",
+            parse_mode="HTML"
         )
     except Exception:
         pass
@@ -6567,114 +6483,10 @@ async def user_mark_solved(call: CallbackQuery):
         user_kb = await main_keyboard(call.from_user.id)
         await bot.send_message(
             call.from_user.id,
-            f"{ICON_CHECK} Рады, что вопрос решён! Заявка <b>№{ticket_id}</b> закрыта.\nОцените, пожалуйста, работу поддержки:",
-            reply_markup=rating_kb(ticket_id), parse_mode="HTML"
+            f"{ICON_CHECK} Рады, что вопрос решён! Заявка <b>№{ticket_id}</b> закрыта.", parse_mode="HTML"
         )
     except Exception as e:
         logging.warning(f"Не удалось отправить оценку по заявке №{ticket_id}: {e}")
-
-# ----------------------------------------------------------------------
-# СИСТЕМА ОЦЕНОК
-# ----------------------------------------------------------------------
-@router.callback_query(F.data.startswith("rate_"))
-async def process_rating(call: CallbackQuery):
-    await call.answer()
-    parts = call.data.split("_")
-    ticket_id = int(parts[1])
-    score = int(parts[2])
-    user_id = call.from_user.id
-
-    ticket_info = await get_ticket_info(ticket_id)
-    admin_id = ticket_info[1] if ticket_info else 0
-
-    user_is_staff = await is_support_member(user_id) or await is_main_admin(user_id)
-
-    if user_is_staff:
-        try:
-            await call.message.edit_text(f"{ICON_STAR} [СТАФФ] Вы являетесь администратором/хелпером. Оценка не учитывается в статистике.", parse_mode="HTML")
-        except TelegramBadRequest:
-            pass
-    else:
-        await save_rating_db(ticket_id, user_id, admin_id, score)
-        try:
-            await call.message.edit_text(
-                f"{ICON_STAR} Спасибо за оценку ({score}/5)! Ваше мнение учтено.\n"
-                "Если хотите рассказать, что понравилось или что улучшить, нажмите кнопку ниже (это необязательно).",
-                reply_markup=InlineKeyboardMarkup(inline_keyboard=[[IB(text="💬 Написать отзыв", callback_data=f"rfb_{ticket_id}")]]),
-                parse_mode="HTML"
-            )
-        except TelegramBadRequest:
-            pass
-
-_RFB_CANCEL_KB = InlineKeyboardMarkup(inline_keyboard=[[IB(style="danger", text="Отмена", callback_data="rfbx")]])
-
-@router.callback_query(F.data.regexp(r"^rfb_\d+$"))
-async def rating_feedback_start(call: CallbackQuery, state: FSMContext):
-    ticket_id = int(call.data.split("_")[1])
-    row = await _db_one("SELECT user_id, review FROM ratings WHERE ticket_id = %s", (ticket_id,))
-    if not row or row[0] != call.from_user.id:
-        await call.answer("Оценка не найдена.", show_alert=True)
-        return
-    if row[1]:
-        await call.answer("Отзыв уже отправлен, спасибо!", show_alert=True)
-        return
-    await state.clear()
-    await state.set_state(Form.rating_comment)
-    await state.update_data(rfb_ticket=ticket_id)
-    try:
-        await call.message.edit_reply_markup(reply_markup=None)
-    except Exception:
-        pass
-    await call.message.answer(
-        "💬 Напишите одним сообщением, что понравилось или что стоит улучшить (до 500 символов).",
-        reply_markup=_RFB_CANCEL_KB
-    )
-    await call.answer()
-
-@router.callback_query(F.data == "rfbx")
-async def rating_feedback_cancel(call: CallbackQuery, state: FSMContext):
-    if await state.get_state() == Form.rating_comment.state:
-        await state.clear()
-    try:
-        await call.message.edit_text("Хорошо, без отзыва. Спасибо за оценку!")
-    except Exception:
-        pass
-    await call.answer()
-
-@router.message(Form.rating_comment, F.text, F.chat.type == "private")
-async def rating_feedback_save(message: Message, state: FSMContext):
-    data = await state.get_data()
-    ticket_id = data.get("rfb_ticket")
-    await state.clear()
-    txt = (message.text or "").strip()
-    if not ticket_id or not txt or txt.startswith("/"):
-        await message.answer("Хорошо, без отзыва. Спасибо за оценку!")
-        return
-    txt = txt[:500]
-    row = await _db_one(
-        "UPDATE ratings SET review = %s, review_at = CURRENT_TIMESTAMP "
-        "WHERE ticket_id = %s AND user_id = %s AND (review IS NULL OR review = '') RETURNING score, admin_id",
-        (txt, ticket_id, message.from_user.id)
-    )
-    if not row:
-        await message.answer("Не удалось сохранить отзыв: оценка не найдена или отзыв уже отправлен.")
-        return
-    await message.answer("🙏 Спасибо! Ваш отзыв передан команде.")
-    agent = await _db_one("SELECT agent_number FROM admin_agents WHERE admin_id = %s", (row[1],)) if row[1] else None
-    agent_txt = f"Агент #{agent[0]}" if agent and agent[0] else "агент не указан"
-    note = (
-        f"💬 <b>Отзыв по заявке №{ticket_id}</b> · оценка {row[0]}/5 · {agent_txt}\n\n"
-        f"<i>{html.escape(txt)}</i>"
-    )
-    for aid in await get_main_admin_ids():
-        try:
-            await bot.send_message(aid, note, parse_mode="HTML")
-        except Exception as e:
-            logging.warning(f"Не удалось отправить отзыв админу {aid}: {e}")
-
-@router.message(Form.rating_comment, F.chat.type == "private")
-async def rating_feedback_not_text(message: Message):
-    await message.answer("Отправьте отзыв текстом или нажмите «Отмена».", reply_markup=_RFB_CANCEL_KB)
 
 # ----------------------------------------------------------------------
 # ДИАЛОГ В ЛС С ПОЛЬЗОВАТЕЛЕМ (ОТПРАВКА В ТЕМУ ПОДДЕРЖКИ)
@@ -6714,15 +6526,6 @@ async def user_private_message(message: Message, state: FSMContext):
 # ----------------------------------------------------------------------
 # КОМАНДА ПРОВЕРКИ ТОЧНОГО ID ТЕМЫ
 # ----------------------------------------------------------------------
-@router.message(Command("topic_id"), F.chat.id == ADMIN_CHAT_ID)
-async def check_topic_id_command(message: Message):
-    t_id = message.message_thread_id
-    await message.reply(
-        f"🔍 <b>ID текущей темы в API:</b> <code>{t_id}</code>\n\n"
-        f"<i>Сверьте это число с TOPIC_SUPPORT_ID или TOPIC_SECRETS_ID!</i>",
-        parse_mode="HTML"
-    )
-
 # ----------------------------------------------------------------------
 # КОМАНДЫ В АДМИН-ЧАТЕ
 # ----------------------------------------------------------------------
@@ -6740,224 +6543,6 @@ async def _send_long(message: Message, text: str):
 def _fmt_minutes(mins) -> str:
     m = int(mins)
     return f"{m // 60} ч. {m % 60} мин." if m >= 60 else f"{m} мин."
-
-@router.message(Command("opentickets"), F.chat.id == ADMIN_CHAT_ID)
-async def cmd_open_tickets(message: Message):
-    if not await is_main_admin(message.from_user.id):
-        await message.answer("❌ Только главные администраторы могут просматривать список открытых заявок!", parse_mode="HTML")
-        return
-
-    def _query():
-        with get_db() as conn:
-            with conn.cursor() as cur:
-                cur.execute("""
-                    SELECT ticket_id, category, user_id,
-                           EXTRACT(EPOCH FROM (CURRENT_TIMESTAMP - created_at))/60 as mins_passed
-                    FROM tickets
-                    WHERE status = 'pending'
-                    ORDER BY ticket_id ASC
-                """)
-                return cur.fetchall()
-
-    try:
-        pending_list = await asyncio.to_thread(_query)
-    except Exception as e:
-        await message.answer(f"❌ Ошибка получения тикетов из БД: {e}")
-        return
-
-    if not pending_list:
-        await message.answer("🟢 <b>Все заявки обработаны!</b> В данный момент нет открытых тикетов, ожидающих взятия.", parse_mode="HTML")
-        return
-
-    cat_names = {"complaint": "Жалоба", "appeal": "Обжалование", "question": "Вопрос", "friends": "Друзья"}
-    links = await get_ticket_links([r[0] for r in pending_list])
-
-    text = f"📋 <b>Список неразобранных заявок (ожидают хелперов): {len(pending_list)}</b>\n\n"
-    for t_id, cat, u_id, mins in pending_list:
-        cat_str = cat_names.get(cat, cat)
-        text += f"• Заявка {ticket_num_html(t_id, links.get(t_id))} ({cat_str}) — ждет <code>{_fmt_minutes(mins)}</code> | Игрок: <code>{u_id}</code>\n"
-    await _send_long(message, text)
-
-async def restore_take_card(ticket_id: int, status_line: str):
-    """Возвращает кнопку «Начать работу» на карточку тикета (после передачи)."""
-    def _q():
-        with get_db() as conn:
-            with conn.cursor() as cur:
-                cur.execute("SELECT card_msg_id, card_kind, card_text FROM tickets WHERE ticket_id = %s", (ticket_id,))
-                return cur.fetchone()
-    row = await asyncio.to_thread(_q)
-    msg_id, kind, card_text = row if row else (None, None, "")
-    base = card_text or f"Заявка <b>№{ticket_id}</b>"
-    kb = take_ticket_kb(ticket_id, nopost=await _ticket_nopost(ticket_id))
-    if msg_id:
-        try:
-            if kind == "photo":
-                await bot.edit_message_caption(chat_id=ADMIN_CHAT_ID, message_id=msg_id, caption=html_cut(base + "\n\n" + status_line, 1024), reply_markup=kb, parse_mode="HTML")
-            elif kind == "ctrl":
-                await bot.edit_message_text(chat_id=ADMIN_CHAT_ID, message_id=msg_id, text=f"👆 <i>Управление заявкой №{ticket_id}:</i>\n\n{status_line}", reply_markup=kb, parse_mode="HTML")
-            else:
-                await bot.edit_message_text(chat_id=ADMIN_CHAT_ID, message_id=msg_id, text=html_cut(base + "\n\n" + status_line, 4096), reply_markup=kb, parse_mode="HTML")
-            return
-        except TelegramBadRequest as e:
-            if "not modified" in str(e).lower():
-                return
-            logging.warning(f"Тикет #{ticket_id}: не удалось вернуть кнопку на старую карточку ({e}), отправляю новую.")
-        except Exception as e:
-            logging.warning(f"Тикет #{ticket_id}: ошибка правки карточки ({e}), отправляю новую.")
-    # запасной вариант: новая карточка с кнопкой
-    sent = await bot.send_message(
-        ADMIN_CHAT_ID, html_cut(base + "\n\n" + status_line, 4096), reply_markup=kb,
-        message_thread_id=TOPIC_SUPPORT_ID, parse_mode="HTML"
-    )
-    info = await get_ticket_info(ticket_id)
-    await map_message(sent.message_id, info[0] if info else 0, ticket_id)
-    def _upd():
-        with get_db() as conn:
-            with conn.cursor() as cur:
-                cur.execute("UPDATE tickets SET card_msg_id = %s, card_kind = 'text', link_msg_id = %s WHERE ticket_id = %s",
-                            (sent.message_id, sent.message_id, ticket_id))
-    await asyncio.to_thread(_upd)
-
-@router.message(Command("givetik"), F.chat.id == ADMIN_CHAT_ID)
-async def cmd_give_ticket(message: Message, command: CommandObject):
-    uid = message.from_user.id
-    is_main = await is_main_admin(uid)
-    if not is_main and not await is_support_member(uid):
-        return
-
-    arg = (command.args or "").strip()
-    m = re.search(r"\d+", arg)
-    if not m:
-        await message.answer("ℹ️ Использование: <code>/givetik номер_тикета</code>", parse_mode="HTML")
-        return
-    ticket_id = int(m.group())
-
-    info = await get_ticket_info(ticket_id)
-    if not info:
-        await message.answer(f"❌ Заявка №{ticket_id} не найдена.", parse_mode="HTML")
-        return
-    user_id, adm_id, status, _card = info
-    if status != 'active':
-        await message.answer(f"❌ Заявка №{ticket_id} не в работе (статус: {html.escape(str(status))}), передавать нечего.", parse_mode="HTML")
-        return
-    if adm_id != uid and not is_main:
-        await message.answer("❌ Передать тикет может только админ, который его ведёт, или главный админ.", parse_mode="HTML")
-        return
-
-    def _reset():
-        with get_db() as conn:
-            with conn.cursor() as cur:
-                cur.execute("""
-                    UPDATE tickets
-                    SET status = 'pending', admin_id = NULL, last_actor = 'user',
-                        updated_at = CURRENT_TIMESTAMP, last_unassigned_remind = CURRENT_TIMESTAMP,
-                        reminded_idle = FALSE, last_idle_remind = NULL, user_close_offered = FALSE
-                    WHERE ticket_id = %s AND status = 'active'
-                """, (ticket_id,))
-                return cur.rowcount
-    if not await asyncio.to_thread(_reset):
-        await message.answer(f"❌ Заявка №{ticket_id} уже изменилась, попробуйте ещё раз.", parse_mode="HTML")
-        return
-    await tlog(ticket_id, "system", adm_id, "transferred")   # кто вёл и отдал; новый хелпер появится записью «взял»
-
-    try:
-        await bot.send_message(
-            user_id,
-            f"🔄 Ваша заявка <b>№{ticket_id}</b> передана и ожидает нового хелпера.\n"
-            "Пожалуйста, подождите, скоро вам ответят. Писать повторно не нужно.",
-            parse_mode="HTML"
-        )
-    except Exception as e:
-        logging.warning(f"Не удалось уведомить пользователя {user_id} о передаче тикета №{ticket_id}: {e}")
-
-    try:
-        await restore_take_card(ticket_id, f"🔄 <b>Передан:</b> ожидает нового хелпера (передал {message.from_user.mention_html()}).")
-    except Exception as e:
-        logging.error(f"Тикет #{ticket_id}: не удалось вернуть карточку после передачи: {e}")
-        await message.answer(f"⚠️ Тикет передан, но карточку обновить не удалось: {html.escape(str(e))}", parse_mode="HTML")
-        return
-
-    await message.answer(f"✅ Заявка №{ticket_id} передана: теперь её может взять любой хелпер кнопкой «Начать работу».", parse_mode="HTML")
-
-@router.message(Command("worktickets"), F.chat.id == ADMIN_CHAT_ID)
-async def cmd_work_tickets(message: Message):
-    if not await is_main_admin(message.from_user.id):
-        await message.answer("❌ Только главные администраторы могут просматривать список тикетов в работе!", parse_mode="HTML")
-        return
-
-    def _query():
-        with get_db() as conn:
-            with conn.cursor() as cur:
-                cur.execute("""
-                    SELECT t.ticket_id, t.category, t.user_id, t.admin_id, a.agent_number, t.last_actor,
-                           EXTRACT(EPOCH FROM (CURRENT_TIMESTAMP - t.updated_at))/60 as mins_idle
-                    FROM tickets t
-                    LEFT JOIN admin_agents a ON t.admin_id = a.admin_id
-                    WHERE t.status = 'active'
-                    ORDER BY t.ticket_id ASC
-                """)
-                return cur.fetchall()
-
-    try:
-        work_list = await asyncio.to_thread(_query)
-    except Exception as e:
-        await message.answer(f"❌ Ошибка получения тикетов из БД: {e}")
-        return
-
-    if not work_list:
-        await message.answer("🟢 Сейчас нет тикетов в работе.", parse_mode="HTML")
-        return
-
-    cat_names = {"complaint": "Жалоба", "appeal": "Обжалование", "question": "Вопрос", "friends": "Друзья"}
-    links = await get_ticket_links([r[0] for r in work_list])
-
-    text = f"🛠 <b>Тикеты в работе: {len(work_list)}</b>\n\n"
-    for t_id, cat, u_id, adm_id, agent_no, last_actor, mins in work_list:
-        cat_str = cat_names.get(cat, cat)
-        agent_str = f"Агент #{agent_no}" if agent_no else "Агент"
-        adm_name = f'<a href="tg://user?id={adm_id}">{await get_user_label(adm_id)}</a> ({agent_str})' if adm_id else "не назначен"
-        waits = "ждёт ответа админа" if last_actor == 'user' else "ждёт ответа игрока"
-        text += (
-            f"• Заявка {ticket_num_html(t_id, links.get(t_id))} ({cat_str}) — у {adm_name}\n"
-            f"   Игрок: <code>{u_id}</code> | {waits} <code>{_fmt_minutes(mins)}</code>\n"
-        )
-    await _send_long(message, text)
-
-async def _ms_target(message: Message):
-    """Чья статистика нужна: сам автор (без аргумента) или тот, кого указали: @ник, ответ-упоминание или ID."""
-    text = message.text or ""
-    parts = text.split(maxsplit=1)
-    if len(parts) < 2:
-        return message.from_user.id
-    for ent in (message.entities or []):
-        if ent.type == "text_mention" and ent.user:
-            return ent.user.id
-    for ent in (message.entities or []):
-        if ent.type == "mention":
-            raw = text.encode("utf-16-le")[ent.offset * 2:(ent.offset + ent.length) * 2].decode("utf-16-le")
-            return await resolve_username(raw.lstrip("@"))
-    arg = parts[1].strip()
-    if re.fullmatch(r"\d{5,15}", arg):
-        return int(arg)
-    if re.fullmatch(r"@?[A-Za-z0-9_]{3,32}", arg):
-        return await resolve_username(arg)
-    return None
-
-
-@router.message(Command("mystats"), F.chat.id == ADMIN_CHAT_ID)
-async def cmd_my_stats(message: Message):
-    uid = await _ms_target(message)
-    if uid is None:
-        await message.answer("❌ Не нашёл такого игрока. Попробуйте @ник из базы бота или ответьте на его сообщение.", parse_mode="HTML")
-        return
-    sup, pub = await _ms_roles(uid)
-    if not sup:
-        who = "У вас" if uid == message.from_user.id else "У этого человека"
-        await message.answer(f"❌ {who} нет статистики: это не агент поддержки.", parse_mode="HTML")
-        return
-    text, kb = await _ms_render(uid, "sum", sup, pub, message.from_user.id)
-    await message.answer(text, parse_mode="HTML", reply_markup=kb)
-
 
 @router.callback_query(F.data.startswith("mystat:"))
 async def cb_my_stats(cb: CallbackQuery):
@@ -7095,67 +6680,6 @@ async def _ms_render(uid: int, screen: str, sup: bool, pub: bool, invoker: int) 
     return "Раздел не найден.", kb(back)
 
 
-@router.message(Command("supptop"), F.chat.id == ADMIN_CHAT_ID)
-async def cmd_supp_top(message: Message):
-    if not await is_main_admin(message.from_user.id):
-        await message.answer("❌ Только главные администраторы могут просматривать общий рейтинг поддержки!", parse_mode="HTML")
-        return
-
-    def _query():
-        with get_db() as conn:
-            with conn.cursor() as cur:
-                cur.execute("""
-                    SELECT 
-                        t.admin_id,
-                        COUNT(t.ticket_id) AS cnt,
-                        COALESCE(AVG(CASE 
-                            WHEN r.user_id != %s 
-                             AND r.user_id NOT IN (SELECT admin_id FROM main_admins) 
-                             AND r.user_id NOT IN (SELECT admin_id FROM admin_agents) 
-                            THEN r.score 
-                            ELSE NULL 
-                        END), 0) AS avg_sc,
-                        a.agent_number
-                    FROM tickets t
-                    LEFT JOIN ratings r ON t.ticket_id = r.ticket_id
-                    LEFT JOIN admin_agents a ON t.admin_id = a.admin_id
-                    WHERE t.admin_id IS NOT NULL AND t.status = 'closed'
-                    GROUP BY t.admin_id, a.agent_number
-                    ORDER BY avg_sc DESC, cnt DESC
-                """, (OWNER_ID,))
-                return cur.fetchall()
-
-    try:
-        top_list = await filter_in_admin_chat(await asyncio.to_thread(_query))
-    except Exception as e:
-        await message.answer(f"❌ Ошибка получения топа поддержки: {e}")
-        return
-
-    if not top_list:
-        await message.answer("📭 В базе пока нет данных о закрытых тикетах агентов поддержки.", parse_mode="HTML")
-        return
-
-    medials = ["🥇", "🥈", "🥉"]
-    text = "🏆 <b>Общий рейтинг команды поддержки:</b>\n\n"
-
-    for idx, (adm_id, cnt, avg_sc, agent_no) in enumerate(top_list, 1):
-        medal = medials[idx - 1] if idx <= 3 else f"<b>{idx}.</b>"
-        agent_str = f" [Агент #{agent_no}]" if agent_no else ""
-        try:
-            chat_info = await bot.get_chat(adm_id)
-            name = chat_info.full_name
-        except Exception:
-            name = f"ID: {adm_id}"
-
-        avg_formatted = round(float(avg_sc), 2)
-        text += (
-            f"{medal} <b>{html.escape(name)}</b>{agent_str}\n"
-            f"   ⭐ Оценка: <b>{avg_formatted} / 5.0</b> | 🔒 Закрыто тикетов: <code>{cnt}</code>\n\n"
-        )
-
-    await message.answer(text, parse_mode="HTML")
-
-
 @router.message(Command("note"), F.chat.id == ADMIN_CHAT_ID)
 async def cmd_admin_note(message: Message):
     if not await is_support_member(message.from_user.id) and not await is_main_admin(message.from_user.id):
@@ -7231,53 +6755,6 @@ async def cmd_admin_note(message: Message):
     sent = await message.answer(confirm_text, parse_mode="HTML")
     if ticket_id:
         await map_message(sent.message_id, user_id, ticket_id)
-
-@router.message(Command("deletenote"), F.chat.id == ADMIN_CHAT_ID)
-async def cmd_delete_note(message: Message):
-    if not await is_main_admin(message.from_user.id):
-        await message.answer("❌ Только главные администраторы могут удалять заметки!", parse_mode="HTML")
-        return
-
-    user_id = None
-    if message.reply_to_message:
-        replied_msg = message.reply_to_message
-        mapping = await get_user_by_group_msg(replied_msg.message_id)
-        if mapping:
-            user_id = mapping[0]
-
-        raw_text = replied_msg.text or replied_msg.caption or ""
-        if not user_id and raw_text:
-            match_id = re.search(r"ID:?\s*(\d+)", raw_text, re.IGNORECASE)
-            if match_id:
-                user_id = int(match_id.group(1))
-
-    if not user_id:
-        await message.answer("❌ Не удалось определить пользователя. Ответьте этой командой (Reply) на тикет или сообщение игрока!", parse_mode="HTML")
-        return
-
-    user_notes = await get_user_notes(user_id)
-    if not user_notes:
-        await message.answer(f"📭 У пользователя <code>{user_id}</code> нет постоянных заметок.", parse_mode="HTML")
-        return
-
-    args = message.text.split(maxsplit=1)
-    if len(args) < 2 or not args[1].strip().isdigit():
-        lines = [f"• <b>[#{n_id}]</b> <i>{html.escape(n_txt)}</i>" for n_id, n_txt, _ in user_notes]
-        notes_str = "\n".join(lines)
-        await message.answer(
-            f"ℹ️ <b>Укажите номер заметки для удаления!</b>\n\n"
-            f"Список заметок пользователя <code>{user_id}</code>:\n{notes_str}\n\n"
-            f"Использование: <code>/deletenote [номер]</code> (например: <code>/deletenote {user_notes[0][0]}</code>)",
-            parse_mode="HTML"
-        )
-        return
-
-    target_note_id = int(args[1].strip())
-    success = await delete_user_note_by_id(target_note_id, user_id)
-    if success:
-        await message.answer(f"✅ Заметка <b>[#{target_note_id}]</b> по пользователю <code>{user_id}</code> успешно удалена!", parse_mode="HTML")
-    else:
-        await message.answer(f"❌ Заметка <b>[#{target_note_id}]</b> не найдена у пользователя <code>{user_id}</code>.", parse_mode="HTML")
 
 @router.message(Command("news"), F.chat.id == ADMIN_CHAT_ID)
 async def cmd_news_broadcast(message: Message):
@@ -8231,15 +7708,6 @@ def _cmds_pages(is_owner: bool) -> list:
     return pages
 
 
-@router.message(Command("commands"), F.chat.type == "private")
-async def cmd_commands_list(message: Message):
-    if not await is_main_admin(message.from_user.id):
-        return
-    is_owner = bool(OWNER_ID and message.from_user.id == OWNER_ID)
-    for p in _cmds_pages(is_owner):
-        await message.answer(p.strip(), parse_mode="HTML")
-
-
 # ───────── Пак тгп-эмодзи из папки emoji_pack на GitHub (/emojipack) ─────────
 EMOJI_PACK_RAW = os.getenv("EMOJI_PACK_RAW", "https://raw.githubusercontent.com/kubskis/support-bot/main/emoji_pack")
 EMOJI_IDS_ORIG = dict(EMOJI_IDS)
@@ -8521,138 +7989,6 @@ async def emoji_pack_autosync():
             pass
     finally:
         _pack_busy = False
-
-
-@router.message(Command("emojipack"), F.chat.type == "private")
-async def cmd_emojipack(message: Message):
-    """/emojipack — статус; sync [force] — залить/обновить пак с GitHub; on|off — использовать пак в боте; name <имя>."""
-    global _pack_busy
-    if not OWNER_ID or message.from_user.id != OWNER_ID:
-        return
-    parts = (message.text or "").split()
-    arg = parts[1].lower() if len(parts) > 1 else ""
-    if arg == "sync":
-        if _pack_busy:
-            await message.answer("⏳ Синхронизация уже идёт.")
-            return
-        _pack_busy = True
-        await message.answer("⏳ Синхронизирую пак с GitHub…")
-        try:
-            rep = await sync_emoji_pack(force=(len(parts) > 2 and parts[2].lower() == "force"))
-            await message.answer(rep, parse_mode="HTML", link_preview_options=LinkPreviewOptions(is_disabled=True))
-        except Exception as e:
-            await message.answer(f"{ICON_CROSS} Не удалось: {html.escape(str(e))[:700]}", parse_mode="HTML")
-        finally:
-            _pack_busy = False
-        return
-    if arg == "anim" and len(parts) > 2 and parts[2].lower() in ("on", "off"):
-        await set_setting("emoji_pack_anim", "1" if parts[2].lower() == "on" else "0")
-        if await _get_setting_raw("emoji_pack_on", "0") == "1":
-            _apply_pack_ids(await _pack_effective_ids())
-        await message.answer(f"{ICON_CHECK} Анимированные эмодзи: {'включены' if parts[2].lower() == 'on' else 'выключены (статичные)'}.", parse_mode="HTML")
-        return
-    if arg in ("on", "off"):
-        if arg == "on":
-            ids = await _pack_effective_ids()
-            if not ids:
-                await message.answer("Сначала выполните <code>/emojipack sync</code>.", parse_mode="HTML")
-                return
-            await set_setting("emoji_pack_on", "1")
-            _apply_pack_ids(ids)
-            await message.answer(f"{ICON_CHECK} Бот использует эмодзи из вашего пака ({len(ids)} шт.).", parse_mode="HTML")
-        else:
-            await set_setting("emoji_pack_on", "0")
-            _clear_pack_ids()
-            await message.answer(f"{ICON_CHECK} Возвращены прежние тгп-эмодзи.", parse_mode="HTML")
-        return
-    try:
-        nm = ", ".join([await _pack_name(p) for p in ("tohs", "tohsc")])
-    except Exception as e:
-        nm = f"— ({e})"
-    on = await _get_setting_raw("emoji_pack_on", "0") == "1"
-    cnt = len(await _pack_effective_ids())
-    await message.answer(
-        f"<b>Пак тгп-эмодзи</b>\nНабор: <code>{html.escape(nm)}</code>\nЭмодзи в паках: {cnt}\nИспользуется ботом: {'да' if on else 'нет'}\n\n"
-        "<code>/emojipack sync</code> — создать/обновить пак из папки emoji_pack на GitHub\n"
-        "<code>/emojipack sync force</code> — перезалить все иконки\n"
-        "<code>/emojipack on</code> / <code>off</code> — подставлять эмодзи из паков в тексты бота\n"
-        "<code>/emojipack anim on</code> / <code>off</code> — анимированные или статичные",
-        parse_mode="HTML")
-
-
-@router.message(Command("theme"), F.chat.type == "private")
-async def cmd_theme(message: Message):
-    """/theme — статус; /theme winter — зимнее оформление (без срока); /theme off — вернуть основное."""
-    if not await is_main_admin(message.from_user.id):
-        return
-    parts = (message.text or "").split()[1:]
-    note = ""
-    if parts:
-        arg = parts[0].lower()
-        if arg in ("off", "stop"):
-            await set_setting("event_mode", "")
-            await set_setting("event_until", "0")
-            await alog(message.from_user.id, "event", "", "off")
-            note = "Зимнее оформление выключено, сайт в основном оформлении.\n\n"
-        elif arg in ("winter", "on"):
-            await set_setting("event_mode", "winter")
-            await set_setting("event_until", "0")
-            await alog(message.from_user.id, "event", "winter", "без срока")
-            note = "Зимнее оформление включено. Выключить: /theme off\n\n"
-        else:
-            note = f"{ICON_CROSS} Неизвестная команда.\n\n"
-        _EVENT_CACHE["t"] = 0.0
-        _SITE_FLAGS["t"] = 0.0
-    ev = await current_event()
-    status = "включено: <b>зима</b>" if ev == "winter" else "выключено (основное оформление)"
-    await message.answer(
-        f"{note}🎨 <b>Оформление сайта:</b> {status}\n\n"
-        "<code>/theme winter</code> — включить зимнее оформление\n"
-        "<code>/theme off</code> — выключить\n\n"
-        "Зимнее оформление не выключается само, только командой <code>/theme off</code>.",
-        parse_mode="HTML")
-
-@router.message(Command("monitor"), F.chat.type == "private")
-async def cmd_monitor(message: Message):
-    """Сводка состояния бота для главных админов."""
-    if not await is_main_admin(message.from_user.id):
-        return
-    async def probe(coro, timeout=15):
-        t0 = time.time()
-        try:
-            await asyncio.wait_for(coro, timeout=timeout)
-            return f"ок, {int((time.time() - t0) * 1000)} мс"
-        except Exception as e:
-            return f"❌ {type(e).__name__}"
-    now = time.time()
-    lines = ["🩺 <b>Состояние бота</b>", ""]
-    lines.append(f"• Telegram Bot API: {await probe(bot.get_me())}")
-    lines.append(f"• База данных: {await probe(_db_one('SELECT 1'))}")
-    if userbot:
-        lines.append("• Юзербот: " + ("подключён" if userbot.is_connected() else "❌ не подключён"))
-    else:
-        lines.append("• Юзербот: не настроен")
-    lines.append(f"• Работает без перезапуска: {_fmt_minutes(now - _STARTED_AT)}")
-    if _health["bad_since"] is not None:
-        lines.append(f"• ⚠️ Сейчас сбой уже {_fmt_minutes(now - _health['bad_since'])}: {html.escape(_health['reason'])}")
-    else:
-        lines.append("• Сторож здоровья: всё хорошо")
-    lines.append(f"• Ошибок в обработчиках за час: {len([t for t in _ERR_TIMES if now - t < 3600])}")
-    lines.append(f"• Фоновых задач работает: {len(_BG_TASKS)}")
-    try:
-        rows = await _db_all(
-            "SELECT EXTRACT(EPOCH FROM ts), action, details FROM admin_log WHERE action IN ('incident', 'restart') "
-            "AND ts > CURRENT_TIMESTAMP - INTERVAL '24 hours' ORDER BY id DESC LIMIT 5")
-    except Exception:
-        rows = []
-    if rows:
-        lines += ["", "<b>Происшествия за сутки:</b>"]
-        for ts, act, det in rows:
-            when = datetime.fromtimestamp(float(ts), MSK_TZ).strftime("%d.%m %H:%M")
-            lines.append(f"• {when} {'запуск' if act == 'restart' else 'сбой'}: {html.escape(str(det or ''))[:120]}")
-    lines += ["", "<i>Если бот выключится совсем, он не сможет написать сам. Для мгновенного сообщения подключите внешний монитор "
-                  "(например UptimeRobot) на адрес /health сайта: он ответит ошибкой при сбое.</i>"]
-    await message.answer("\n".join(lines), parse_mode="HTML")
 
 
 # ----------------------------------------------------------------------
@@ -8947,8 +8283,7 @@ async def reminder_worker():
                         u_id,
                         f"{ICON_LOCK} Ваша заявка <b>№{t_id}</b> автоматически закрыта в связи с отсутствием активности в течение 24 часов.\n"
                         "Если у вас остались вопросы, вы всегда можете открыть новый тикет через меню!",
-                        parse_mode="HTML",
-                        reply_markup=rating_kb(t_id)
+                        parse_mode="HTML"
                     )
                     await bot.send_message(
                         ADMIN_CHAT_ID,
@@ -9760,8 +9095,7 @@ async def handle_adm_close(request):
     await close_ticket_db(tid, status="closed", admin_id=info[1] or uid)   # заслуга остаётся у хелпера, который вёл обращение
     await alog(uid, "ticket_close", f"№{tid}", "с сайта")
     try:
-        await bot.send_message(info[0], f"{ICON_LOCK} Ваша заявка <b>№{tid}</b> закрыта поддержкой.\nОцените качество обслуживания:",
-                               parse_mode="HTML", reply_markup=rating_kb(tid))
+        await bot.send_message(info[0], f"{ICON_LOCK} Ваша заявка <b>№{tid}</b> закрыта поддержкой.", parse_mode="HTML")
     except Exception:
         pass
     await mark_ticket_card_closed(tid, f"🔒 <b>Заявка №{tid} закрыта</b> главным админом через сайт (Агент #{agent_no}).")
