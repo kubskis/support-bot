@@ -23,7 +23,7 @@
   - **aiohttp**: веб-сервер на `PORT` (по умолчанию 3000). Отдаёт сайт и JSON-API `/api/*`;
 - Деплой: BotHost из ветки main. В репозитории нет конфигурации хостинга, поэтому деплой не проверено по коду; известно только со слов задачи.
 - Переменные окружения, которые читает код: `BOT_TOKEN`, `ADMIN_ID` (владелец, `OWNER_ID`), `DATABASE_URL` / `DB_*`, `TELEGRAM_API_ID`, `TELEGRAM_API_HASH`, `USER_SESSION_STRING`, `SESSION_SECRET` (подпись сессий входа в кабинет), `SITE_URL`, `SUB_CHANNEL`, `PORT`, `EMOJI_PACK_RAW`, `TGP_EMOJI_BUTTONS`, `TGP_EMOJI_TEXT`.
-- Группа стаффа задана константой `ADMIN_CHAT_ID` в `main.py`. Внутри неё работают темы (топики): `TOPIC_SUPPORT_ID`, `TOPIC_INFO_ID` (чёрный список и информация), `TOPIC_SECRETS_ID`.
+- Группа стаффа: `ADMIN_CHAT_ID` в `main.py` (по умолчанию `-1003522510756`, можно переопределить переменной окружения `ADMIN_CHAT_ID` на хосте без пересборки). Внутри неё работают темы (топики): `TOPIC_SUPPORT_ID`, `TOPIC_INFO_ID` (чёрный список и информация), `TOPIC_SECRETS_ID`.
 
 ---
 

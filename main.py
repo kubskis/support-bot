@@ -48,7 +48,7 @@ from telethon.errors import FloodWaitError, MessageNotModifiedError, MessageIdIn
 # НАСТРОЙКИ И ОКРУЖЕНИЕ
 # ----------------------------------------------------------------------
 BOT_TOKEN = os.getenv("BOT_TOKEN")
-ADMIN_CHAT_ID = -1003995930989  # ID группы поддержки
+ADMIN_CHAT_ID = int(os.getenv("ADMIN_CHAT_ID") or -1003522510756)   # ID группы поддержки; на хосте можно задать переменной ADMIN_CHAT_ID без пересборки
 STAFF_DELAY_SECONDS = 30        # 1-я стадия: только стафф (группа)
 PRELINK_DELAY_SECONDS = 30      # 2-я стадия: стафф + «Предссылки» (личка)
 CHANNEL_DELAY_SECONDS = STAFF_DELAY_SECONDS + PRELINK_DELAY_SECONDS  # 3-я стадия: канал (через 60 сек. после группы)
