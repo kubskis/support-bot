@@ -3324,9 +3324,8 @@ async def _start_welcome(message: Message, state: FSMContext):
 
     custom = await get_welcome_html()
     welcome_caption = custom or WELCOME_DEFAULT
-    welcome_caption += await _event_line()
 
-    for caption in ([welcome_caption] if not custom else [welcome_caption, WELCOME_DEFAULT + await _event_line()]):
+    for caption in ([welcome_caption] if not custom else [welcome_caption, WELCOME_DEFAULT]):
         # если собственный текст Telegram не принял (редкая ошибка разметки), показываем стандартный, а не молчим
         if os.path.exists(PHOTO_FILENAME):
             try:
@@ -7365,10 +7364,6 @@ async def current_event() -> str:
         name = _EVENT_CACHE["name"]
     _EVENT_CACHE.update(t=now, name=name)
     return name
-
-async def _event_line() -> str:
-    ev = await current_event()
-    return ("\n\n" + EVENTS[ev]["line"]) if ev else ""
 
 
 async def _send_rich_raw(chat_id, rich_message: dict, reply_markup: dict = None) -> str:
