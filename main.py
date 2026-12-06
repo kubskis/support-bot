@@ -5743,6 +5743,9 @@ async def notify_recruit_open(kind: str, admin_id: int = 0):
 ACTOR_MIN_PHOTOS = 3              # актёр: минимум фото
 OPERATOR_MIN_VIDEO_SECONDS = 25   # оператор: минимальная длина видео
 RECRUIT_MAX_PHOTOS = 10           # больше фото в одной анкете не принимаем
+RECRUIT_MAX_VIDEOS = 5            # больше видео в одной анкете не принимаем
+_REC_LOCKS: Dict[int, "asyncio.Lock"] = {}     # по человеку: альбом приходит пачкой сообщений одновременно
+_REC_TOKEN: Dict[int, int] = {}                # номер последнего медиа: ответ шлёт только последнее сообщение альбома
 
 RECRUIT_FORMS = {
     "actor": {"title": "Актёр",
@@ -5817,7 +5820,8 @@ def _recruit_step_prompt(form: dict, step: dict) -> str:
         return (f"📷 Пришлите фото (не меньше {step.get('min', 1)}, не больше {RECRUIT_MAX_PHOTOS}). "
                 "Когда отправите все, нажмите «Готово».")
     if step["type"] == "video":
-        return f"🎬 Пришлите видео (не короче {step.get('min_seconds', 1)} сек). Именно видео, не файлом."
+        return (f"🎬 Пришлите видео (каждое не короче {step.get('min_seconds', 1)} сек, можно несколько, не больше {RECRUIT_MAX_VIDEOS}). "
+                "Именно видео, не файлом. Когда отправите все, нажмите «Готово».")
     return "Ваш ответ:"
 
 def _recruit_done_kb():
@@ -5826,7 +5830,7 @@ def _recruit_done_kb():
 async def _recruit_ask(message: Message, kind: str, idx: int):
     form = RECRUIT_FORMS[kind]
     step = form["steps"][idx]
-    kb = _recruit_done_kb() if step["type"] == "photos" else None
+    kb = _recruit_done_kb() if step["type"] in ("photos", "video") else None
     text = _recruit_step_prompt(form, step)
     if idx == 0 and form.get("intro"):
         text = form["intro"] + "\n\n" + text
@@ -5851,7 +5855,7 @@ async def _recruit_start(kind: str, message: Message, state: FSMContext, user=No
         return
     await state.clear()
     await state.set_state(RecruitStates.answering)
-    await state.update_data(rk=kind, ri=0, ra={}, rphotos=[], rvideo="", rvideo_sec=0, rgroup="")
+    await state.update_data(rk=kind, ri=0, ra={}, rphotos=[], rvideos=[])
     await _recruit_ask(message, kind, 0)
 
 async def start_actor_apply(message: Message, state: FSMContext):
@@ -5913,37 +5917,53 @@ async def recruit_answer(message: Message, state: FSMContext):
         answers[step["key"]] = message.text.strip()
         await state.update_data(ra=answers)
         await _recruit_advance(message, state, message.from_user)
-    elif step["type"] == "photos":
-        if not message.photo:
-            await message.answer(f"{ICON_CROSS} Нужны именно фото. Отправьте их сюда и нажмите «Готово».", parse_mode="HTML")
-            return
-        photos = list(data.get("rphotos", []))
-        if len(photos) >= RECRUIT_MAX_PHOTOS:
-            await message.answer(f"{ICON_WARN} Больше {RECRUIT_MAX_PHOTOS} фото принять не могу. Нажмите «Готово».", reply_markup=_recruit_done_kb(), parse_mode="HTML")
-            return
-        photos.append(message.photo[-1].file_id)
-        await state.update_data(rphotos=photos)
-        gid = message.media_group_id or ""
-        if gid and gid == data.get("rgroup"):
-            return          # альбом приходит по одной фото: отвечаем один раз на весь альбом
-        await state.update_data(rgroup=gid)
-        need = int(step.get("min", 1))
-        tail = "Можно нажать «Готово»." if len(photos) >= need else f"Нужно ещё хотя бы {need - len(photos)}."
-        await message.answer(f"{ICON_CHECK} Фото принято: {len(photos)}. {tail}", reply_markup=_recruit_done_kb(), parse_mode="HTML")
-    elif step["type"] == "video":
-        vid = message.video or message.video_note
-        if not vid:
-            await message.answer(f"{ICON_CROSS} Нужно видео. Отправьте его как видео, а не файлом.", parse_mode="HTML")
-            return
-        need = int(step.get("min_seconds", 1))
-        dur = int(getattr(vid, "duration", 0) or 0)
-        if dur < need:
-            await message.answer(
-                f"{ICON_CROSS} Видео слишком короткое: {dur} сек. Нужно не меньше {need} сек. Пришлите другое видео.",
-                parse_mode="HTML")
-            return
-        await state.update_data(rvideo=vid.file_id, rvideo_sec=dur, rvideo_note=bool(message.video_note))
-        await _recruit_advance(message, state, message.from_user)
+    elif step["type"] in ("photos", "video"):
+        await _recruit_media(message, state, step)
+
+async def _recruit_media(message: Message, state: FSMContext, step: dict):
+    """Фото или видео. Альбом приходит отдельными сообщениями одновременно: считаем под замком, отвечаем один раз."""
+    uid = message.from_user.id
+    is_photo = step["type"] == "photos"
+    vid = None if is_photo else (message.video or message.video_note)
+    if is_photo and not message.photo:
+        await message.answer(f"{ICON_CROSS} Нужны именно фото. Отправьте их сюда и нажмите «Готово».", parse_mode="HTML")
+        return
+    if not is_photo and not vid:
+        await message.answer(f"{ICON_CROSS} Нужно видео. Отправьте его как видео, а не файлом.", parse_mode="HTML")
+        return
+    lock = _REC_LOCKS.setdefault(uid, asyncio.Lock())
+    async with lock:
+        data = await state.get_data()
+        key, limit = ("rphotos", RECRUIT_MAX_PHOTOS) if is_photo else ("rvideos", RECRUIT_MAX_VIDEOS)
+        items = list(data.get(key, []))
+        if len(items) >= limit:
+            reply = f"{ICON_WARN} Больше {limit} {'фото' if is_photo else 'видео'} принять не могу. Нажмите «Готово»."
+        else:
+            reply = None
+            if is_photo:
+                items.append(message.photo[-1].file_id)
+            else:
+                need = int(step.get("min_seconds", 1))
+                dur = int(getattr(vid, "duration", 0) or 0)
+                if dur < need:
+                    await message.answer(
+                        f"{ICON_CROSS} Видео слишком короткое: {dur} сек. Нужно не меньше {need} сек. Пришлите другое видео.",
+                        parse_mode="HTML")
+                    return
+                items.append({"id": vid.file_id, "sec": dur, "note": bool(message.video_note)})
+            await state.update_data(**{key: items})
+        token = _REC_TOKEN.get(uid, 0) + 1
+        _REC_TOKEN[uid] = token
+        count = len(items)
+    if message.media_group_id:
+        await asyncio.sleep(1.2)          # ждём остальной альбом
+        if _REC_TOKEN.get(uid) != token:
+            return                        # пришло ещё медиа: ответит последнее
+    if reply is None:
+        need = int(step.get("min", 1)) if is_photo else 1
+        tail = "Можно нажать «Готово»." if count >= need else f"Нужно ещё хотя бы {need - count}."
+        reply = f"{ICON_CHECK} {'Фото' if is_photo else 'Видео'} принято: {count}. {tail}"
+    await message.answer(reply, reply_markup=_recruit_done_kb(), parse_mode="HTML")
 
 @router.callback_query(F.data == "rec_done", RecruitStates.answering)
 async def recruit_done(call: CallbackQuery, state: FSMContext):
@@ -5954,12 +5974,15 @@ async def recruit_done(call: CallbackQuery, state: FSMContext):
         await call.answer()
         return
     step = form["steps"][idx]
-    if step["type"] != "photos":
+    if step["type"] not in ("photos", "video"):
         await call.answer()
         return
-    have, need = len(data.get("rphotos", [])), int(step.get("min", 1))
+    if step["type"] == "photos":
+        have, need, what = len(data.get("rphotos", [])), int(step.get("min", 1)), "фото"
+    else:
+        have, need, what = len(data.get("rvideos", [])), 1, "видео"
     if have < need:
-        await call.answer(f"Нужно не меньше {need} фото, сейчас {have}.", show_alert=True)
+        await call.answer(f"Нужно не меньше {need} {what}, сейчас {have}.", show_alert=True)
         return
     try:
         await call.message.edit_reply_markup(reply_markup=None)
@@ -5983,7 +6006,7 @@ async def _recruit_submit(message: Message, state: FSMContext, user):
         await state.clear()
         await message.answer(_APP_PENDING_TEXT, reply_markup=await main_keyboard(user.id), parse_mode="HTML")
         return
-    photos, vid = list(data.get("rphotos", [])), data.get("rvideo", "")
+    photos, vids = list(data.get("rphotos", [])), list(data.get("rvideos", []))
     lines = []
     n = 0
     for st in form["steps"]:
@@ -5993,8 +6016,8 @@ async def _recruit_submit(message: Message, state: FSMContext, user):
     media_line = ""
     if photos:
         media_line += f"\n📷 <b>Фото:</b> {len(photos)} шт. (ниже)"
-    if vid:
-        media_line += f"\n🎬 <b>Видео:</b> {int(data.get('rvideo_sec', 0))} сек (ниже)"
+    if vids:
+        media_line += f"\n🎬 <b>Видео:</b> {len(vids)} шт. (ниже)"
     text = (
         f"📝 <b>Новая заявка: {html.escape(form['title'])}</b>\n\n"
         f"👤 От: {get_user_mention(user)}\n🆔 ID: <code>{user.id}</code>\n👤 Username: @{html.escape(user.username)}\n"
@@ -6005,11 +6028,11 @@ async def _recruit_submit(message: Message, state: FSMContext, user):
     try:
         if photos:
             await bot.send_media_group(ADMIN_CHAT_ID, media=[InputMediaPhoto(media=p) for p in photos])
-        if vid:
-            if data.get("rvideo_note"):
-                await bot.send_video_note(ADMIN_CHAT_ID, vid)
+        for v in vids:
+            if v.get("note"):
+                await bot.send_video_note(ADMIN_CHAT_ID, v["id"])
             else:
-                await bot.send_video(ADMIN_CHAT_ID, vid)
+                await bot.send_video(ADMIN_CHAT_ID, v["id"])
     except Exception as e:
         logging.error(f"Анкета {kind} от {user.id}: не удалось переслать медиа: {e}")
         await bot.send_message(ADMIN_CHAT_ID, f"{ICON_WARN} Не удалось переслать фото или видео анкеты, попросите их у человека лично.", parse_mode="HTML")
