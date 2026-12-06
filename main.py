@@ -729,24 +729,6 @@ async def _mention_html(uid: int) -> str:
     _mention_cache[uid] = (m, time.time())
     return m
 
-async def _bl_call_topic(topic_id: int, text_html: str, list_mid=None):
-    """Созыв стаффа в тему чёрного списка (как в предссылках): отметки по 5 в сообщении + ссылка на закреплённый список."""
-    if TEST_MODE_ON:
-        return
-    staff = await get_staff_ids()
-    link = ""
-    if list_mid and str(ADMIN_CHAT_ID).startswith("-100"):
-        link = f'\n\n<a href="https://t.me/c/{str(ADMIN_CHAT_ID)[4:]}/{list_mid}">📋 Открыть чёрный список</a>'
-    mentions = [await _mention_html(u) for u in staff]
-    chunks = [mentions[i:i + 5] for i in range(0, len(mentions), 5)] or [[]]
-    for idx, chunk in enumerate(chunks):
-        body = (f"🔔 🚫 {text_html}{link}\n\n" if idx == 0 else "") + ("👥 " + " ".join(chunk) if chunk else "")
-        try:
-            await bot.send_message(chat_id=ADMIN_CHAT_ID, text=body.strip(),
-                                   parse_mode="HTML", link_preview_options=LinkPreviewOptions(is_disabled=True))
-        except Exception as e:
-            logging.warning(f"Созыв в чёрный список (тема {topic_id}): {e}")
-
 async def get_user_label(uid: int) -> str:
     """@юзернейм, а если его нет, то имя (HTML-экранированное); если не найден, «Неизвестно»."""
     try:
@@ -2856,7 +2838,6 @@ def access_kb():
         [IB(text="🎯 Ответственные по наборам", callback_data="rec_manage")],
         [IB(text="🧪 Тестеры", callback_data="tst_manage")],
         [IB(text="👑 Главные админы", callback_data="manage_main_admins")],
-        [IB(text="🚫 Внести игрока в ЧС", callback_data="bl_add")],
         [IB(text="🔙 Назад", callback_data="back_to_adm")],
     ])
 
@@ -7449,7 +7430,7 @@ async def adm_access_screen(call: CallbackQuery):
         await call.answer("❌ Нет доступа", show_alert=True)
         return
     await call.message.edit_text(
-        "👥 <b>Доступ</b>\n\nНаборы, наблюдатели, главные админы и чёрный список.",
+        "👥 <b>Доступ</b>\n\nНаборы, ответственные, тестеры и главные админы.",
         reply_markup=access_kb(), parse_mode="HTML")
     await call.answer()
 
@@ -7562,7 +7543,6 @@ _CMD_REGISTRY = [
     ]),
     ("🛠 Чат админов/поддержки (только в рабочей группе)", False, [
         ("/mystats", "моя статистика поддержки (агент/гл. админ)"),
-        ("/blremove ник", "убрать игрока из чёрного списка (гл. админ или тот, кто внёс; внесение: меню секреток → «🚫 Внести игрока в ЧС»)"),
         ("/antiraid", "антирейд: порог, щит, проверка новичков, тест оповещения, права бота (гл. админ, ЛС или чат стаффа)"),
         ("/givetik №", "передать тикет другому хелперу"),
         ("/note текст", "заметка игроку (Reply на тикет/сообщение)"),
@@ -9165,17 +9145,6 @@ async def main():
     except Exception as e:
         logging.error(f"Антирейд не подключён: {e}")
         _su("Антирейд", False, e)
-    try:
-        import blacklist_mod
-        blacklist_mod.setup(dp, bot, get_db, is_main_admin, is_main_admin, lookup_roblox, ADMIN_CHAT_ID, [0], call_fn=_bl_call_topic)
-        await blacklist_mod.init_tables()
-        asyncio.create_task(blacklist_mod.rebuild())
-        asyncio.create_task(blacklist_mod.run_seed(OWNER_ID))
-        logging.info("Чёрный список подключён.")
-        _su("Чёрный список", True)
-    except Exception as e:
-        logging.error(f"Чёрный список не подключён: {e}")
-        _su("Чёрный список", False, e)
     await web_server()
     await setup_bot_commands(bot)
     await load_emoji_pack_setting()
