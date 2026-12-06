@@ -5854,7 +5854,7 @@ RECRUIT_FORMS = {
         {"key": "exp", "type": "text", "label": "Опыт в съёмках", "prompt": "Есть ли опыт в съёмках?"},
         {"key": "other", "type": "text", "label": "Другой проект", "prompt": "Состоите в другом проекте?"},
         {"key": "video", "type": "video", "label": "Видео", "min_seconds": OPERATOR_MIN_VIDEO_SECONDS,
-         "prompt": "Пришлите запись из Brookhaven на публичном сервере с людьми (видео, не файлом)."},
+         "prompt": "Пришлите запись от 30 секунд в Brookhaven на публичном сервере с людьми (видео, не файлом)."},
     ]},
     "host": {"title": "Проводящий", "steps": []},
 }
