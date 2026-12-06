@@ -1445,7 +1445,7 @@ def _is_flow_state(st) -> bool:
     return bool(st) and not str(st).startswith(_FLOW_EXCLUDE)
 
 def _menu_texts() -> set:
-    names = [BTN_QUESTION, BTN_ACTOR_APPLY, BTN_OPERATOR_APPLY, BTN_HOST_APPLY,
+    names = [BTN_QUESTION, BTN_RECRUIT,
              BTN_ADMIN_PANEL, BTN_REFRESH, BTN_SHOP]
     out = set()
     for n in names:
@@ -2796,9 +2796,7 @@ class TesterStates(StatesGroup):
 # КЛАВИАТУРЫ
 # ----------------------------------------------------------------------
 BTN_QUESTION = "❓ Задать вопрос"
-BTN_ACTOR_APPLY = "🎭 Набор: актёр"
-BTN_OPERATOR_APPLY = "🎥 Набор: оператор"
-BTN_HOST_APPLY = "🎤 Набор: проводящий"
+BTN_RECRUIT = "📝 Наборы"
 BTN_ADMIN_PANEL = "⚙ Админ-панель"
 BTN_REFRESH = "🔄 Перезагрузить меню"
 BTN_SHOP = "💎 Платные услуги"
@@ -2813,8 +2811,7 @@ def btn_texts(btn: str) -> list:
 async def main_keyboard(user_id: int):
     keyboard = [
         [KB(text=BTN_QUESTION)],
-        [KB(text=BTN_ACTOR_APPLY), KB(text=BTN_OPERATOR_APPLY)],
-        [KB(text=BTN_HOST_APPLY)],
+        [KB(text=BTN_RECRUIT)],
         [KB(text=BTN_SHOP)],
         [KB(text=BTN_REFRESH)],
     ]
@@ -2826,8 +2823,7 @@ async def main_keyboard(user_id: int):
 
 async def admin_panel_kb():
     return InlineKeyboardMarkup(inline_keyboard=[
-        [IB(text="📊 Статистика", callback_data="adm_stats"),
-         IB(text="👥 Доступ", callback_data="adm_access")],
+        [IB(text="👥 Доступ", callback_data="adm_access")],
         [IB(text="💎 Платные услуги", callback_data="adm_pay"),
          IB(text="⚙️ Система", callback_data="adm_system")],
     ])
@@ -2860,11 +2856,8 @@ async def recruit_kb():
 
 async def system_kb():
     maint_icon, maint_word = ("🔴", "ВКЛЮЧЁН") if MAINTENANCE_ON else ("🟢", "Выкл")
-    ds_on = (await get_setting("daily_summary", "true")) == "true"
     return InlineKeyboardMarkup(inline_keyboard=[
         [IB(text=f"{maint_icon} Тех. перерыв: {maint_word}", callback_data="toggle_maintenance")],
-        [IB(text=f"{'🟢' if ds_on else '🔴'} Ежедневная сводка: {'Вкл' if ds_on else 'Выкл'}", callback_data="toggle_daily_summary"),
-         IB(text="📨 Сводка сейчас", callback_data="daily_summary_now")],
         [IB(text="👋 Приветствие бота", callback_data="adm_welcome")],
         [IB(text="🔙 Назад", callback_data="back_to_adm")]
     ])
@@ -5750,6 +5743,9 @@ async def notify_recruit_open(kind: str, admin_id: int = 0):
 ACTOR_MIN_PHOTOS = 3              # актёр: минимум фото
 OPERATOR_MIN_VIDEO_SECONDS = 25   # оператор: минимальная длина видео
 RECRUIT_MAX_PHOTOS = 10           # больше фото в одной анкете не принимаем
+RECRUIT_MAX_VIDEOS = 5            # больше видео в одной анкете не принимаем
+_REC_LOCKS: Dict[int, "asyncio.Lock"] = {}     # по человеку: альбом приходит пачкой сообщений одновременно
+_REC_TOKEN: Dict[int, int] = {}                # номер последнего медиа: ответ шлёт только последнее сообщение альбома
 
 RECRUIT_FORMS = {
     "actor": {"title": "Актёр",
@@ -5824,7 +5820,8 @@ def _recruit_step_prompt(form: dict, step: dict) -> str:
         return (f"📷 Пришлите фото (не меньше {step.get('min', 1)}, не больше {RECRUIT_MAX_PHOTOS}). "
                 "Когда отправите все, нажмите «Готово».")
     if step["type"] == "video":
-        return f"🎬 Пришлите видео (не короче {step.get('min_seconds', 1)} сек). Именно видео, не файлом."
+        return (f"🎬 Пришлите видео (каждое не короче {step.get('min_seconds', 1)} сек, можно несколько, не больше {RECRUIT_MAX_VIDEOS}). "
+                "Именно видео, не файлом. Когда отправите все, нажмите «Готово».")
     return "Ваш ответ:"
 
 def _recruit_done_kb():
@@ -5833,14 +5830,14 @@ def _recruit_done_kb():
 async def _recruit_ask(message: Message, kind: str, idx: int):
     form = RECRUIT_FORMS[kind]
     step = form["steps"][idx]
-    kb = _recruit_done_kb() if step["type"] == "photos" else None
+    kb = _recruit_done_kb() if step["type"] in ("photos", "video") else None
     text = _recruit_step_prompt(form, step)
     if idx == 0 and form.get("intro"):
         text = form["intro"] + "\n\n" + text
     await message.answer(text, reply_markup=kb, parse_mode="HTML")
 
-async def _recruit_start(kind: str, message: Message, state: FSMContext):
-    uid = message.from_user.id
+async def _recruit_start(kind: str, message: Message, state: FSMContext, user=None):
+    uid = (user or message.from_user).id
     await register_user(uid)
     if await is_banned(uid):
         return
@@ -5858,20 +5855,37 @@ async def _recruit_start(kind: str, message: Message, state: FSMContext):
         return
     await state.clear()
     await state.set_state(RecruitStates.answering)
-    await state.update_data(rk=kind, ri=0, ra={}, rphotos=[], rvideo="", rvideo_sec=0, rgroup="")
+    await state.update_data(rk=kind, ri=0, ra={}, rphotos=[], rvideos=[])
     await _recruit_ask(message, kind, 0)
 
-@router.message(F.text.in_(btn_texts(BTN_ACTOR_APPLY)), F.chat.type == "private")
 async def start_actor_apply(message: Message, state: FSMContext):
     await _recruit_start("actor", message, state)
 
-@router.message(F.text.in_(btn_texts(BTN_OPERATOR_APPLY)), F.chat.type == "private")
 async def start_operator_apply(message: Message, state: FSMContext):
     await _recruit_start("operator", message, state)
 
-@router.message(F.text.in_(btn_texts(BTN_HOST_APPLY)), F.chat.type == "private")
 async def start_host_apply(message: Message, state: FSMContext):
     await _recruit_start("host", message, state)
+
+@router.message(F.text.in_(btn_texts(BTN_RECRUIT)), F.chat.type == "private")
+async def recruit_menu(message: Message, state: FSMContext):
+    """Кнопка «Наборы»: показывает только открытые наборы (все закрыты: сообщение об этом)."""
+    uid = message.from_user.id
+    await register_user(uid)
+    if await is_banned(uid):
+        return
+    await state.clear()
+    opened = [(k, v[1]) for k, v in RECRUIT_KINDS.items() if await get_setting(v[0], "false") == "true"]
+    if not opened:
+        await message.answer(f"{ICON_LOCK} Сейчас все наборы закрыты. Следите за новостями.", parse_mode="HTML")
+        return
+    kb = InlineKeyboardMarkup(inline_keyboard=[[IB(text=f"Набор: {t.lower()}", callback_data=f"recopen_{k}")] for k, t in opened])
+    await message.answer("📝 <b>Открытые наборы</b>\n\nВыберите набор:", reply_markup=kb, parse_mode="HTML")
+
+@router.callback_query(F.data.regexp(r"^recopen_(actor|operator|host)$"))
+async def recruit_menu_pick(call: CallbackQuery, state: FSMContext):
+    await call.answer()
+    await _recruit_start(call.data.split("_", 1)[1], call.message, state, user=call.from_user)
 
 _RECRUIT_STARTERS = {"actor": start_actor_apply, "operator": start_operator_apply, "host": start_host_apply}
 
@@ -5903,37 +5917,53 @@ async def recruit_answer(message: Message, state: FSMContext):
         answers[step["key"]] = message.text.strip()
         await state.update_data(ra=answers)
         await _recruit_advance(message, state, message.from_user)
-    elif step["type"] == "photos":
-        if not message.photo:
-            await message.answer(f"{ICON_CROSS} Нужны именно фото. Отправьте их сюда и нажмите «Готово».", parse_mode="HTML")
-            return
-        photos = list(data.get("rphotos", []))
-        if len(photos) >= RECRUIT_MAX_PHOTOS:
-            await message.answer(f"{ICON_WARN} Больше {RECRUIT_MAX_PHOTOS} фото принять не могу. Нажмите «Готово».", reply_markup=_recruit_done_kb(), parse_mode="HTML")
-            return
-        photos.append(message.photo[-1].file_id)
-        await state.update_data(rphotos=photos)
-        gid = message.media_group_id or ""
-        if gid and gid == data.get("rgroup"):
-            return          # альбом приходит по одной фото: отвечаем один раз на весь альбом
-        await state.update_data(rgroup=gid)
-        need = int(step.get("min", 1))
-        tail = "Можно нажать «Готово»." if len(photos) >= need else f"Нужно ещё хотя бы {need - len(photos)}."
-        await message.answer(f"{ICON_CHECK} Фото принято: {len(photos)}. {tail}", reply_markup=_recruit_done_kb(), parse_mode="HTML")
-    elif step["type"] == "video":
-        vid = message.video or message.video_note
-        if not vid:
-            await message.answer(f"{ICON_CROSS} Нужно видео. Отправьте его как видео, а не файлом.", parse_mode="HTML")
-            return
-        need = int(step.get("min_seconds", 1))
-        dur = int(getattr(vid, "duration", 0) or 0)
-        if dur < need:
-            await message.answer(
-                f"{ICON_CROSS} Видео слишком короткое: {dur} сек. Нужно не меньше {need} сек. Пришлите другое видео.",
-                parse_mode="HTML")
-            return
-        await state.update_data(rvideo=vid.file_id, rvideo_sec=dur, rvideo_note=bool(message.video_note))
-        await _recruit_advance(message, state, message.from_user)
+    elif step["type"] in ("photos", "video"):
+        await _recruit_media(message, state, step)
+
+async def _recruit_media(message: Message, state: FSMContext, step: dict):
+    """Фото или видео. Альбом приходит отдельными сообщениями одновременно: считаем под замком, отвечаем один раз."""
+    uid = message.from_user.id
+    is_photo = step["type"] == "photos"
+    vid = None if is_photo else (message.video or message.video_note)
+    if is_photo and not message.photo:
+        await message.answer(f"{ICON_CROSS} Нужны именно фото. Отправьте их сюда и нажмите «Готово».", parse_mode="HTML")
+        return
+    if not is_photo and not vid:
+        await message.answer(f"{ICON_CROSS} Нужно видео. Отправьте его как видео, а не файлом.", parse_mode="HTML")
+        return
+    lock = _REC_LOCKS.setdefault(uid, asyncio.Lock())
+    async with lock:
+        data = await state.get_data()
+        key, limit = ("rphotos", RECRUIT_MAX_PHOTOS) if is_photo else ("rvideos", RECRUIT_MAX_VIDEOS)
+        items = list(data.get(key, []))
+        if len(items) >= limit:
+            reply = f"{ICON_WARN} Больше {limit} {'фото' if is_photo else 'видео'} принять не могу. Нажмите «Готово»."
+        else:
+            reply = None
+            if is_photo:
+                items.append(message.photo[-1].file_id)
+            else:
+                need = int(step.get("min_seconds", 1))
+                dur = int(getattr(vid, "duration", 0) or 0)
+                if dur < need:
+                    await message.answer(
+                        f"{ICON_CROSS} Видео слишком короткое: {dur} сек. Нужно не меньше {need} сек. Пришлите другое видео.",
+                        parse_mode="HTML")
+                    return
+                items.append({"id": vid.file_id, "sec": dur, "note": bool(message.video_note)})
+            await state.update_data(**{key: items})
+        token = _REC_TOKEN.get(uid, 0) + 1
+        _REC_TOKEN[uid] = token
+        count = len(items)
+    if message.media_group_id:
+        await asyncio.sleep(1.2)          # ждём остальной альбом
+        if _REC_TOKEN.get(uid) != token:
+            return                        # пришло ещё медиа: ответит последнее
+    if reply is None:
+        need = int(step.get("min", 1)) if is_photo else 1
+        tail = "Можно нажать «Готово»." if count >= need else f"Нужно ещё хотя бы {need - count}."
+        reply = f"{ICON_CHECK} {'Фото' if is_photo else 'Видео'} принято: {count}. {tail}"
+    await message.answer(reply, reply_markup=_recruit_done_kb(), parse_mode="HTML")
 
 @router.callback_query(F.data == "rec_done", RecruitStates.answering)
 async def recruit_done(call: CallbackQuery, state: FSMContext):
@@ -5944,12 +5974,15 @@ async def recruit_done(call: CallbackQuery, state: FSMContext):
         await call.answer()
         return
     step = form["steps"][idx]
-    if step["type"] != "photos":
+    if step["type"] not in ("photos", "video"):
         await call.answer()
         return
-    have, need = len(data.get("rphotos", [])), int(step.get("min", 1))
+    if step["type"] == "photos":
+        have, need, what = len(data.get("rphotos", [])), int(step.get("min", 1)), "фото"
+    else:
+        have, need, what = len(data.get("rvideos", [])), 1, "видео"
     if have < need:
-        await call.answer(f"Нужно не меньше {need} фото, сейчас {have}.", show_alert=True)
+        await call.answer(f"Нужно не меньше {need} {what}, сейчас {have}.", show_alert=True)
         return
     try:
         await call.message.edit_reply_markup(reply_markup=None)
@@ -5973,7 +6006,7 @@ async def _recruit_submit(message: Message, state: FSMContext, user):
         await state.clear()
         await message.answer(_APP_PENDING_TEXT, reply_markup=await main_keyboard(user.id), parse_mode="HTML")
         return
-    photos, vid = list(data.get("rphotos", [])), data.get("rvideo", "")
+    photos, vids = list(data.get("rphotos", [])), list(data.get("rvideos", []))
     lines = []
     n = 0
     for st in form["steps"]:
@@ -5983,8 +6016,8 @@ async def _recruit_submit(message: Message, state: FSMContext, user):
     media_line = ""
     if photos:
         media_line += f"\n📷 <b>Фото:</b> {len(photos)} шт. (ниже)"
-    if vid:
-        media_line += f"\n🎬 <b>Видео:</b> {int(data.get('rvideo_sec', 0))} сек (ниже)"
+    if vids:
+        media_line += f"\n🎬 <b>Видео:</b> {len(vids)} шт. (ниже)"
     text = (
         f"📝 <b>Новая заявка: {html.escape(form['title'])}</b>\n\n"
         f"👤 От: {get_user_mention(user)}\n🆔 ID: <code>{user.id}</code>\n👤 Username: @{html.escape(user.username)}\n"
@@ -5995,11 +6028,11 @@ async def _recruit_submit(message: Message, state: FSMContext, user):
     try:
         if photos:
             await bot.send_media_group(ADMIN_CHAT_ID, media=[InputMediaPhoto(media=p) for p in photos])
-        if vid:
-            if data.get("rvideo_note"):
-                await bot.send_video_note(ADMIN_CHAT_ID, vid)
+        for v in vids:
+            if v.get("note"):
+                await bot.send_video_note(ADMIN_CHAT_ID, v["id"])
             else:
-                await bot.send_video(ADMIN_CHAT_ID, vid)
+                await bot.send_video(ADMIN_CHAT_ID, v["id"])
     except Exception as e:
         logging.error(f"Анкета {kind} от {user.id}: не удалось переслать медиа: {e}")
         await bot.send_message(ADMIN_CHAT_ID, f"{ICON_WARN} Не удалось переслать фото или видео анкеты, попросите их у человека лично.", parse_mode="HTML")
@@ -7282,147 +7315,6 @@ async def channel_analytics(force: bool = False) -> dict:
     _CHAN_CACHE.update(ts=now, data=data)
     return data
 
-# ---------------------------------------------------------------- статистика (один раздел, периоды)
-_ST_PERIODS = {"d": "Сегодня", "w": "Неделя", "a": "Всё время"}
-_ST_LABEL = {"d": "за сегодня", "w": "за неделю", "a": "за всё время"}
-_CH_LABEL = {"d": "за сутки", "w": "за неделю", "a": "за всё время"}   # у канала окно скользящее
-
-def _since_dt(p):
-    if p == "d":   # сегодня = с 00:00 МСК
-        return datetime.now(MSK_TZ).replace(hour=0, minute=0, second=0, microsecond=0).astimezone(timezone.utc)
-    if p == "w":
-        return datetime.now(timezone.utc) - timedelta(days=7)
-    return None
-
-def _period_row(screen, p):
-    return [IB(text=("✅ " if p == k else "") + lbl, callback_data=f"stv:{screen}:{k}") for k, lbl in _ST_PERIODS.items()]
-
-def stats_root_kb():
-    return InlineKeyboardMarkup(inline_keyboard=[
-        [IB(text="📊 Поддержка", callback_data="stv:sup:d"), IB(text="👥 Хелперы", callback_data="stv:hlp:d")],
-        [IB(text="📈 Канал", callback_data="stv:chn:d")],
-        [IB(text="🔙 Назад", callback_data="back_to_adm")],
-    ])
-
-def _chan_text(d: dict, p: str = "d") -> str:
-    if d.get("error"):
-        return f"📈 <b>Аналитика канала</b>\n\n{ICON_CROSS} {html.escape(d['error'])}"
-    def sg(n): return f"{n:+d}"
-    L = [f"📈 <b>Аналитика канала {html.escape(SUB_CHANNEL)}</b> · {_CH_LABEL[p]}", ""]
-    L.append(f"👥 Подписчиков: <b>{d['subs'] if d['subs'] is not None else '—'}</b>")
-    if d["growth"]:
-        L.append("Рост: " + ", ".join(f"за {k} дн. <b>{sg(v)}</b>" for k, v in sorted(d["growth"].items())))
-    else:
-        L.append("Рост: данных пока мало, снимок делается раз в сутки.")
-    pp = (d.get("per") or {}).get(p) or {}
-    L.append("")
-    note = f" (в Telegram доступны последние {d.get('fetched', 0)} постов)" if p == "a" else ""
-    L.append(f"📝 Постов {_CH_LABEL[p]}: <b>{pp.get('posts', 0)}</b>{note}")
-    L.append(f"👁 Средние просмотры: <b>{pp.get('avg_views', 0)}</b>, пересылки: <b>{pp.get('avg_fwd', 0)}</b>")
-    if pp.get("best_hours"):
-        L.append("")
-        L.append("🕒 <b>Лучшие часы публикации (МСК):</b>")
-        for h, v, n in pp["best_hours"]:
-            L.append(f"• {h:02d}:00 — в среднем {v} просмотров ({n} постов)")
-    if pp.get("best_days"):
-        L.append("📅 Лучшие дни: " + ", ".join(f"{n} ({v})" for n, v, _ in pp["best_days"]))
-    if pp.get("top"):
-        L.append("")
-        L.append(f"🏆 <b>Лучшие посты {_CH_LABEL[p]}:</b>")
-        for t in pp["top"]:
-            L.append(f'• <a href="{t["url"]}">{t["date"]}</a>: {t["views"]} просмотров, {t["forwards"]} пересылок')
-    L.append("")
-    L.append(f"<i>Обновлено: {d['updated']}</i>")
-    return "\n".join(L)
-
-async def _sup_text(p):
-    total, closed, rejected, avg_r = await get_tickets_stats(_since_dt(p))
-    head = f"📊 <b>Поддержка · {_ST_LABEL[p]}</b>\n\n"
-    extra = f"{ICON_USERS} Пользователей всего: <code>{await get_all_users_count()}</code>\n" if p == "a" else ""
-    return head + extra + (
-        f"Тикетов создано: <code>{total}</code>\n"
-        f"{ICON_CHECK} Закрыто: <code>{closed}</code>\n"
-        f"{ICON_CROSS} Отклонено: <code>{rejected}</code>\n"
-        f"{ICON_STAR} Средняя оценка: <code>{avg_r} / 5.0</code>")
-
-async def _hlp_text(p):
-    rows = await get_admin_list_stats(_since_dt(p))
-    head = f"👥 <b>Хелперы · {_ST_LABEL[p]}</b>\n\n"
-    if not rows:
-        return head + "За этот период закрытых тикетов нет."
-    names = await asyncio.gather(*[_plain_name(int(r[0])) for r in rows], return_exceptions=True)
-    lines = []
-    for (admin_id, closed_cnt, avg_score, agent_no), nm in zip(rows, names):
-        name = html.escape(nm if isinstance(nm, str) else f"ID {admin_id}")
-        agent = f" [Агент #{agent_no}]" if agent_no else ""
-        lines.append(f"<b>{name}</b>{agent} (<code>{admin_id}</code>)\n"
-                     f"   • Закрыто тикетов: <code>{closed_cnt}</code>\n"
-                     f"   • Средняя оценка: <code>{round(float(avg_score), 2)} / 5.0</code>")
-    return head + "\n\n".join(lines)
-
-
-async def _stat_view(screen, p, force=False):
-    if screen == "sup":
-        text = await _sup_text(p)
-    elif screen == "hlp":
-        text = await _hlp_text(p)
-    elif screen == "chn":
-        text = _chan_text(await channel_analytics(force=force), p)
-    else:
-        text = await _sup_text(p)
-    rows = [_period_row(screen, p)]
-    if screen == "chn":
-        rows.append([IB(text="🔄 Обновить", callback_data=f"stv_r:chn:{p}")])
-    rows.append([IB(text="🔙 К статистике", callback_data="adm_stats")])
-    return text, InlineKeyboardMarkup(inline_keyboard=rows)
-
-async def _stv_show(call: CallbackQuery, screen: str, p: str, force: bool = False):
-    await call.answer()   # один раз и сразу: аналитика канала может собираться долго
-    text, kb = await _stat_view(screen, p, force)
-    try:
-        await call.message.edit_text(text, reply_markup=kb, parse_mode="HTML",
-                                     link_preview_options=LinkPreviewOptions(is_disabled=True))
-    except Exception as e:
-        if "not modified" not in str(e).lower():
-            logging.info(f"Статистика: экран не обновлён ({e})")
-
-@router.callback_query(F.data == "adm_stats")
-async def callback_stats(call: CallbackQuery):
-    if not await is_main_admin(call.from_user.id):
-        await call.answer("❌ Нет доступа", show_alert=True)
-        return
-    text = "📊 <b>Статистика</b>\n\nВыберите раздел. В каждом можно переключить период: сутки, неделя или всё время."
-    try:
-        await call.message.edit_text(text, reply_markup=stats_root_kb(), parse_mode="HTML")
-    except Exception:
-        await call.message.answer(text, reply_markup=stats_root_kb(), parse_mode="HTML")   # из rich-сообщения редактировать нельзя
-    await call.answer()
-
-@router.callback_query(F.data.regexp(r"^stv(_r)?:(sup|hlp|chn):(d|w|a)$"))
-async def stv_view(call: CallbackQuery):
-    if not await is_main_admin(call.from_user.id):
-        await call.answer("❌ Нет доступа", show_alert=True)
-        return
-    parts = call.data.split(":")
-    screen, p = parts[1], parts[2]
-    await _stv_show(call, screen, p, force=parts[0] == "stv_r")
-
-# старые кнопки из прошлых сообщений ведут в новые экраны
-@router.callback_query(F.data == "adm_list_stats")
-async def callback_admin_list_stats(call: CallbackQuery):
-    if not await is_main_admin(call.from_user.id):
-        await call.answer("❌ Нет доступа", show_alert=True)
-        return
-    await _stv_show(call, "hlp", "d")
-
-
-@router.callback_query(F.data.in_({"adm_chan_stats", "adm_chan_stats_refresh"}))
-async def adm_chan_stats(call: CallbackQuery):
-    if not await is_main_admin(call.from_user.id):
-        await call.answer("❌ Нет доступа", show_alert=True)
-        return
-    await _stv_show(call, "chn", "d", force=(call.data == "adm_chan_stats_refresh"))
-
 # ---------------------------------------------------------------- разделы «Доступ» и «Платное»
 @router.callback_query(F.data == "adm_access")
 async def adm_access_screen(call: CallbackQuery):
@@ -7882,126 +7774,6 @@ async def emoji_pack_autosync():
     finally:
         _pack_busy = False
 
-
-# ----------------------------------------------------------------------
-# ЕЖЕДНЕВНАЯ СВОДКА ДЛЯ ГЛАВНЫХ АДМИНОВ
-# ----------------------------------------------------------------------
-async def build_daily_summary() -> str:
-    """Короткая сводка за последние 24 часа. Каждая часть считается отдельно: сбой одного запроса не ломает остальные."""
-    async def one(sql, params=()):
-        try:
-            return await _db_one(sql, params)
-        except Exception as e:
-            logging.warning(f"Сводка: запрос не удался: {e}")
-            return None
-
-    async def many(sql, params=()):
-        try:
-            return await _db_all(sql, params) or []
-        except Exception as e:
-            logging.warning(f"Сводка: запрос не удался: {e}")
-            return []
-
-    day = "CURRENT_TIMESTAMP - INTERVAL '24 hours'"
-    now = datetime.now(MSK_TZ)
-    lines = [f"📊 <b>Сводка за сутки</b> · {now.strftime('%d.%m.%Y %H:%M')} МСК", ""]
-
-    cats = dict(await many(f"SELECT category, COUNT(*) FROM tickets WHERE created_at >= {day} GROUP BY category"))
-    total_new = sum(int(v) for v in cats.values())
-    names = (("complaint", "жалоб"), ("appeal", "обжалований"), ("question", "вопросов"), ("friends", "друзей"))
-    parts = [f"{n} {int(cats[k])}" for k, n in names if cats.get(k)]
-    lines.append(f"🎫 Новых обращений: <b>{total_new}</b>" + (f" ({', '.join(parts)})" if parts else ""))
-
-    done = dict(await many(f"SELECT status, COUNT(*) FROM tickets WHERE status IN ('closed', 'rejected') AND updated_at >= {day} GROUP BY status"))
-    lines.append(f"✅ Закрыто: <b>{int(done.get('closed', 0))}</b> · ❌ отклонено: <b>{int(done.get('rejected', 0))}</b>")
-
-    wait = await one("SELECT COUNT(*), COALESCE(EXTRACT(EPOCH FROM (CURRENT_TIMESTAMP - MIN(created_at))) / 3600, 0) FROM tickets WHERE status = 'pending'")
-    act = await one("SELECT COUNT(*) FROM tickets WHERE status = 'active'")
-    if wait is not None:
-        oldest = f", самое старое ждёт {int(float(wait[1]))} ч." if int(wait[0]) else ""
-        lines.append(f"⏳ Ждут ответа: <b>{int(wait[0])}</b>{oldest} · в работе: <b>{int(act[0]) if act else 0}</b>")
-
-    rt = await one(f"SELECT AVG(r.score), COUNT(*) FROM ratings r JOIN tickets t ON t.ticket_id = r.ticket_id WHERE t.status = 'closed' AND t.updated_at >= {day}")
-    if rt and rt[1]:
-        lines.append(f"⭐ Средняя оценка: <b>{round(float(rt[0]), 2)}</b> (оценок: {int(rt[1])})")
-
-    best = await one(
-        f"SELECT a.agent_number, COUNT(*) AS c FROM tickets t LEFT JOIN admin_agents a ON a.admin_id = t.admin_id "
-        f"WHERE t.status = 'closed' AND t.admin_id IS NOT NULL AND t.updated_at >= {day} GROUP BY a.agent_number, t.admin_id ORDER BY c DESC LIMIT 1"
-    )
-    if best:
-        who = f"Агент #{best[0]}" if best[0] else "агент без номера"
-        lines.append(f"🏆 Больше всех закрыл: <b>{who}</b> ({int(best[1])})")
-
-    fb_total = await one(f"SELECT COUNT(*) FROM ratings WHERE review IS NOT NULL AND review <> '' AND review_at >= {day}")
-    if fb_total and int(fb_total[0]):
-        lines.append("")
-        lines.append(f"💬 <b>Отзывов за сутки: {int(fb_total[0])}</b> (сначала самые низкие оценки)")
-        for tid, score, review in await many(
-            f"SELECT ticket_id, score, review FROM ratings WHERE review IS NOT NULL AND review <> '' AND review_at >= {day} "
-            f"ORDER BY score ASC, review_at DESC LIMIT 3"
-        ):
-            r = (review or "").replace("\n", " ")
-            lines.append(f"• №{tid} ({score}/5): <i>{html.escape(r[:140])}{'…' if len(r) > 140 else ''}</i>")
-
-    lines.append("")
-    apps = dict(await many("SELECT kind, COUNT(*) FROM applications_pending GROUP BY kind"))
-    lines.append("📝 Заявки ждут решения: " + ", ".join(f"{t.lower()} <b>{int(apps.get(k, 0))}</b>" for k, (_s, t, _g) in RECRUIT_KINDS.items()))
-
-    pay = await one(f"SELECT COUNT(*), COALESCE(SUM(stars), 0) FROM shop_payments WHERE status = 'paid' AND created_at >= {day}")
-    if pay and int(pay[0]):
-        lines.append(f"💎 Оплат за сутки: <b>{int(pay[0])}</b> на <b>{int(pay[1])} ⭐</b>")
-
-    _st = lambda on: "открыт" if on else "закрыт"
-    _parts = []
-    for _k, (_sett, _title, _go) in RECRUIT_KINDS.items():
-        _parts.append(f"{_title.lower()} {_st((await get_setting(_sett, 'false')) == 'true')}")
-    lines.append("🚪 Наборы: " + ", ".join(_parts))
-    return "\n".join(lines)
-
-async def daily_summary_worker():
-    """Раз в сутки (с 09:00 МСК) шлёт сводку главным админам. Выключается в «Система и доступ»."""
-    logging.info("Воркер ежедневной сводки запущен.")
-    while True:
-        try:
-            now = datetime.now(MSK_TZ)
-            if 9 <= now.hour < 12 and (await get_setting("daily_summary", "true")) == "true":
-                today = now.strftime("%Y-%m-%d")
-                if (await get_setting("daily_summary_last", "")) != today:
-                    await set_setting("daily_summary_last", today)     # сперва отмечаем день, чтобы не продублировать при сбое
-                    text = await build_daily_summary()
-                    for aid in await get_main_admin_ids():
-                        try:
-                            await bot.send_message(aid, text, parse_mode="HTML")
-                        except Exception as e:
-                            logging.warning(f"Не удалось отправить сводку админу {aid}: {e}")
-        except Exception as e:
-            logging.error(f"Ошибка в daily_summary_worker: {e}", exc_info=True)
-        await asyncio.sleep(120)
-
-@router.callback_query(F.data == "toggle_daily_summary")
-async def toggle_daily_summary_cb(call: CallbackQuery):
-    if not await is_main_admin(call.from_user.id):
-        await call.answer("❌ Нет доступа", show_alert=True)
-        return
-    new_val = "false" if (await get_setting("daily_summary", "true")) == "true" else "true"
-    await set_setting("daily_summary", new_val)
-    await call.answer("Ежедневная сводка включена." if new_val == "true" else "Ежедневная сводка выключена.", show_alert=True)
-    try:
-        await call.message.edit_reply_markup(reply_markup=await system_kb())
-    except Exception:
-        pass
-
-@router.callback_query(F.data == "daily_summary_now")
-async def daily_summary_now_cb(call: CallbackQuery):
-    if not await is_main_admin(call.from_user.id):
-        await call.answer("❌ Нет доступа", show_alert=True)
-        return
-    await call.answer("Собираю сводку…")
-    try:
-        await bot.send_message(call.from_user.id, await build_daily_summary(), parse_mode="HTML")
-    except Exception as e:
-        logging.warning(f"Не удалось отправить сводку по запросу: {e}")
 
 async def reminder_worker():
     logging.info("Фоновый воркер напоминаний запущен.")
@@ -9165,7 +8937,6 @@ async def main():
             _su("Юзербот", False, e)
             
     spawn(_supervised(reminder_worker))
-    spawn(_supervised(daily_summary_worker))
     try:
         import antiraid
         spawn(_supervised(antiraid.worker))
