@@ -2812,15 +2812,16 @@ def btn_texts(btn: str) -> list:
     return out
 
 async def main_keyboard(user_id: int):
+    # зелёные кнопки: на iOS с «жидким стеклом» обычные кнопки сливаются с фоном, текст не читается
     keyboard = [
-        [KB(text=BTN_QUESTION)],
-        [KB(text=BTN_RECRUIT)],
-        [KB(text=BTN_SHOP)],
-        [KB(text=BTN_REFRESH)],
+        [KB(text=BTN_QUESTION, style="success")],
+        [KB(text=BTN_RECRUIT, style="success")],
+        [KB(text=BTN_SHOP, style="success")],
+        [KB(text=BTN_REFRESH, style="success")],
     ]
 
     if await is_main_admin(user_id):
-        keyboard.append([KB(text=BTN_ADMIN_PANEL)])
+        keyboard.append([KB(text=BTN_ADMIN_PANEL, style="success")])
 
     return ReplyKeyboardMarkup(keyboard=keyboard, resize_keyboard=True, persistent=True)
 
