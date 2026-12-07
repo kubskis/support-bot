@@ -1651,6 +1651,12 @@ def _init_db_sync():
                     created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
                 );
                 CREATE INDEX IF NOT EXISTS complaint_targets_tkey_idx ON complaint_targets (tkey);
+                CREATE TABLE IF NOT EXISTS app_msgs (
+                    msg_id BIGINT PRIMARY KEY,
+                    card_id BIGINT NOT NULL,
+                    user_id BIGINT NOT NULL,
+                    kind TEXT
+                );
                 CREATE TABLE IF NOT EXISTS recruit_subs (
                     user_id BIGINT NOT NULL,
                     kind TEXT NOT NULL,
@@ -2760,6 +2766,7 @@ class Form(StatesGroup):
 
 class RecruitStates(StatesGroup):
     answering = State()
+    chatting = State()      # человек отвечает на вопрос стаффа по анкете
 
 class ShopAdminStates(StatesGroup):
     new_title = State()
@@ -2875,7 +2882,7 @@ def take_ticket_kb(ticket_id: int):
     ]]
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
-def close_ticket_kb(ticket_id: int, admin_id: int):
+def close_ticket_kb(ticket_id: int, admin_id: int, **_ignored):
     rows = [[IB(text="🔒 Закрыть тикет", callback_data=f"close_{ticket_id}_{admin_id}")]]
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
@@ -2903,7 +2910,7 @@ SITE_URL = (os.getenv("SITE_URL") or "https://towerofsecrets.run.place").rstrip(
 # ОТПРАВКА БИЛЕТА С МЕДИА (В ТЕМУ ПОДДЕРЖКИ)
 # ----------------------------------------------------------------------
 async def dispatch_ticket_to_admin(user_id: int, user, category: str, text: str, photos: List[str], post_info: dict = None):
-    user_mention = get_user_mention(user)
+    user_mention = get_user_mention(user) + (f" (@{html.escape(user.username)})" if getattr(user, "username", None) else "")
 
     cat_titles = {
         "question": "❓ #Вопрос",
@@ -5845,7 +5852,18 @@ def recruit_decision_kb(kind: str, user_id: int):
     return InlineKeyboardMarkup(inline_keyboard=[[
         IB(text="🟢 Принять", callback_data=f"recdec_ok_{kind}_{user_id}"),
         IB(text="🔴 Отклонить", callback_data=f"recdec_no_{kind}_{user_id}")
-    ]])
+    ], [IB(text="❓ Задать вопрос", callback_data=f"recq_{kind}_{user_id}")]])
+
+def recruit_ask_kb(kind: str, user_id: int):
+    """После решения по анкете остаётся только кнопка вопроса."""
+    return InlineKeyboardMarkup(inline_keyboard=[[IB(text="❓ Задать вопрос", callback_data=f"recq_{kind}_{user_id}")]])
+
+async def app_msg_add(msg_id: int, card_id: int, user_id: int, kind: str = ""):
+    await _db_exec("INSERT INTO app_msgs (msg_id, card_id, user_id, kind) VALUES (%s, %s, %s, %s) "
+                   "ON CONFLICT (msg_id) DO NOTHING", (msg_id, card_id, user_id, kind))
+
+async def app_msg_get(msg_id: int):
+    return await _db_one("SELECT card_id, user_id, kind FROM app_msgs WHERE msg_id = %s", (msg_id,))
 
 def _recruit_step_prompt(form: dict, step: dict) -> str:
     """Текст шага. Пока тексты не написаны, показывается короткая подсказка по типу шага."""
@@ -6126,6 +6144,7 @@ async def _recruit_submit(message: Message, state: FSMContext, user):
     text = top + ("\n\n" + "\n".join(lines) if lines else "") + media_line   # полная анкета
     sent = await _recruit_post_card(kind, user, text, photos, vids, head)
     await map_message(sent.message_id, user.id, 0)
+    await app_msg_add(sent.message_id, sent.message_id, user.id, kind)
     await app_pending_set(user.id, kind)
     await state.clear()
     await message.answer(f"{ICON_CHECK} Ваша анкета успешно отправлена администрации! Ожидайте ответа.{get_night_notice_application()}",
@@ -6145,15 +6164,78 @@ async def _mark_application_decision(call: CallbackQuery, accepted: bool, kind: 
     else:
         line = f"\n\n🔴 <b>Статус:</b> Отклонено ❌\n👤 <b>Отклонил:</b> {who}{uname} · {when} МСК"
     if call.message.photo or call.message.video:
-        await call.message.edit_caption(caption=html_cut(cur_html + line, 1024), parse_mode="HTML")
+        await call.message.edit_caption(caption=html_cut(cur_html + line, 1024), parse_mode="HTML",
+                                        reply_markup=recruit_ask_kb(kind, target_uid) if kind and target_uid else None)
     else:
-        await call.message.edit_text(cur_html + line, parse_mode="HTML")
+        await call.message.edit_text(cur_html + line, parse_mode="HTML",
+                                     reply_markup=recruit_ask_kb(kind, target_uid) if kind and target_uid else None)
     if kind and target_uid:
         await app_pending_clear(target_uid, kind)
     await call.answer("Заявка принята!" if accepted else "Заявка отклонена!")
     return True
 
 _RECRUIT_ROLES = {"actor": ("актёром", "актёра"), "operator": ("оператором", "оператора"), "host": ("проводящим", "проводящего"), "creative": ("творческой личностью", "творческую личность")}
+
+@router.callback_query(F.data.regexp(r"^recq_(actor|operator|host|creative)_\d+$"))
+async def recruit_ask_button(call: CallbackQuery):
+    """Стафф нажал «Задать вопрос» на анкете: просим ответить Reply, вопрос уйдёт человеку от бота."""
+    if not await can_decide_application(call.from_user.id):
+        await call.answer("❌ Вопросы по анкетам задают только ответственные по наборам.", show_alert=True)
+        return
+    _, kind, uid_s = call.data.split("_")
+    await call.answer()
+    prompt = await bot.send_message(
+        ADMIN_CHAT_ID,
+        f"❓ {call.from_user.mention_html()}, ответьте Reply на это сообщение вопросом, и я отправлю его человеку от имени поддержки. "
+        "Он сможет ответить кнопкой, ответ придёт сюда.",
+        reply_to_message_id=call.message.message_id, parse_mode="HTML")
+    await app_msg_add(prompt.message_id, call.message.message_id, int(uid_s), kind)
+
+async def relay_app_question(message: Message, card_id: int, user_id: int, kind: str) -> bool:
+    """Вопрос стаффа по анкете человеку в ЛС, под ним кнопка «Ответить»."""
+    text = (message.text or message.caption or "").strip()
+    form = RECRUIT_FORMS.get(kind) or {}
+    head = f"💬 <b>Вопрос по вашей анкете{(' (' + html.escape(form.get('title', '')) + ')') if form.get('title') else ''}:</b>"
+    kb = InlineKeyboardMarkup(inline_keyboard=[[IB(text="✍️ Ответить", callback_data=f"recans_{card_id}")]])
+    try:
+        await relay_message(message, user_id, head, text, reply_markup=kb)
+    except Exception as e:
+        await message.answer(f"❌ Не удалось отправить (возможно, человек заблокировал бота): {e}")
+        return False
+    await app_msg_add(message.message_id, card_id, user_id, kind)
+    try:
+        await message.react([{"type": "emoji", "emoji": "👍"}])
+    except Exception:
+        pass
+    return True
+
+@router.callback_query(F.data.regexp(r"^recans_\d+$"))
+async def recruit_answer_button(call: CallbackQuery, state: FSMContext):
+    await call.answer()
+    await state.set_state(RecruitStates.chatting)
+    await state.update_data(rc_card=int(call.data.split("_")[1]))
+    await call.message.answer("✍️ Напишите ответ одним сообщением (можно с фото или видео), я передам его поддержке.")
+
+@router.message(RecruitStates.chatting, F.chat.type == "private")
+async def recruit_chat_message(message: Message, state: FSMContext):
+    data = await state.get_data()
+    card_id = int(data.get("rc_card", 0))
+    row = await app_msg_get(card_id)
+    kind = row[2] if row else ""
+    user = message.from_user
+    head_txt = (f"💬 <b>Ответ по анкете</b> от {get_user_mention(user)}"
+                + (f" (@{html.escape(user.username)})" if user.username else "") + f" | ID: <code>{user.id}</code>")
+    try:
+        ids = await relay_message(message, ADMIN_CHAT_ID, head_txt, (message.text or message.caption or "").strip())
+        for mid in ids or []:
+            await app_msg_add(mid, card_id, user.id, kind)
+            await map_message(mid, user.id, 0)
+    except Exception as e:
+        logging.error(f"Ответ по анкете не доставлен: {e}")
+        await message.answer(f"{ICON_CROSS} Не удалось передать ответ, попробуйте ещё раз позже.", parse_mode="HTML")
+        return
+    await state.clear()
+    await message.answer(f"{ICON_CHECK} Ответ передан поддержке.", reply_markup=await main_keyboard(user.id), parse_mode="HTML")
 
 @router.callback_query(F.data.regexp(r"^recdec_(ok|no)_(actor|operator|host|creative)_\d+$"))
 async def recruit_decision(call: CallbackQuery):
@@ -7099,6 +7181,13 @@ async def handle_admin_group_messages(message: Message):
 
         await delete_pending_rejection(replied_msg_id)
         await message.answer(f"✅ Отказ по заявке №{pending_ticket_id} отправлен.")
+        return
+
+    # 1б) Вопрос по анкете набора (ответ Reply на анкету, на подсказку «Задать вопрос» или на ответ человека)
+    app_row = await app_msg_get(replied_msg_id)
+    if app_row:
+        if await can_decide_application(message.from_user.id):
+            await relay_app_question(message, int(app_row[0]), int(app_row[1]), app_row[2] or "")
         return
 
     # 2) Пересылка ответа клиенту в ЛС
