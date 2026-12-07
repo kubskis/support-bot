@@ -34,7 +34,7 @@ from aiogram.types import (
     Message, CallbackQuery, ReplyKeyboardMarkup, KeyboardButton,
     InlineKeyboardMarkup, InlineKeyboardButton, TelegramObject,
     LinkPreviewOptions, InputMediaPhoto, InputMediaVideo, BotCommand, BotCommandScopeChat, 
-    BotCommandScopeAllGroupChats, BotCommandScopeAllPrivateChats, FSInputFile
+    BotCommandScopeAllGroupChats, BotCommandScopeAllPrivateChats, FSInputFile, ChatJoinRequest
 )
 
 # Модуль юзербота для отправки с Telegram Premium (Telethon)
@@ -1651,6 +1651,24 @@ def _init_db_sync():
                     created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
                 );
                 CREATE INDEX IF NOT EXISTS complaint_targets_tkey_idx ON complaint_targets (tkey);
+                CREATE TABLE IF NOT EXISTS app_history (
+                    id SERIAL PRIMARY KEY,
+                    user_id BIGINT NOT NULL,
+                    kind TEXT NOT NULL,
+                    msg_id BIGINT,
+                    round INT DEFAULT 0,
+                    username TEXT,
+                    full_name TEXT,
+                    created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+                );
+                CREATE INDEX IF NOT EXISTS app_history_user_idx ON app_history (user_id, kind);
+                CREATE TABLE IF NOT EXISTS team_links (
+                    link TEXT PRIMARY KEY,
+                    user_id BIGINT NOT NULL,
+                    kind TEXT,
+                    chat_id BIGINT,
+                    created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+                );
                 CREATE TABLE IF NOT EXISTS app_msgs (
                     msg_id BIGINT PRIMARY KEY,
                     card_id BIGINT NOT NULL,
@@ -2252,7 +2270,7 @@ async def alog(actor_id, action: str, target="", details=""):
 RECRUIT_KINDS = {
     "actor": ("actor_recruitment", "Набор на актёров", "go_actor"),
     "operator": ("operator_recruitment", "Набор на операторов", "go_operator"),
-    "host": ("host_recruitment", "Набор на проводящих", "go_host"),
+    "host": ("host_recruitment", "Набор на ведущих", "go_host"),
     "creative": ("creative_recruitment", "Набор: творческая личность", "go_creative"),
 }
 RECRUIT_NOTIFY_KEYS = {"notify_actors": "actor", "notify_operators": "operator", "notify_hosts": "host", "notify_creative": "creative"}
@@ -3066,12 +3084,12 @@ _GO_TITLES = {
     "shop": "Платные услуги",
     "actor": "Набор на актёров",
     "operator": "Набор на операторов",
-    "host": "Набор на проводящих",
+    "host": "Набор на ведущих",
     "creative": "Набор: творческая личность",
     "question": "Вопрос поддержке",
     "notify_actors": "Уведомление о наборе актёров",
     "notify_operators": "Уведомление о наборе операторов",
-    "notify_hosts": "Уведомление о наборе проводящих",
+    "notify_hosts": "Уведомление о наборе ведущих",
     "notify_creative": "Уведомление о наборе творческих личностей",
 }
 _GO_PENDING: Dict[int, tuple] = {}
@@ -3386,7 +3404,7 @@ async def adm_recruit_screen(call: CallbackQuery):
     if not await is_main_admin(call.from_user.id): return
     await call.message.edit_text(
         "📝 <b>Наборы</b>\n\nВключайте и выключайте приём заявок. 🟢 открыт, 🔴 закрыт.\n"
-        f"🔔 Ждут открытия: актёры {await recruit_sub_count('actor')}, операторы {await recruit_sub_count('operator')}, проводящие {await recruit_sub_count('host')}, творческие {await recruit_sub_count('creative')}. "
+        f"🔔 Ждут открытия: актёры {await recruit_sub_count('actor')}, операторы {await recruit_sub_count('operator')}, ведущие {await recruit_sub_count('host')}, творческие {await recruit_sub_count('creative')}. "
         "Когда включите набор, им уйдёт разовое уведомление.",
         reply_markup=await recruit_kb(), parse_mode="HTML"
     )
@@ -5772,8 +5790,10 @@ RECRUIT_FORMS = {
         "steps": [
         {"key": "name", "type": "text", "label": "Псевдоним или имя", "prompt": "Псевдоним или ваше имя"},
         {"key": "age", "type": "text", "digits": True, "label": "Возраст", "prompt": "Ваш возраст (цифрами)"},
+        {"key": "roblox", "type": "text", "label": "Ник в Roblox", "prompt": "Ваш ник в Roblox"},
         {"key": "exp", "type": "text", "label": "Опыт в съёмках", "prompt": "Есть ли опыт в съёмках?"},
-        {"key": "other", "type": "text", "label": "Другой проект", "prompt": "Состоите в другом проекте?"},
+        {"key": "other", "type": "yesno", "label": "Другой проект или команда", "prompt": "Состоите в другом проекте или команде?",
+         "follow": "В каком проекте или команде?"},
         {"key": "before", "type": "text", "label": "Были у нас раньше", "prompt": "Были раньше у нас?"},
         {"key": "skins", "type": "photos", "label": "Скины", "min": ACTOR_MIN_PHOTOS,
          "prompt": f"Покажите ваши скины: пришлите не меньше {ACTOR_MIN_PHOTOS} фото (не больше {RECRUIT_MAX_PHOTOS}) и нажмите «Готово»."},
@@ -5788,22 +5808,28 @@ RECRUIT_FORMS = {
         "steps": [
         {"key": "name", "type": "text", "label": "Псевдоним или имя", "prompt": "Псевдоним или ваше имя"},
         {"key": "age", "type": "text", "digits": True, "label": "Возраст", "prompt": "Ваш возраст (цифрами)"},
+        {"key": "roblox", "type": "text", "label": "Ник в Roblox", "prompt": "Ваш ник в Roblox"},
         {"key": "exp", "type": "text", "label": "Опыт в съёмках", "prompt": "Есть ли опыт в съёмках?"},
-        {"key": "other", "type": "text", "label": "Другой проект", "prompt": "Состоите в другом проекте?"},
+        {"key": "other", "type": "yesno", "label": "Другой проект или команда", "prompt": "Состоите в другом проекте или команде?",
+         "follow": "В каком проекте или команде?"},
         {"key": "video", "type": "video", "label": "Видео", "min_seconds": OPERATOR_MIN_VIDEO_SECONDS,
          "prompt": "Пришлите запись от 30 секунд в Brookhaven на публичном сервере с людьми (видео, не файлом)."},
     ]},
-    "creative": {"title": "Творческая личность", "steps": []},   # на будущее: набор выключен, вопросов пока нет
-    "host": {"title": "Проводящий",
+    # на будущее: набор выключен и скрыт, вопросов пока нет (только ник Roblox, остальное допишем)
+    "creative": {"title": "Творческая личность", "hidden": True, "steps": [
+        {"key": "roblox", "type": "text", "label": "Ник в Roblox", "prompt": "Ваш ник в Roblox"},
+    ]},
+    "host": {"title": "Ведущий",
         "intro": ("<b>Обязательно:</b>\n"
                   "• не иметь свой проект;\n"
                   "• иметь много времени для РП;\n"
-                  "• не быть админом или проводящим в других проектах;\n"
+                  "• не быть админом или ведущим в других проектах;\n"
                   "• говорить в войсе (ГЧ)."),
         "steps": [
         {"key": "name", "type": "text", "label": "Имя (псевдоним)", "prompt": "Имя (псевдоним)"},
         {"key": "age", "type": "text", "digits": True, "label": "Возраст", "prompt": "Ваш возраст (цифрами)"},
-        {"key": "was_host", "type": "text", "label": "Были проводящим", "prompt": "Были ли у кого-то проводящим? Если да, то у кого?"},
+        {"key": "roblox", "type": "text", "label": "Ник в Roblox", "prompt": "Ваш ник в Roblox"},
+        {"key": "was_host", "type": "yesno", "label": "Были ведущим", "prompt": "Были ли у кого-то ведущим?", "follow": "У кого?"},
         {"key": "terms", "type": "text", "label": "Термины", "prompt": "Какие термины знаете, с обозначениями и как их применять? Перечислите и напишите к ним определение."},
         {"key": "time", "type": "text", "label": "Времени на РП", "prompt": "Сколько времени вы готовы уделять РП?"},
         {"key": "per_week", "type": "text", "label": "РП в неделю", "prompt": "Сколько РП в неделю вы готовы проводить? (точное количество)"},
@@ -5818,7 +5844,6 @@ RECRUIT_FORMS = {
         {"key": "voice", "type": "text", "label": "РП с войсом", "prompt": "Есть ли у вас возможность проводить РП с войсом (ГЧ)?"},
         {"key": "banned", "type": "text", "label": "Баны на серверах", "prompt": "Банили ли вас на серверах?"},
         {"key": "why", "type": "text", "label": "Зачем к нам", "prompt": "Для чего вы хотите попасть к нам?"},
-        {"key": "roblox", "type": "text", "label": "Ник в Roblox", "prompt": "Ваш ник в Roblox"},
     ]},
 }
 
@@ -5884,10 +5909,29 @@ async def _recruit_ask(message: Message, kind: str, idx: int):
     form = RECRUIT_FORMS[kind]
     step = form["steps"][idx]
     kb = None   # «Готово» появляется только после первого принятого фото или видео
+    if step["type"] == "yesno":
+        kb = InlineKeyboardMarkup(inline_keyboard=[[IB(text="✅ Да", callback_data="recyn_yes"), IB(text="❌ Нет", callback_data="recyn_no")]])
     text = _recruit_step_prompt(form, step)
     if idx == 0 and form.get("intro"):
         text = form["intro"] + "\n\n" + text
     await message.answer(text, reply_markup=kb, parse_mode="HTML")
+
+async def recruit_round(kind: str) -> int:
+    """Номер «открытия» набора: растёт каждый раз, когда набор включают заново."""
+    try:
+        return int(await get_setting(f"{kind}_round", "0"))
+    except Exception:
+        return 0
+
+async def recruit_round_bump(kind: str):
+    await set_setting(f"{kind}_round", str(await recruit_round(kind) + 1))
+
+def staff_msg_link(msg_id: int) -> str:
+    return f"https://t.me/c/{str(ADMIN_CHAT_ID)[4:]}/{msg_id}"
+
+async def app_history_rows(uid: int, kind: str):
+    return await _db_all("SELECT msg_id, round, username, full_name, created_at FROM app_history "
+                         "WHERE user_id = %s AND kind = %s ORDER BY id", (uid, kind)) or []
 
 async def _recruit_start(kind: str, message: Message, state: FSMContext, user=None):
     uid = (user or message.from_user).id
@@ -5899,11 +5943,24 @@ async def _recruit_start(kind: str, message: Message, state: FSMContext, user=No
         has = await recruit_sub_has(uid, kind)
         await message.answer(_recruit_closed_text(kind, has), reply_markup=await _recruit_closed_kb(uid, kind), parse_mode="HTML")
         return
-    if await app_pending_exists(uid, kind):
-        await message.answer(_APP_PENDING_TEXT, parse_mode="HTML")
+    prev = await app_history_rows(uid, kind)
+    cur_round = await recruit_round(kind)
+    same_round = [r for r in prev if int(r[1] or 0) == cur_round]
+    if same_round or await app_pending_exists(uid, kind):
+        who = user or message.from_user
+        first = (same_round or prev or [None])[-1]
+        link = f'\n<a href="{staff_msg_link(first[0])}">Предыдущая анкета</a>' if first and first[0] else ""
+        try:
+            await bot.send_message(ADMIN_CHAT_ID, f"⚠️ <b>Повторная попытка подать анкету</b> ({html.escape(RECRUIT_FORMS[kind]['title'])}): "
+                                   f"{get_user_mention(who)}{(' (@' + html.escape(who.username) + ')') if who.username else ''} | ID: <code>{uid}</code>{link}",
+                                   parse_mode="HTML", link_preview_options=LinkPreviewOptions(is_disabled=True))
+        except Exception:
+            pass
+        await message.answer(_APP_PENDING_TEXT if await app_pending_exists(uid, kind)
+                             else f"{ICON_WARN} Вы уже подавали анкету в этом наборе. Ожидайте ответа.", parse_mode="HTML")
         return
     form = RECRUIT_FORMS[kind]
-    if not form["steps"]:
+    if not form["steps"] or form.get("hidden"):
         await message.answer(f"{ICON_WARN} Анкета для набора «{html.escape(form['title'])}» пока не готова. Загляните позже.", parse_mode="HTML")
         return
     await state.clear()
@@ -5931,7 +5988,7 @@ async def recruit_menu(message: Message, state: FSMContext):
     if await is_banned(uid):
         return
     await state.clear()
-    opened = [(k, v[1]) for k, v in RECRUIT_KINDS.items() if RECRUIT_FORMS[k]["steps"] and await get_setting(v[0], "false") == "true"]
+    opened = [(k, v[1]) for k, v in RECRUIT_KINDS.items() if RECRUIT_FORMS[k]["steps"] and not RECRUIT_FORMS[k].get("hidden") and await get_setting(v[0], "false") == "true"]
     if not opened:
         await message.answer(f"{ICON_LOCK} Сейчас все наборы закрыты. Следите за новостями.", parse_mode="HTML")
         return
@@ -5956,6 +6013,29 @@ async def _recruit_advance(message: Message, state: FSMContext, user):
         return
     await _recruit_submit(message, state, user)
 
+@router.callback_query(RecruitStates.answering, F.data.regexp(r"^recyn_(yes|no)$"))
+async def recruit_yesno(call: CallbackQuery, state: FSMContext):
+    data = await state.get_data()
+    kind, idx = data.get("rk"), int(data.get("ri", 0))
+    form = RECRUIT_FORMS.get(kind)
+    if not form or idx >= len(form["steps"]) or form["steps"][idx]["type"] != "yesno":
+        await call.answer()
+        return
+    step = form["steps"][idx]
+    await call.answer()
+    try:
+        await call.message.edit_reply_markup(reply_markup=None)
+    except Exception:
+        pass
+    if call.data == "recyn_no":
+        answers = dict(data.get("ra", {}))
+        answers[step["key"]] = "Нет"
+        await state.update_data(ra=answers, ryn=False)
+        await _recruit_advance(call.message, state, call.from_user)
+    else:
+        await state.update_data(ryn=True)
+        await call.message.answer(step.get("follow") or "Уточните:")
+
 @router.message(RecruitStates.answering, F.chat.type == "private")
 async def recruit_answer(message: Message, state: FSMContext):
     data = await state.get_data()
@@ -5965,6 +6045,17 @@ async def recruit_answer(message: Message, state: FSMContext):
         await state.clear()
         return
     step = form["steps"][idx]
+    if step["type"] == "yesno":
+        if data.get("ryn") and message.text:
+            answers = dict(data.get("ra", {}))
+            answers[step["key"]] = "Да: " + message.text.strip()
+            await state.update_data(ra=answers, ryn=False)
+            await _recruit_advance(message, state, message.from_user)
+        elif data.get("ryn"):
+            await message.answer(f"{ICON_CROSS} Напишите ответ текстом.", parse_mode="HTML")
+        else:
+            await message.answer(f"{ICON_CROSS} Нажмите кнопку «Да» или «Нет» под вопросом.", parse_mode="HTML")
+        return
     if step["type"] == "text":
         if not message.text:
             await message.answer(f"{ICON_CROSS} Здесь нужен текстовый ответ.", parse_mode="HTML")
@@ -6128,7 +6219,7 @@ async def _recruit_submit(message: Message, state: FSMContext, user):
     lines = []
     n = 0
     for st in form["steps"]:
-        if st["type"] == "text" or (st.get("optional") and data.get("ra", {}).get(st["key"])):
+        if st["type"] in ("text", "yesno") or (st.get("optional") and data.get("ra", {}).get(st["key"])):
             n += 1
             lines.append(f"{n}. <b>{html.escape(st.get('label', st['key']))}:</b> {html.escape(str(data.get('ra', {}).get(st['key'], ''))[:_ans_cut])}")
     media_line = ""
@@ -6140,11 +6231,25 @@ async def _recruit_submit(message: Message, state: FSMContext, user):
         f"📝 <b>Новая заявка: {html.escape(form['title'])}</b>\n\n"
         f"👤 От: {get_user_mention(user)}\n🆔 ID: <code>{user.id}</code>\n👤 Username: @{html.escape(user.username)}"
     )
+    prev = await app_history_rows(user.id, kind)
+    if prev:
+        last = prev[-1]
+        old_name, old_un = (last[3] or ""), (last[2] or "")
+        changed = (old_name != (user.full_name or "")) or (old_un != (user.username or ""))
+        top += (f'\n\n⚠️ <b>Повторная анкета</b> (раньше подавал(а): {len(prev)} раз). '
+                f'<a href="{staff_msg_link(last[0])}">Прошлая анкета</a> от {last[4].astimezone(MSK_TZ).strftime("%d.%m %H:%M")}'
+                f'\nТогда: {html.escape(old_name)} {("@" + html.escape(old_un)) if old_un else "(без @username)"}'
+                + ("\n❗ <b>Профиль изменился</b>" if changed else ""))
     head = top + media_line                                   # коротко: для подписи к медиа
     text = top + ("\n\n" + "\n".join(lines) if lines else "") + media_line   # полная анкета
     sent = await _recruit_post_card(kind, user, text, photos, vids, head)
     await map_message(sent.message_id, user.id, 0)
     await app_msg_add(sent.message_id, sent.message_id, user.id, kind)
+    try:
+        await _db_exec("INSERT INTO app_history (user_id, kind, msg_id, round, username, full_name) VALUES (%s, %s, %s, %s, %s, %s)",
+                       (user.id, kind, sent.message_id, await recruit_round(kind), user.username or "", user.full_name or ""))
+    except Exception as e:
+        logging.error(f"Не удалось записать историю анкеты: {e}")
     await app_pending_set(user.id, kind)
     await state.clear()
     await message.answer(f"{ICON_CHECK} Ваша анкета успешно отправлена администрации! Ожидайте ответа.{get_night_notice_application()}",
@@ -6174,7 +6279,56 @@ async def _mark_application_decision(call: CallbackQuery, accepted: bool, kind: 
     await call.answer("Заявка принята!" if accepted else "Заявка отклонена!")
     return True
 
-_RECRUIT_ROLES = {"actor": ("актёром", "актёра"), "operator": ("оператором", "оператора"), "host": ("проводящим", "проводящего"), "creative": ("творческой личностью", "творческую личность")}
+async def _make_team_link(kind: str, uid: int):
+    """Ссылка в командную группу для принятого: вход по заявке. Группа задаётся переменной TEAM_CHAT_ID
+    (или TEAM_CHAT_ID_<ВИД>, например TEAM_CHAT_ID_ACTOR). Возвращает (ссылка, причина ошибки)."""
+    raw = os.getenv(f"TEAM_CHAT_ID_{kind.upper()}") or os.getenv("TEAM_CHAT_ID") or ""
+    try:
+        cid = int(raw.strip())
+    except Exception:
+        return None, "не задана переменная TEAM_CHAT_ID"
+    try:
+        inv = await bot.create_chat_invite_link(cid, name=f"{kind} {uid}"[:32], creates_join_request=True)
+    except Exception as e:
+        return None, f"не удалось создать ссылку ({str(e)[:100]})"
+    await _db_exec("INSERT INTO team_links (link, user_id, kind, chat_id) VALUES (%s, %s, %s, %s) ON CONFLICT (link) DO NOTHING",
+                   (inv.invite_link, uid, kind, cid))
+    return inv.invite_link, ""
+
+@router.chat_join_request()
+async def team_join_request(req: ChatJoinRequest):
+    """Заявка по нашей персональной ссылке: тот, кому выдали, одобряется сразу и ссылка гаснет; чужой отклоняется."""
+    inv = req.invite_link
+    row = await _db_one("SELECT user_id, kind FROM team_links WHERE link = %s", (inv.invite_link,)) if inv else None
+    if not row:
+        return
+    owner, kind = int(row[0]), row[1]
+    who = req.from_user
+    mention = f"{get_user_mention(who)}{(' (@' + html.escape(who.username) + ')') if who.username else ''} | ID: <code>{who.id}</code>"
+    if who.id == owner:
+        try:
+            await bot.approve_chat_join_request(req.chat.id, who.id)
+            try:
+                await bot.revoke_chat_invite_link(req.chat.id, inv.invite_link)
+            except Exception:
+                pass
+            await _db_exec("DELETE FROM team_links WHERE link = %s", (inv.invite_link,))
+            note = f"✅ По ссылке вошёл тот, кому её выдали: {mention}. Ссылка отозвана."
+        except Exception as e:
+            note = f"⚠️ Не удалось одобрить заявку {mention}: {html.escape(str(e)[:100])}. Одобрите вручную."
+    else:
+        try:
+            await bot.decline_chat_join_request(req.chat.id, who.id)
+        except Exception:
+            pass
+        note = (f"🚫 По личной ссылке для <code>{owner}</code> ({html.escape(RECRUIT_FORMS.get(kind, {}).get('title', kind or ''))}) "
+                f"пытался войти другой человек: {mention}. Заявка отклонена, ссылка осталась рабочей для владельца.")
+    try:
+        await bot.send_message(ADMIN_CHAT_ID, note, parse_mode="HTML")
+    except Exception:
+        pass
+
+_RECRUIT_ROLES = {"actor": ("актёром", "актёра"), "operator": ("оператором", "оператора"), "host": ("ведущим", "ведущего"), "creative": ("творческой личностью", "творческую личность")}
 
 @router.callback_query(F.data.regexp(r"^recq_(actor|operator|host|creative)_\d+$"))
 async def recruit_ask_button(call: CallbackQuery):
@@ -6249,9 +6403,24 @@ async def recruit_decision(call: CallbackQuery):
         return
     await alog(call.from_user.id, f"recruit_{kind}_{'accept' if accepted else 'reject'}", f"ID {user_id}")
     role_in, role_on = _RECRUIT_ROLES[kind]
+    link, link_err = (None, "")
+    if accepted:
+        link, link_err = await _make_team_link(kind, user_id)
+        try:
+            await bot.send_message(call.message.chat.id,
+                                   (f"🔗 Ссылка для входа выдана человеку (одноразовая, по заявке): {html.escape(link)}" if link
+                                    else f"⚠️ Ссылку для входа не создал: {html.escape(link_err)}. Добавьте человека вручную."),
+                                   reply_to_message_id=call.message.message_id, parse_mode="HTML",
+                                   link_preview_options=LinkPreviewOptions(is_disabled=True))
+        except Exception:
+            pass
     try:
         if accepted:
-            await bot.send_message(user_id, f"🎉 <b>Вы приняты в команду {role_in}!</b>\n\nПоздравляем! Администрация свяжется с вами в ближайшее время. Следите за сообщениями.", parse_mode="HTML")
+            await bot.send_message(user_id, f"🎉 <b>Вы приняты в команду {role_in}!</b>\n\nПоздравляем!"
+                                   + (f"\n\nВаша ссылка для входа (только для вас, подаётся заявка, одобрим сразу): {html.escape(link)}" if link
+                                      else " Администрация свяжется с вами в ближайшее время и пришлёт ссылку для входа.")
+                                   + "\nНе передавайте ссылку другим: чужие заявки по ней отклоняются.",
+                                   parse_mode="HTML", link_preview_options=LinkPreviewOptions(is_disabled=True))
         else:
             await bot.send_message(user_id, f"Вам отказано по анкете на {role_on}.\n\nНе расстраивайтесь: вы можете подать анкету снова, когда набор откроется.", parse_mode="HTML")
     except Exception:
@@ -6267,6 +6436,8 @@ async def toggle_recruit_callback(call: CallbackQuery):
     setting, title, _go = RECRUIT_KINDS[kind]
     now_open = (await get_setting(setting, "false")) == "true"
     await set_setting(setting, "false" if now_open else "true")
+    if not now_open:
+        await recruit_round_bump(kind)
     await alog(call.from_user.id, "recruit_toggle", kind, "закрыт" if now_open else "открыт")
     if not now_open:
         spawn(notify_recruit_open(kind, call.from_user.id))
@@ -8947,7 +9118,10 @@ async def handle_adm_recruit(request):
     kind, op = body.get("kind"), body.get("open")
     if kind not in RECRUIT_KINDS or not isinstance(op, bool):
         return _jerr(400, "bad_request")
+    was_open = (await get_setting(RECRUIT_KINDS[kind][0], "false")) == "true"
     await set_setting(RECRUIT_KINDS[kind][0], "true" if op else "false")
+    if op and not was_open:
+        await recruit_round_bump(kind)
     if op:
         spawn(notify_recruit_open(kind, uid))
     await alog(uid, f"recruit_{kind}", "", ("открыт" if op else "закрыт") + " (сайт)")
