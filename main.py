@@ -9021,7 +9021,7 @@ async def main():
             else:
                 me = await userbot.get_me()
                 logging.info(f"Premium-юзербот успешно запущен под аккаунтом: {me.first_name} (@{me.username})")
-                _su("Юзербот", True, f"@{me.username}")
+                _su("Юзербот", True, (f"@{me.username}" if me.username else f"{me.first_name or 'без имени'}, без @username") + f" (ID {me.id})")
         except Exception as e:
             logging.error(f"Не удалось запустить юзербота: {e}")
             _su("Юзербот", False, e)
