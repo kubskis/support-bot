@@ -2247,8 +2247,9 @@ RECRUIT_KINDS = {
     "actor": ("actor_recruitment", "Набор на актёров", "go_actor"),
     "operator": ("operator_recruitment", "Набор на операторов", "go_operator"),
     "host": ("host_recruitment", "Набор на проводящих", "go_host"),
+    "creative": ("creative_recruitment", "Набор: творческая личность", "go_creative"),
 }
-RECRUIT_NOTIFY_KEYS = {"notify_actors": "actor", "notify_operators": "operator", "notify_hosts": "host"}
+RECRUIT_NOTIFY_KEYS = {"notify_actors": "actor", "notify_operators": "operator", "notify_hosts": "host", "notify_creative": "creative"}
 
 async def recruit_sub_has(uid: int, kind: str) -> bool:
     try:
@@ -3059,10 +3060,12 @@ _GO_TITLES = {
     "actor": "Набор на актёров",
     "operator": "Набор на операторов",
     "host": "Набор на проводящих",
+    "creative": "Набор: творческая личность",
     "question": "Вопрос поддержке",
     "notify_actors": "Уведомление о наборе актёров",
     "notify_operators": "Уведомление о наборе операторов",
     "notify_hosts": "Уведомление о наборе проводящих",
+    "notify_creative": "Уведомление о наборе творческих личностей",
 }
 _GO_PENDING: Dict[int, tuple] = {}
 _GO_TTL = 3600
@@ -3087,6 +3090,7 @@ def _go_starter(key: str):
         "actor": start_actor_apply,
         "operator": start_operator_apply,
         "host": start_host_apply,
+        "creative": start_creative_apply,
         "question": start_question,
     }.get(key)
 
@@ -3375,7 +3379,7 @@ async def adm_recruit_screen(call: CallbackQuery):
     if not await is_main_admin(call.from_user.id): return
     await call.message.edit_text(
         "📝 <b>Наборы</b>\n\nВключайте и выключайте приём заявок. 🟢 открыт, 🔴 закрыт.\n"
-        f"🔔 Ждут открытия: актёры {await recruit_sub_count('actor')}, операторы {await recruit_sub_count('operator')}, проводящие {await recruit_sub_count('host')}. "
+        f"🔔 Ждут открытия: актёры {await recruit_sub_count('actor')}, операторы {await recruit_sub_count('operator')}, проводящие {await recruit_sub_count('host')}, творческие {await recruit_sub_count('creative')}. "
         "Когда включите набор, им уйдёт разовое уведомление.",
         reply_markup=await recruit_kb(), parse_mode="HTML"
     )
@@ -5665,7 +5669,7 @@ async def shopa_history(call: CallbackQuery):
 # СИСТЕМА НАБОРА В ХЕЛПЕРЫ И ИСКАТЕЛИ СЕКРЕТОВ
 # ----------------------------------------------------------------------
 
-@router.callback_query(F.data.regexp(r"^rsub_(on|off)_(actor|operator|host)$"))
+@router.callback_query(F.data.regexp(r"^rsub_(on|off)_(actor|operator|host|creative)$"))
 async def recruit_sub_callback(call: CallbackQuery):
     _, act, kind = call.data.split("_")
     uid = call.from_user.id
@@ -5782,6 +5786,7 @@ RECRUIT_FORMS = {
         {"key": "video", "type": "video", "label": "Видео", "min_seconds": OPERATOR_MIN_VIDEO_SECONDS,
          "prompt": "Пришлите запись от 30 секунд в Brookhaven на публичном сервере с людьми (видео, не файлом)."},
     ]},
+    "creative": {"title": "Творческая личность", "steps": []},   # на будущее: набор выключен, вопросов пока нет
     "host": {"title": "Проводящий",
         "intro": ("<b>Обязательно:</b>\n"
                   "• не иметь свой проект;\n"
@@ -5897,6 +5902,9 @@ async def start_operator_apply(message: Message, state: FSMContext):
 async def start_host_apply(message: Message, state: FSMContext):
     await _recruit_start("host", message, state)
 
+async def start_creative_apply(message: Message, state: FSMContext):
+    await _recruit_start("creative", message, state)
+
 @router.message(F.text.in_(btn_texts(BTN_RECRUIT)), F.chat.type == "private")
 async def recruit_menu(message: Message, state: FSMContext):
     """Кнопка «Наборы»: показывает только открытые наборы (все закрыты: сообщение об этом)."""
@@ -5905,19 +5913,19 @@ async def recruit_menu(message: Message, state: FSMContext):
     if await is_banned(uid):
         return
     await state.clear()
-    opened = [(k, v[1]) for k, v in RECRUIT_KINDS.items() if await get_setting(v[0], "false") == "true"]
+    opened = [(k, v[1]) for k, v in RECRUIT_KINDS.items() if RECRUIT_FORMS[k]["steps"] and await get_setting(v[0], "false") == "true"]
     if not opened:
         await message.answer(f"{ICON_LOCK} Сейчас все наборы закрыты. Следите за новостями.", parse_mode="HTML")
         return
     kb = InlineKeyboardMarkup(inline_keyboard=[[IB(text=t, callback_data=f"recopen_{k}")] for k, t in opened])
     await message.answer("📝 <b>Открытые наборы</b>\n\nВыберите набор:", reply_markup=kb, parse_mode="HTML")
 
-@router.callback_query(F.data.regexp(r"^recopen_(actor|operator|host)$"))
+@router.callback_query(F.data.regexp(r"^recopen_(actor|operator|host|creative)$"))
 async def recruit_menu_pick(call: CallbackQuery, state: FSMContext):
     await call.answer()
     await _recruit_start(call.data.split("_", 1)[1], call.message, state, user=call.from_user)
 
-_RECRUIT_STARTERS = {"actor": start_actor_apply, "operator": start_operator_apply, "host": start_host_apply}
+_RECRUIT_STARTERS = {"actor": start_actor_apply, "operator": start_operator_apply, "host": start_host_apply, "creative": start_creative_apply}
 
 async def _recruit_advance(message: Message, state: FSMContext, user):
     """Шаг принят: идём к следующему или отправляем анкету."""
@@ -6145,9 +6153,9 @@ async def _mark_application_decision(call: CallbackQuery, accepted: bool, kind: 
     await call.answer("Заявка принята!" if accepted else "Заявка отклонена!")
     return True
 
-_RECRUIT_ROLES = {"actor": ("актёром", "актёра"), "operator": ("оператором", "оператора"), "host": ("проводящим", "проводящего")}
+_RECRUIT_ROLES = {"actor": ("актёром", "актёра"), "operator": ("оператором", "оператора"), "host": ("проводящим", "проводящего"), "creative": ("творческой личностью", "творческую личность")}
 
-@router.callback_query(F.data.regexp(r"^recdec_(ok|no)_(actor|operator|host)_\d+$"))
+@router.callback_query(F.data.regexp(r"^recdec_(ok|no)_(actor|operator|host|creative)_\d+$"))
 async def recruit_decision(call: CallbackQuery):
     if not await can_decide_application(call.from_user.id):
         await call.answer("❌ Анкеты в наборах решают только ответственные по наборам.", show_alert=True)
@@ -8990,6 +8998,15 @@ async def main():
     except Exception as e:
         logging.error(f"Ручные наказания не подключены: {e}")
         _su("Бан и мут командами", False, e)
+    try:
+        import antiraid
+        antiraid.setup(dp, bot, get_db, is_main_admin, ADMIN_CHAT_ID, build_admin_hidden_pings, lambda: userbot)
+        await antiraid.init_tables()
+        logging.info("Антирейд подключён.")
+        _su("Антирейд", True)
+    except Exception as e:
+        logging.error(f"Антирейд не подключён: {e}")
+        _su("Антирейд", False, e)
     await web_server()
     await setup_bot_commands(bot)
     await load_emoji_pack_setting()
