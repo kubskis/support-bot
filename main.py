@@ -6250,6 +6250,13 @@ async def _recruit_post_card(kind: str, user, text: str, photos: list, vids: lis
         return sent
 
 async def _recruit_submit(message: Message, state: FSMContext, user):
+    """Отправка анкеты под замком: двойное нажатие «Готово» или дубль сообщения давали две карточки."""
+    async with _REC_LOCKS.setdefault(user.id, asyncio.Lock()):
+        if not (await state.get_data()).get("rk"):
+            return   # первая отправка уже прошла и очистила состояние
+        await _recruit_submit_locked(message, state, user)
+
+async def _recruit_submit_locked(message: Message, state: FSMContext, user):
     data = await state.get_data()
     kind = data["rk"]
     form = RECRUIT_FORMS[kind]
@@ -6296,7 +6303,13 @@ async def _recruit_submit(message: Message, state: FSMContext, user):
                 + ("\n❗ <b>Профиль изменился</b>" if changed else ""))
     head = top + media_line                                   # коротко: для подписи к медиа
     text = top + ("\n\n" + "\n".join(lines) if lines else "") + media_line   # полная анкета
-    sent = await _recruit_post_card(kind, user, text, photos, vids, head)
+    await app_pending_set(user.id, kind)
+    await state.clear()
+    try:
+        sent = await _recruit_post_card(kind, user, text, photos, vids, head)
+    except Exception:
+        await app_pending_clear(user.id, kind)
+        raise
     await map_message(sent.message_id, user.id, 0)
     await app_msg_add(sent.message_id, sent.message_id, user.id, kind)
     try:
@@ -6304,8 +6317,6 @@ async def _recruit_submit(message: Message, state: FSMContext, user):
                        (user.id, kind, sent.message_id, await recruit_round(kind), user.username or "", user.full_name or ""))
     except Exception as e:
         logging.error(f"Не удалось записать историю анкеты: {e}")
-    await app_pending_set(user.id, kind)
-    await state.clear()
     await message.answer(f"{ICON_CHECK} Ваша анкета успешно отправлена администрации! Ожидайте ответа.{get_night_notice_application()}",
                          reply_markup=await main_keyboard(user.id), parse_mode="HTML")
 
