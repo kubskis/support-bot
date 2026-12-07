@@ -1,0 +1,37 @@
+# Автодеплой: после каждого пуша в main GitHub дёргает вебхук хостинга BotHost,
+# и хост сам обновляет и перезапускает бота.
+#
+# Один раз добавьте в Settings -> Secrets and variables -> Actions:
+#   DEPLOY_WEBHOOK_URL    адрес вебхука из панели BotHost (обязательно)
+#   DEPLOY_WEBHOOK_TOKEN  токен или пароль вебхука, если хост его выдаёт (необязательно, уйдёт в заголовке Authorization: Bearer)
+name: Автодеплой
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy
+  cancel-in-progress: true
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    env:
+      URL: ${{ secrets.DEPLOY_WEBHOOK_URL }}
+      TOKEN: ${{ secrets.DEPLOY_WEBHOOK_TOKEN }}
+    steps:
+      - name: Дёрнуть вебхук хоста
+        run: |
+          if [ -z "$URL" ]; then echo "Не задан секрет DEPLOY_WEBHOOK_URL"; exit 1; fi
+          args=(-sS -o resp.txt -w "%{http_code}" --max-time 60 -X POST -H "Content-Type: application/json")
+          if [ -n "$TOKEN" ]; then args+=(-H "Authorization: Bearer $TOKEN"); fi
+          body=$(printf '{"ref":"%s","sha":"%s","repository":"%s"}' "$GITHUB_REF" "$GITHUB_SHA" "$GITHUB_REPOSITORY")
+          code=$(curl "${args[@]}" -d "$body" "$URL") || code=000
+          echo "HTTP $code"; head -c 500 resp.txt; echo
+          case "$code" in 2*) ;; *) exit 1;; esac
