@@ -5804,7 +5804,7 @@ RECRUIT_FORMS = {
         "steps": [
         {"key": "name", "type": "text", "label": "Псевдоним или имя", "prompt": "Псевдоним или ваше имя"},
         {"key": "age", "type": "text", "digits": True, "label": "Возраст", "prompt": "Ваш возраст (цифрами)"},
-        {"key": "roblox", "type": "text", "label": "Ник в Roblox", "prompt": "Ваш ник в Roblox"},
+        {"key": "roblox", "type": "text", "label": "Ник в Roblox", "roblox": True, "prompt": "Ваш ник в Roblox. Нужен именно основной ник (username), а не отображаемое имя (display name). Он есть в профиле под отображаемым именем со знаком @."},
         {"key": "exp", "type": "text", "label": "Опыт в съёмках", "prompt": "Есть ли опыт в съёмках?"},
         {"key": "other", "type": "yesno", "label": "Другой проект или команда", "prompt": "Состоите в другом проекте или команде?",
          "follow": "В каком проекте или команде?"},
@@ -5822,7 +5822,7 @@ RECRUIT_FORMS = {
         "steps": [
         {"key": "name", "type": "text", "label": "Псевдоним или имя", "prompt": "Псевдоним или ваше имя"},
         {"key": "age", "type": "text", "digits": True, "label": "Возраст", "prompt": "Ваш возраст (цифрами)"},
-        {"key": "roblox", "type": "text", "label": "Ник в Roblox", "prompt": "Ваш ник в Roblox"},
+        {"key": "roblox", "type": "text", "label": "Ник в Roblox", "roblox": True, "prompt": "Ваш ник в Roblox. Нужен именно основной ник (username), а не отображаемое имя (display name). Он есть в профиле под отображаемым именем со знаком @."},
         {"key": "exp", "type": "text", "label": "Опыт в съёмках", "prompt": "Есть ли опыт в съёмках?"},
         {"key": "other", "type": "yesno", "label": "Другой проект или команда", "prompt": "Состоите в другом проекте или команде?",
          "follow": "В каком проекте или команде?"},
@@ -5831,7 +5831,7 @@ RECRUIT_FORMS = {
     ]},
     # на будущее: набор выключен и скрыт, вопросов пока нет (только ник Roblox, остальное допишем)
     "creative": {"title": "Творческая личность", "hidden": True, "steps": [
-        {"key": "roblox", "type": "text", "label": "Ник в Roblox", "prompt": "Ваш ник в Roblox"},
+        {"key": "roblox", "type": "text", "label": "Ник в Roblox", "roblox": True, "prompt": "Ваш ник в Roblox. Нужен именно основной ник (username), а не отображаемое имя (display name). Он есть в профиле под отображаемым именем со знаком @."},
     ]},
     "host": {"title": "Ведущий",
         "intro": ("<b>Обязательно:</b>\n"
@@ -5856,9 +5856,26 @@ RECRUIT_FORMS = {
         {"key": "voice", "type": "text", "label": "Игры с войсом", "prompt": "Есть ли у вас возможность проводить игры с войсом (ГЧ)?"},
         {"key": "banned", "type": "text", "label": "Баны на наших серверах", "prompt": "Банили ли вас на наших серверах?"},
         {"key": "why", "type": "text", "label": "Зачем к нам", "prompt": "Для чего вы хотите попасть к нам?"},
-        {"key": "roblox", "type": "text", "label": "Ник в Roblox", "prompt": "Ваш ник в Roblox"},
+        {"key": "roblox", "type": "text", "label": "Ник в Roblox", "roblox": True, "prompt": "Ваш ник в Roblox. Нужен именно основной ник (username), а не отображаемое имя (display name). Он есть в профиле под отображаемым именем со знаком @."},
     ]},
 }
+
+async def roblox_lookup(name: str):
+    """Ищет аккаунт Roblox по основному нику. Возвращает (id, ник) или None, если такого нет.
+    Бросает исключение, если сам Roblox не ответил."""
+    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=10)) as sess:
+        async with sess.post("https://users.roblox.com/v1/usernames/users",
+                             json={"usernames": [name], "excludeBannedUsers": False}) as r:
+            if r.status != 200:
+                raise RuntimeError(f"HTTP {r.status}")
+            data = await r.json()
+    for u in data.get("data", []):
+        if str(u.get("requestedUsername", "")).lower() == name.lower():
+            return int(u["id"]), u["name"]
+    return None
+
+def roblox_link(uid) -> str:
+    return f"https://www.roblox.com/users/{uid}/profile"
 
 async def app_pending_exists(uid: int, kind: str) -> bool:
     """Есть ли у человека анкета этого типа без решения (старше 7 суток не считаем: карточку могли потерять)."""
@@ -6078,7 +6095,27 @@ async def recruit_answer(message: Message, state: FSMContext):
             await message.answer(f"{ICON_CROSS} Напишите только цифры, например: 15", parse_mode="HTML")
             return
         answers = dict(data.get("ra", {}))
-        answers[step["key"]] = txt
+        if step.get("roblox"):
+            nick = txt.lstrip("@").strip()
+            if not re.fullmatch(r"[A-Za-z0-9_]{3,20}", nick):
+                await message.answer(f"{ICON_CROSS} Ник Roblox состоит из 3–20 латинских букв, цифр и знака _. Напишите основной ник (username), не отображаемое имя.", parse_mode="HTML")
+                return
+            try:
+                found = await roblox_lookup(nick)
+            except Exception as e:
+                logging.warning(f"Проверка ника Roblox не удалась: {e}")
+                found = "skip"
+            if found is None:
+                await message.answer(f"{ICON_CROSS} Аккаунт Roblox с ником <b>{html.escape(nick)}</b> не найден. Нужен основной ник (username), "
+                                     "а не отображаемое имя (display name). Проверьте написание и отправьте ещё раз.", parse_mode="HTML")
+                return
+            if found == "skip":
+                answers[step["key"]] = nick + " (не проверен: Roblox не ответил)"
+            else:
+                answers[step["key"]] = found[1]
+                answers[step["key"] + "_id"] = found[0]
+        else:
+            answers[step["key"]] = txt
         await state.update_data(ra=answers)
         await _recruit_advance(message, state, message.from_user)
     elif step["type"] in ("photos", "video"):
@@ -6234,7 +6271,11 @@ async def _recruit_submit(message: Message, state: FSMContext, user):
     for st in form["steps"]:
         if st["type"] in ("text", "yesno") or (st.get("optional") and data.get("ra", {}).get(st["key"])):
             n += 1
-            lines.append(f"{n}. <b>{html.escape(st.get('label', st['key']))}:</b> {html.escape(str(data.get('ra', {}).get(st['key'], ''))[:_ans_cut])}")
+            val = html.escape(str(data.get('ra', {}).get(st['key'], ''))[:_ans_cut])
+            rid = data.get('ra', {}).get(st['key'] + "_id")
+            if rid:
+                val = f'<a href="{roblox_link(rid)}">{val}</a>'
+            lines.append(f"{n}. <b>{html.escape(st.get('label', st['key']))}:</b> {val}")
     media_line = ""
     if photos:
         media_line += f"\n📷 <b>Фото:</b> {len(photos)} шт."
