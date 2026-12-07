@@ -55,6 +55,7 @@ CHANNEL_DELAY_SECONDS = STAFF_DELAY_SECONDS + PRELINK_DELAY_SECONDS  # 3-я ст
 OWNER_ID = int(os.getenv("ADMIN_ID", "0"))  # Главный создатель бота
 MSK_TZ = timezone(timedelta(hours=3))
 PHOTO_FILENAME = "supportphoto1.jpg"
+SHOP_CHANNEL_LINK = "https://t.me/b1price"   # платные услуги: кнопка в меню ведёт сюда
 
 # НАСТРОЙКИ PREMIUM-ЮЗЕРБОТА
 USER_SESSION_STRING = (os.getenv("USER_SESSION_STRING") or "").strip()
@@ -4252,11 +4253,12 @@ async def _shop_home_screen(uid: int = 0):
 
 @router.message(F.text.in_(btn_texts(BTN_SHOP)), F.chat.type == "private")
 async def shop_open(message: Message, state: FSMContext):
+    """Через бота ничего не продаётся: кнопка ведёт в канал с услугами и ценами."""
     await register_user(message.from_user.id)
     if await is_banned(message.from_user.id): return
     await state.clear()
-    text, kb = await _shop_home_screen(message.from_user.id)
-    await message.answer(text, reply_markup=kb, parse_mode="HTML")
+    kb = InlineKeyboardMarkup(inline_keyboard=[[IB(text="💎 Открыть канал с услугами", url=SHOP_CHANNEL_LINK)]])
+    await message.answer("💎 <b>Платные услуги</b>\n\nВсе услуги и цены в нашем канале.", reply_markup=kb, parse_mode="HTML")
 
 @router.callback_query(F.data == "shop_home")
 async def shop_home(call: CallbackQuery):
@@ -5757,7 +5759,7 @@ RECRUIT_FORMS = {
                   "• иметь свободное время и желание сниматься в проектах."),
         "steps": [
         {"key": "name", "type": "text", "label": "Псевдоним или имя", "prompt": "Псевдоним или ваше имя"},
-        {"key": "age", "type": "text", "label": "Возраст", "prompt": "Ваш возраст"},
+        {"key": "age", "type": "text", "digits": True, "label": "Возраст", "prompt": "Ваш возраст (цифрами)"},
         {"key": "exp", "type": "text", "label": "Опыт в съёмках", "prompt": "Есть ли опыт в съёмках?"},
         {"key": "other", "type": "text", "label": "Другой проект", "prompt": "Состоите в другом проекте?"},
         {"key": "before", "type": "text", "label": "Были у нас раньше", "prompt": "Были раньше у нас?"},
@@ -5773,7 +5775,7 @@ RECRUIT_FORMS = {
                   "• иметь ПК или ноутбук (снимающих с телефона не принимаем)."),
         "steps": [
         {"key": "name", "type": "text", "label": "Псевдоним или имя", "prompt": "Псевдоним или ваше имя"},
-        {"key": "age", "type": "text", "label": "Возраст", "prompt": "Ваш возраст"},
+        {"key": "age", "type": "text", "digits": True, "label": "Возраст", "prompt": "Ваш возраст (цифрами)"},
         {"key": "exp", "type": "text", "label": "Опыт в съёмках", "prompt": "Есть ли опыт в съёмках?"},
         {"key": "other", "type": "text", "label": "Другой проект", "prompt": "Состоите в другом проекте?"},
         {"key": "video", "type": "video", "label": "Видео", "min_seconds": OPERATOR_MIN_VIDEO_SECONDS,
@@ -5915,8 +5917,12 @@ async def recruit_answer(message: Message, state: FSMContext):
         if not message.text:
             await message.answer(f"{ICON_CROSS} Здесь нужен текстовый ответ.", parse_mode="HTML")
             return
+        txt = message.text.strip()
+        if step.get("digits") and not (txt.isdigit() and 1 <= len(txt) <= 3 and int(txt) > 0):
+            await message.answer(f"{ICON_CROSS} Напишите только цифры, например: 15", parse_mode="HTML")
+            return
         answers = dict(data.get("ra", {}))
-        answers[step["key"]] = message.text.strip()
+        answers[step["key"]] = txt
         await state.update_data(ra=answers)
         await _recruit_advance(message, state, message.from_user)
     elif step["type"] in ("photos", "video"):
@@ -6000,6 +6006,43 @@ async def recruit_done(call: CallbackQuery, state: FSMContext):
     await call.answer()
     await _recruit_advance(call.message, state, call.from_user)
 
+async def _recruit_post_card(kind: str, user, text: str, photos: list, vids: list):
+    """Анкета в чат стаффа: фото и видео человека, текст анкеты и кнопки решения под ними.
+    У альбома кнопок быть не может, поэтому последнее медиа уходит отдельным сообщением с подписью и кнопками."""
+    kb = recruit_decision_kb(kind, user.id)
+    caption = html_cut(text, 900)          # 1024 минус место под строку о решении
+    regular = [InputMediaPhoto(media=p) for p in photos]
+    notes = []
+    for v in vids:
+        if v.get("note"):
+            notes.append(v["id"])
+        else:
+            regular.append(InputMediaVideo(media=v["id"]))
+    try:
+        for nid in notes:
+            await bot.send_video_note(ADMIN_CHAT_ID, nid)
+        if not regular:
+            return await bot.send_message(ADMIN_CHAT_ID, text, reply_markup=kb, parse_mode="HTML")
+        head, last = regular[:-1], regular[-1]
+        for i in range(0, len(head), 10):
+            chunk = head[i:i + 10]
+            if len(chunk) == 1:
+                m = chunk[0]
+                if isinstance(m, InputMediaVideo):
+                    await bot.send_video(ADMIN_CHAT_ID, m.media)
+                else:
+                    await bot.send_photo(ADMIN_CHAT_ID, m.media)
+            else:
+                await bot.send_media_group(ADMIN_CHAT_ID, media=chunk)
+        if isinstance(last, InputMediaVideo):
+            return await bot.send_video(ADMIN_CHAT_ID, last.media, caption=caption, reply_markup=kb, parse_mode="HTML")
+        return await bot.send_photo(ADMIN_CHAT_ID, last.media, caption=caption, reply_markup=kb, parse_mode="HTML")
+    except Exception as e:
+        logging.error(f"Анкета {kind} от {user.id}: не удалось переслать медиа: {e}")
+        sent = await bot.send_message(ADMIN_CHAT_ID, text, reply_markup=kb, parse_mode="HTML")
+        await bot.send_message(ADMIN_CHAT_ID, f"{ICON_WARN} Не удалось переслать фото или видео анкеты, попросите их у человека.", parse_mode="HTML")
+        return sent
+
 async def _recruit_submit(message: Message, state: FSMContext, user):
     data = await state.get_data()
     kind = data["rk"]
@@ -6021,30 +6064,19 @@ async def _recruit_submit(message: Message, state: FSMContext, user):
     for st in form["steps"]:
         if st["type"] == "text":
             n += 1
-            lines.append(f"{n}. <b>{html.escape(st.get('label', st['key']))}:</b> {html.escape(str(data.get('ra', {}).get(st['key'], '')))}")
+            lines.append(f"{n}. <b>{html.escape(st.get('label', st['key']))}:</b> {html.escape(str(data.get('ra', {}).get(st['key'], ''))[:150])}")
     media_line = ""
     if photos:
-        media_line += f"\n📷 <b>Фото:</b> {len(photos)} шт. (ниже)"
+        media_line += f"\n📷 <b>Фото:</b> {len(photos)} шт."
     if vids:
-        media_line += f"\n🎬 <b>Видео:</b> {len(vids)} шт. (ниже)"
+        media_line += f"\n🎬 <b>Видео:</b> {len(vids)} шт."
     text = (
         f"📝 <b>Новая заявка: {html.escape(form['title'])}</b>\n\n"
         f"👤 От: {get_user_mention(user)}\n🆔 ID: <code>{user.id}</code>\n👤 Username: @{html.escape(user.username)}\n"
         + ("\n" + "\n".join(lines) if lines else "") + media_line
     )
-    sent = await bot.send_message(ADMIN_CHAT_ID, text, reply_markup=recruit_decision_kb(kind, user.id), parse_mode="HTML")
+    sent = await _recruit_post_card(kind, user, text, photos, vids)
     await map_message(sent.message_id, user.id, 0)
-    try:
-        if photos:
-            await bot.send_media_group(ADMIN_CHAT_ID, media=[InputMediaPhoto(media=p) for p in photos])
-        for v in vids:
-            if v.get("note"):
-                await bot.send_video_note(ADMIN_CHAT_ID, v["id"])
-            else:
-                await bot.send_video(ADMIN_CHAT_ID, v["id"])
-    except Exception as e:
-        logging.error(f"Анкета {kind} от {user.id}: не удалось переслать медиа: {e}")
-        await bot.send_message(ADMIN_CHAT_ID, f"{ICON_WARN} Не удалось переслать фото или видео анкеты, попросите их у человека лично.", parse_mode="HTML")
     await app_pending_set(user.id, kind)
     await state.clear()
     await message.answer(f"{ICON_CHECK} Ваша анкета успешно отправлена администрации! Ожидайте ответа.{get_night_notice_application()}",
@@ -6063,11 +6095,16 @@ async def _mark_application_decision(call: CallbackQuery, accepted: bool, kind: 
         line = f"\n\n🟢 <b>Статус:</b> Одобрено ✅\n👤 <b>Принял:</b> {who}{uname} · {when} МСК"
     else:
         line = f"\n\n🔴 <b>Статус:</b> Отклонено ❌\n👤 <b>Отклонил:</b> {who}{uname} · {when} МСК"
-    await call.message.edit_text(cur_html + line, parse_mode="HTML")
+    if call.message.photo or call.message.video:
+        await call.message.edit_caption(caption=html_cut(cur_html + line, 1024), parse_mode="HTML")
+    else:
+        await call.message.edit_text(cur_html + line, parse_mode="HTML")
     if kind and target_uid:
         await app_pending_clear(target_uid, kind)
     await call.answer("Заявка принята!" if accepted else "Заявка отклонена!")
     return True
+
+_RECRUIT_ROLES = {"actor": ("актёром", "актёра"), "operator": ("оператором", "оператора"), "host": ("проводящим", "проводящего")}
 
 @router.callback_query(F.data.regexp(r"^recdec_(ok|no)_(actor|operator|host)_\d+$"))
 async def recruit_decision(call: CallbackQuery):
@@ -6080,12 +6117,12 @@ async def recruit_decision(call: CallbackQuery):
     if not await _mark_application_decision(call, accepted, kind, user_id):
         return
     await alog(call.from_user.id, f"recruit_{kind}_{'accept' if accepted else 'reject'}", f"ID {user_id}")
-    title = RECRUIT_FORMS[kind]["title"]
+    role_in, role_on = _RECRUIT_ROLES[kind]
     try:
         if accepted:
-            await bot.send_message(user_id, f"<tg-emoji emoji-id='5994502837327892086'>🎉</tg-emoji> <b>Поздравляем! Ваша заявка ({html.escape(title)}) принята!</b> Администрация свяжется с вами в ближайшее время.", parse_mode="HTML")
+            await bot.send_message(user_id, f"🎉 <b>Вы приняты в команду {role_in}!</b>\n\nПоздравляем! Администрация свяжется с вами в ближайшее время. Следите за сообщениями.", parse_mode="HTML")
         else:
-            await bot.send_message(user_id, f"К сожалению, ваша заявка ({html.escape(title)}) отклонена.", parse_mode="HTML")
+            await bot.send_message(user_id, f"Вам отказано по анкете на {role_on}.\n\nНе расстраивайтесь: вы можете подать анкету снова, когда набор откроется.", parse_mode="HTML")
     except Exception:
         pass
 
