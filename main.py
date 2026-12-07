@@ -5781,7 +5781,32 @@ RECRUIT_FORMS = {
         {"key": "video", "type": "video", "label": "Видео", "min_seconds": OPERATOR_MIN_VIDEO_SECONDS,
          "prompt": "Пришлите запись от 30 секунд в Brookhaven на публичном сервере с людьми (видео, не файлом)."},
     ]},
-    "host": {"title": "Проводящий", "steps": []},
+    "host": {"title": "Проводящий",
+        "intro": ("<b>Обязательно:</b>\n"
+                  "• не иметь свой проект;\n"
+                  "• иметь много времени для РП;\n"
+                  "• не быть админом или проводящим в других проектах;\n"
+                  "• говорить в войсе (ГЧ)."),
+        "steps": [
+        {"key": "name", "type": "text", "label": "Имя (псевдоним)", "prompt": "Имя (псевдоним)"},
+        {"key": "age", "type": "text", "digits": True, "label": "Возраст", "prompt": "Ваш возраст (цифрами)"},
+        {"key": "was_host", "type": "text", "label": "Были проводящим", "prompt": "Были ли у кого-то проводящим? Если да, то у кого?"},
+        {"key": "terms", "type": "text", "label": "Термины", "prompt": "Какие термины знаете, с обозначениями и как их применять? Перечислите и напишите к ним определение."},
+        {"key": "time", "type": "text", "label": "Времени на РП", "prompt": "Сколько времени вы готовы уделять РП?"},
+        {"key": "per_week", "type": "text", "label": "РП в неделю", "prompt": "Сколько РП в неделю вы готовы проводить? (точное количество)"},
+        {"key": "tz", "type": "text", "label": "Часовой пояс", "prompt": "Ваш часовой пояс"},
+        {"key": "school", "type": "text", "label": "Смена учёбы", "prompt": "В какую смену у вас учёба?"},
+        {"key": "vip", "type": "text", "label": "Вип-сервер", "prompt": "Есть ли вип-сервер?"},
+        {"key": "passes", "type": "text", "label": "Пассы", "prompt": "Какие пассы у вас есть?"},
+        {"key": "ideas", "type": "text", "label": "Идеи для РП", "prompt": "Какие идеи для РП у вас есть? (перечислите)"},
+        {"key": "raider", "type": "text", "label": "Реакция на рейдера", "prompt": "Вы увидели рейдера: ваша реакция? Перечислите все ваши действия."},
+        {"key": "covers", "type": "photos", "optional": True, "min": 0, "label": "Обложки",
+         "prompt": "Умеете ли делать обложки? Напишите ответ текстом. Если есть пример, пришлите его фото и нажмите «Готово»."},
+        {"key": "voice", "type": "text", "label": "РП с войсом", "prompt": "Есть ли у вас возможность проводить РП с войсом (ГЧ)?"},
+        {"key": "banned", "type": "text", "label": "Баны на серверах", "prompt": "Банили ли вас на серверах?"},
+        {"key": "why", "type": "text", "label": "Зачем к нам", "prompt": "Для чего вы хотите попасть к нам?"},
+        {"key": "roblox", "type": "text", "label": "Ник в Roblox", "prompt": "Ваш ник в Roblox"},
+    ]},
 }
 
 async def app_pending_exists(uid: int, kind: str) -> bool:
@@ -5926,6 +5951,15 @@ async def recruit_answer(message: Message, state: FSMContext):
         await state.update_data(ra=answers)
         await _recruit_advance(message, state, message.from_user)
     elif step["type"] in ("photos", "video"):
+        if step.get("optional") and message.text:
+            answers = dict(data.get("ra", {}))
+            answers[step["key"]] = message.text.strip()
+            await state.update_data(ra=answers)
+            if step["type"] == "photos" and not (await state.get_data()).get("rphotos"):
+                await _recruit_advance(message, state, message.from_user)
+            else:
+                await message.answer("Принято. Нажмите «Готово».", reply_markup=_recruit_done_kb(), parse_mode="HTML")
+            return
         await _recruit_media(message, state, step)
 
 async def _recruit_media(message: Message, state: FSMContext, step: dict):
@@ -6006,11 +6040,13 @@ async def recruit_done(call: CallbackQuery, state: FSMContext):
     await call.answer()
     await _recruit_advance(call.message, state, call.from_user)
 
-async def _recruit_post_card(kind: str, user, text: str, photos: list, vids: list):
+async def _recruit_post_card(kind: str, user, text: str, photos: list, vids: list, head: str = ""):
     """Анкета в чат стаффа: фото и видео человека, текст анкеты и кнопки решения под ними.
     У альбома кнопок быть не может, поэтому последнее медиа уходит отдельным сообщением с подписью и кнопками."""
     kb = recruit_decision_kb(kind, user.id)
-    caption = html_cut(text, 900)          # 1024 минус место под строку о решении
+    text = html_cut(text, 4000)
+    long_text = html_visible_len(text) > 900
+    caption = html_cut(head if (long_text and head) else text, 900)   # 1024 минус место под строку о решении
     regular = [InputMediaPhoto(media=p) for p in photos]
     notes = []
     for v in vids:
@@ -6019,6 +6055,8 @@ async def _recruit_post_card(kind: str, user, text: str, photos: list, vids: lis
         else:
             regular.append(InputMediaVideo(media=v["id"]))
     try:
+        if long_text and regular:
+            await bot.send_message(ADMIN_CHAT_ID, text, parse_mode="HTML")   # длинная анкета: полный текст отдельно, в подписи коротко
         for nid in notes:
             await bot.send_video_note(ADMIN_CHAT_ID, nid)
         if not regular:
@@ -6059,23 +6097,25 @@ async def _recruit_submit(message: Message, state: FSMContext, user):
         await message.answer(_APP_PENDING_TEXT, reply_markup=await main_keyboard(user.id), parse_mode="HTML")
         return
     photos, vids = list(data.get("rphotos", [])), list(data.get("rvideos", []))
+    _ans_cut = 200 if len(form["steps"]) > 9 else 150
     lines = []
     n = 0
     for st in form["steps"]:
-        if st["type"] == "text":
+        if st["type"] == "text" or (st.get("optional") and data.get("ra", {}).get(st["key"])):
             n += 1
-            lines.append(f"{n}. <b>{html.escape(st.get('label', st['key']))}:</b> {html.escape(str(data.get('ra', {}).get(st['key'], ''))[:150])}")
+            lines.append(f"{n}. <b>{html.escape(st.get('label', st['key']))}:</b> {html.escape(str(data.get('ra', {}).get(st['key'], ''))[:_ans_cut])}")
     media_line = ""
     if photos:
         media_line += f"\n📷 <b>Фото:</b> {len(photos)} шт."
     if vids:
         media_line += f"\n🎬 <b>Видео:</b> {len(vids)} шт."
-    text = (
+    top = (
         f"📝 <b>Новая заявка: {html.escape(form['title'])}</b>\n\n"
-        f"👤 От: {get_user_mention(user)}\n🆔 ID: <code>{user.id}</code>\n👤 Username: @{html.escape(user.username)}\n"
-        + ("\n" + "\n".join(lines) if lines else "") + media_line
+        f"👤 От: {get_user_mention(user)}\n🆔 ID: <code>{user.id}</code>\n👤 Username: @{html.escape(user.username)}"
     )
-    sent = await _recruit_post_card(kind, user, text, photos, vids)
+    head = top + media_line                                   # коротко: для подписи к медиа
+    text = top + ("\n\n" + "\n".join(lines) if lines else "") + media_line   # полная анкета
+    sent = await _recruit_post_card(kind, user, text, photos, vids, head)
     await map_message(sent.message_id, user.id, 0)
     await app_pending_set(user.id, kind)
     await state.clear()
@@ -7477,7 +7517,6 @@ _CMD_REGISTRY = [
     ]),
     ("🛠 Чат админов/поддержки (только в рабочей группе)", False, [
         ("/mystats", "моя статистика поддержки (агент/гл. админ)"),
-        ("/antiraid", "антирейд: порог, щит, проверка новичков, тест оповещения, права бота (гл. админ, ЛС или чат стаффа)"),
         ("/givetik №", "передать тикет другому хелперу"),
         ("/note текст", "заметка игроку (Reply на тикет/сообщение)"),
         ("/ban [ID|@ник] [причина]", "бан игрока (или Reply на тикет)"),
@@ -8950,15 +8989,6 @@ async def main():
     except Exception as e:
         logging.error(f"Ручные наказания не подключены: {e}")
         _su("Бан и мут командами", False, e)
-    try:
-        import antiraid
-        antiraid.setup(dp, bot, get_db, is_main_admin, ADMIN_CHAT_ID, OWNER_ID, build_admin_hidden_pings)
-        await antiraid.init_tables()
-        logging.info("Антирейд подключён.")
-        _su("Антирейд", True)
-    except Exception as e:
-        logging.error(f"Антирейд не подключён: {e}")
-        _su("Антирейд", False, e)
     await web_server()
     await setup_bot_commands(bot)
     await load_emoji_pack_setting()
@@ -8979,11 +9009,6 @@ async def main():
             _su("Юзербот", False, e)
             
     spawn(_supervised(reminder_worker))
-    try:
-        import antiraid
-        spawn(_supervised(antiraid.worker))
-    except Exception as e:
-        logging.error(f"Воркер антирейда не запущен: {e}")
     spawn(_supervised(userbot_watchdog_worker))
     spawn(_supervised(promo_hold_worker))
     spawn(_supervised(health_watchdog_worker))
