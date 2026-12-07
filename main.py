@@ -1672,6 +1672,7 @@ def _init_db_sync():
                     full_name TEXT,
                     created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
                 );
+                ALTER TABLE app_history ADD COLUMN IF NOT EXISTS decided BOOLEAN DEFAULT FALSE;
                 CREATE INDEX IF NOT EXISTS app_history_user_idx ON app_history (user_id, kind);
                 CREATE TABLE IF NOT EXISTS team_links (
                     link TEXT PRIMARY KEY,
@@ -6282,12 +6283,16 @@ async def _mark_application_decision(call: CallbackQuery, accepted: bool, kind: 
         line = f"\n\n🔴 <b>Статус:</b> Отклонено ❌\n👤 <b>Отклонил:</b> {who}{uname} · {when} МСК"
     if call.message.photo or call.message.video:
         await call.message.edit_caption(caption=html_cut(cur_html + line, 1024), parse_mode="HTML",
-                                        reply_markup=recruit_ask_kb(kind, target_uid) if kind and target_uid else None)
+                                        reply_markup=None)
     else:
         await call.message.edit_text(cur_html + line, parse_mode="HTML",
-                                     reply_markup=recruit_ask_kb(kind, target_uid) if kind and target_uid else None)
+                                     reply_markup=None)
     if kind and target_uid:
         await app_pending_clear(target_uid, kind)
+        try:
+            await _db_exec("UPDATE app_history SET decided = TRUE WHERE msg_id = %s", (call.message.message_id,))
+        except Exception as e:
+            logging.error(f"Не удалось отметить решение по анкете: {e}")
     await call.answer("Заявка принята!" if accepted else "Заявка отклонена!")
     return True
 
@@ -6362,8 +6367,19 @@ async def recruit_ask_button(call: CallbackQuery):
         reply_to_message_id=call.message.message_id, parse_mode="HTML")
     await app_msg_add(prompt.message_id, call.message.message_id, int(uid_s), kind)
 
+async def app_decided(card_id: int) -> bool:
+    """По этой карточке уже принято решение (принята или отклонена)."""
+    try:
+        row = await _db_one("SELECT decided FROM app_history WHERE msg_id = %s", (card_id,))
+        return bool(row and row[0])
+    except Exception:
+        return False
+
 async def relay_app_question(message: Message, card_id: int, user_id: int, kind: str) -> bool:
     """Вопрос стаффа по анкете человеку в ЛС, под ним кнопка «Ответить»."""
+    if await app_decided(card_id):
+        await message.answer(f"{ICON_WARN} По этой анкете уже принято решение, вопрос человеку не отправлен.", parse_mode="HTML")
+        return False
     text = (message.text or message.caption or "").strip()
     form = RECRUIT_FORMS.get(kind) or {}
     head = f"💬 <b>Вопрос по вашей анкете{(' (' + html.escape(form.get('title', '')) + ')') if form.get('title') else ''}:</b>"
