@@ -1416,6 +1416,17 @@ class MaintenanceMiddleware(BaseMiddleware):
 
 _UNAME_CACHE: Dict[int, str] = {}
 
+def telethon_primary_username(u) -> str:
+    """Основной @username аккаунта Telethon. Если у человека обычный и коллекционный юзернейм,
+    поле username бывает пустым, а имена лежат в списке usernames."""
+    if getattr(u, "username", None):
+        return u.username
+    names = [x for x in (getattr(u, "usernames", None) or []) if getattr(x, "active", True) and getattr(x, "username", None)]
+    if not names:
+        return ""
+    names.sort(key=lambda x: 0 if getattr(x, "editable", False) else 1)
+    return names[0].username
+
 class UsernameTrackerMiddleware(BaseMiddleware):
     """Запоминает @юзернеймы тех, кто пользуется ботом, чтобы админ мог вводить людей по @нику."""
     async def __call__(self, handler, event, data):
@@ -9301,8 +9312,9 @@ async def main():
                 _su("Юзербот", False, "сессия недействительна, нужна новая USER_SESSION_STRING")
             else:
                 me = await userbot.get_me()
-                logging.info(f"Premium-юзербот успешно запущен под аккаунтом: {me.first_name} (@{me.username})")
-                _su("Юзербот", True, (f"@{me.username}" if me.username else f"{me.first_name or 'без имени'}, без @username") + f" (ID {me.id})")
+                _un = telethon_primary_username(me)
+                logging.info(f"Premium-юзербот успешно запущен под аккаунтом: {me.first_name} (@{_un})")
+                _su("Юзербот", True, (f"@{_un}" if _un else f"{me.first_name or 'без имени'}, без @username") + f" (ID {me.id})")
         except Exception as e:
             logging.error(f"Не удалось запустить юзербота: {e}")
             _su("Юзербот", False, e)
