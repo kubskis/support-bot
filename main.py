@@ -2886,8 +2886,10 @@ async def recruit_kb():
 
 async def system_kb():
     maint_icon, maint_word = ("🔴", "ВКЛЮЧЁН") if MAINTENANCE_ON else ("🟢", "Выкл")
+    auto_on = (await get_setting("team_autoapprove", "false")) == "true"
     return InlineKeyboardMarkup(inline_keyboard=[
         [IB(text=f"{maint_icon} Тех. перерыв: {maint_word}", callback_data="toggle_maintenance")],
+        [IB(text=f"{'🟢' if auto_on else '🔴'} Автоприём по ссылке набора: {'вкл' if auto_on else 'выкл'}", callback_data="toggle_team_autoapprove")],
         [IB(text="👋 Приветствие бота", callback_data="adm_welcome")],
         [IB(text="🔙 Назад", callback_data="back_to_adm")]
     ])
@@ -6304,7 +6306,12 @@ async def team_join_request(req: ChatJoinRequest):
     owner, kind = int(row[0]), row[1]
     who = req.from_user
     mention = f"{get_user_mention(who)}{(' (@' + html.escape(who.username) + ')') if who.username else ''} | ID: <code>{who.id}</code>"
-    if who.id == owner:
+    auto = (await get_setting("team_autoapprove", "false")) == "true"
+    if not auto:
+        note = (f"📨 Заявка в команду по ссылке для <code>{owner}</code> ({html.escape(RECRUIT_FORMS.get(kind, {}).get('title', kind or ''))}) от {mention}. "
+                + ("Это тот, кому ссылку выдали." if who.id == owner else "❗ Это НЕ тот, кому ссылку выдали.")
+                + " Автоприём выключен, решайте сами в группе.")
+    elif who.id == owner:
         try:
             await bot.approve_chat_join_request(req.chat.id, who.id)
             try:
@@ -6416,12 +6423,24 @@ async def recruit_decision(call: CallbackQuery):
     try:
         if accepted:
             await bot.send_message(user_id, f"🎉 <b>Вы приняты в команду {role_in}!</b>\n\nПоздравляем!"
-                                   + (f"\n\nВаша ссылка для входа (только для вас, подаётся заявка, одобрим сразу): {html.escape(link)}" if link
+                                   + (f"\n\nВаша ссылка для входа (только для вас, по ней подаётся заявка, её рассмотрит администрация): {html.escape(link)}" if link
                                       else " Администрация свяжется с вами в ближайшее время и пришлёт ссылку для входа.")
-                                   + "\nНе передавайте ссылку другим: чужие заявки по ней отклоняются.",
+                                   + "\nНе передавайте ссылку другим: администрация видит, кто подал заявку.",
                                    parse_mode="HTML", link_preview_options=LinkPreviewOptions(is_disabled=True))
         else:
             await bot.send_message(user_id, f"Вам отказано по анкете на {role_on}.\n\nНе расстраивайтесь: вы можете подать анкету снова, когда набор откроется.", parse_mode="HTML")
+    except Exception:
+        pass
+
+@router.callback_query(F.data == "toggle_team_autoapprove")
+async def toggle_team_autoapprove(call: CallbackQuery):
+    if not await is_main_admin(call.from_user.id): return
+    on = (await get_setting("team_autoapprove", "false")) == "true"
+    await set_setting("team_autoapprove", "false" if on else "true")
+    await alog(call.from_user.id, "team_autoapprove", "", "выкл" if on else "вкл")
+    await call.answer(f"Автоприём по ссылке: {'выключен' if on else 'включён'}")
+    try:
+        await call.message.edit_reply_markup(reply_markup=await system_kb())
     except Exception:
         pass
 
