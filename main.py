@@ -5973,6 +5973,9 @@ async def _recruit_start(kind: str, message: Message, state: FSMContext, user=No
         has = await recruit_sub_has(uid, kind)
         await message.answer(_recruit_closed_text(kind, has), reply_markup=await _recruit_closed_kb(uid, kind), parse_mode="HTML")
         return
+    if await app_pending_exists(uid, kind):
+        await message.answer(_APP_PENDING_TEXT, parse_mode="HTML")
+        return
     form = RECRUIT_FORMS[kind]
     if not form["steps"] or form.get("hidden"):
         await message.answer(f"{ICON_WARN} Анкета для набора «{html.escape(form['title'])}» пока не готова. Загляните позже.", parse_mode="HTML")
@@ -6251,6 +6254,10 @@ async def _recruit_submit_locked(message: Message, state: FSMContext, user):
             reply_markup=await main_keyboard(user.id), parse_mode="HTML")
         await state.clear()
         return
+    if await app_pending_exists(user.id, kind):
+        await state.clear()
+        await message.answer(_APP_PENDING_TEXT, reply_markup=await main_keyboard(user.id), parse_mode="HTML")
+        return
     photos, vids = list(data.get("rphotos", [])), list(data.get("rvideos", []))
     _ans_cut = 200 if len(form["steps"]) > 9 else 150
     lines = []
@@ -6272,14 +6279,13 @@ async def _recruit_submit_locked(message: Message, state: FSMContext, user):
         f"📝 <b>Новая заявка: {html.escape(form['title'])}</b>\n\n"
         f"👤 От: {get_user_mention(user)}\n🆔 ID: <code>{user.id}</code>\n👤 Username: @{html.escape(user.username)}"
     )
-    prev = await app_history_rows(user.id, kind)
+    cur_round = await recruit_round(kind)
+    prev = [r for r in await app_history_rows(user.id, kind) if int(r[1] or 0) == cur_round]   # только этот набор: после нового открытия счёт с нуля
     if prev:
         last = prev[-1]
         old_name, old_un = (last[3] or ""), (last[2] or "")
         changed = (old_name != (user.full_name or "")) or (old_un != (user.username or ""))
-        cur_round = await recruit_round(kind)
-        same = any(int(r[1] or 0) == cur_round for r in prev)
-        top += (f'\n\n⚠️ <b>ОСТОРОЖНО: {"уже подавал(а) анкету в этом наборе" if same else "подавал(а) анкету раньше"}</b> (раз: {len(prev)}). '
+        top += (f'\n\n⚠️ <b>ОСТОРОЖНО: уже подавал(а) анкету в этом наборе</b> (раз: {len(prev)}). '
                 f'<a href="{staff_msg_link(last[0])}">Прошлая анкета</a> от {last[4].astimezone(MSK_TZ).strftime("%d.%m %H:%M")}'
                 f'\nТогда: {html.escape(old_name)} {("@" + html.escape(old_un)) if old_un else "(без @username)"}'
                 + ("\n❗ <b>Профиль изменился</b>" if changed else ""))
