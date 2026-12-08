@@ -6639,7 +6639,13 @@ async def team_join_request(req: ChatJoinRequest):
                 + " Автоприём выключен, решайте сами в группе.")
     elif who.id == owner:
         try:
-            await bot.approve_chat_join_request(req.chat.id, who.id)
+            try:
+                await bot.approve_chat_join_request(req.chat.id, who.id)
+            except TelegramBadRequest as e1:
+                if "HIDE_REQUESTER_MISSING" not in str(e1):
+                    raise
+                await asyncio.sleep(3)   # заявка могла ещё не дойти до серверов: повторяем один раз
+                await bot.approve_chat_join_request(req.chat.id, who.id)
             try:
                 await bot.revoke_chat_invite_link(req.chat.id, inv.invite_link)
             except Exception:
