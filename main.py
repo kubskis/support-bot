@@ -24,7 +24,8 @@ import psycopg2.pool
 from aiohttp import web
 from aiogram.dispatcher.event.bases import SkipHandler
 from aiogram import Bot, Dispatcher, F, Router, BaseMiddleware
-from aiogram.exceptions import TelegramForbiddenError, TelegramRetryAfter, TelegramBadRequest
+from aiogram.exceptions import TelegramForbiddenError, TelegramRetryAfter, TelegramBadRequest, TelegramNetworkError
+from aiogram.client.session.aiohttp import AiohttpSession
 from aiogram.filters import Command, CommandStart, CommandObject, StateFilter
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
@@ -81,7 +82,19 @@ if not DATABASE_URL and not DB_HOST:
     raise ValueError("ОШИБКА: Не указаны параметры подключения к базе данных!")
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s")
-bot = Bot(token=BOT_TOKEN)
+class RetrySession(AiohttpSession):
+    """Сбой соединения с api.telegram.org (Connection reset, Cannot connect) обычно разовый: повторяем запрос до 3 раз.
+    Повторяем только когда соединение не удалось установить, поэтому сообщение не может прийти дважды."""
+    async def make_request(self, bot, method, *args, **kwargs):
+        for attempt in range(3):
+            try:
+                return await super().make_request(bot, method, *args, **kwargs)
+            except TelegramNetworkError as e:
+                if "Cannot connect" not in str(e) or attempt == 2:
+                    raise
+                await asyncio.sleep(1 + attempt)
+
+bot = Bot(token=BOT_TOKEN, session=RetrySession())
 dp = Dispatcher(storage=MemoryStorage())
 router = Router()
 
@@ -8710,6 +8723,8 @@ async def global_error_handler(event):
     logging.error(f"Необработанная ошибка: {exc!r}", exc_info=exc)
     if isinstance(exc, TelegramBadRequest) and ("not modified" in text or "query is too old" in text or "query id is invalid" in text):
         return True
+    if isinstance(exc, TelegramNetworkError):
+        return True   # разовый сбой сети до Telegram: уже записан в лог, пугать людей и стафф ни к чему
     _err_register(exc)
     try:
         if upd.message and upd.message.chat.type == "private":
