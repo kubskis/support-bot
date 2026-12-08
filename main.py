@@ -30,6 +30,7 @@ from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.fsm.storage.memory import MemoryStorage
 from aiogram.types import (
+    ChatPermissions,
     LabeledPrice, PreCheckoutQuery,
     Message, CallbackQuery, ReplyKeyboardMarkup, KeyboardButton,
     InlineKeyboardMarkup, InlineKeyboardButton, TelegramObject,
@@ -2902,6 +2903,7 @@ async def system_kb():
     return InlineKeyboardMarkup(inline_keyboard=[
         [IB(text=f"{maint_icon} Тех. перерыв: {maint_word}", callback_data="toggle_maintenance")],
         [IB(text=f"{'🟢' if auto_on else '🔴'} Автоприём по ссылке набора: {'вкл' if auto_on else 'выкл'}", callback_data="toggle_team_autoapprove")],
+        [IB(text="🌙 Ночной чат", callback_data="adm_night")],
         [IB(text="👋 Приветствие бота", callback_data="adm_welcome")],
         [IB(text="🔙 Назад", callback_data="back_to_adm")]
     ])
@@ -3273,6 +3275,153 @@ async def get_welcome_html() -> str:
         return ((await get_setting("welcome_text", "")) or "").strip()
     except Exception:
         return ""
+
+# ----------------------------------------------------------------------
+# НОЧНОЙ ЧАТ: чат комментариев закрывается на ночь и открывается утром сам
+# ----------------------------------------------------------------------
+class NightStates(StatesGroup):
+    close_time = State()
+    open_time = State()
+
+def night_chat_id() -> int:
+    try:
+        return int((os.getenv("CHANNEL_CHAT_ID") or "").strip())
+    except Exception:
+        return 0
+
+def parse_hhmm(txt: str):
+    m = re.fullmatch(r"\s*(\d{1,2})[:.\-\s]?(\d{2})\s*", txt or "")
+    if not m:
+        return None
+    h, mi = int(m.group(1)), int(m.group(2))
+    if h > 23 or mi > 59:
+        return None
+    return f"{h:02d}:{mi:02d}"
+
+def night_should_be_closed(now_hhmm: str, close: str, open_: str) -> bool:
+    if close == open_:
+        return False
+    if close < open_:
+        return close <= now_hhmm < open_
+    return now_hhmm >= close or now_hhmm < open_    # окно через полночь, например 22:00-08:00
+
+async def night_apply(closed: bool) -> str:
+    """Закрывает или открывает чат. Возвращает пустую строку или текст ошибки."""
+    cid = night_chat_id()
+    if not cid:
+        return "не задана переменная CHANNEL_CHAT_ID"
+    try:
+        if closed:
+            chat = await bot.get_chat(cid)
+            perms = chat.permissions
+            if perms is not None and perms.can_send_messages is not False:
+                await set_setting("night_saved_perms", json.dumps(perms.model_dump(exclude_none=True)))
+            await bot.set_chat_permissions(cid, ChatPermissions(can_send_messages=False))
+            close, open_ = await get_setting("night_close", "00:00"), await get_setting("night_open", "08:00")
+            await bot.send_message(cid, f"🌙 <b>Ночной режим.</b> Чат закрыт до {open_} по МСК. Доброй ночи!", parse_mode="HTML")
+        else:
+            try:
+                saved = json.loads(await get_setting("night_saved_perms", "") or "{}")
+            except Exception:
+                saved = {}
+            if not saved:
+                saved = dict(can_send_messages=True, can_send_audios=True, can_send_documents=True, can_send_photos=True, can_send_videos=True,
+                             can_send_video_notes=True, can_send_voice_notes=True, can_send_polls=True, can_send_other_messages=True,
+                             can_add_web_page_previews=True, can_invite_users=True)
+            saved["can_send_messages"] = True
+            await bot.set_chat_permissions(cid, ChatPermissions(**saved))
+            await bot.send_message(cid, "☀️ <b>Чат открыт.</b> Доброе утро!", parse_mode="HTML")
+    except Exception as e:
+        return str(e)[:150]
+    return ""
+
+async def night_tick():
+    on = (await get_setting("night_on", "false")) == "true"
+    state = await get_setting("night_state", "open")
+    if on:
+        close, open_ = await get_setting("night_close", "00:00"), await get_setting("night_open", "08:00")
+        want_closed = night_should_be_closed(datetime.now(MSK_TZ).strftime("%H:%M"), close, open_)
+    else:
+        want_closed = False   # ночной режим выключили: если чат был закрыт нами, открываем
+    if want_closed == (state == "closed"):
+        return
+    err = await night_apply(want_closed)
+    if err:
+        key = f"night_err_{want_closed}"
+        if time.time() - _WORKER_ALERT.get(key, 0) > 3600:
+            _WORKER_ALERT[key] = time.time()
+            await _notify_ops(f"⚠️ Ночной чат: не удалось {'закрыть' if want_closed else 'открыть'} чат: {html.escape(err)}. "
+                              "Бот должен быть админом чата с правом ограничивать участников.")
+        return
+    await set_setting("night_state", "closed" if want_closed else "open")
+
+async def night_worker():
+    while True:
+        try:
+            await night_tick()
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            logging.error(f"Ночной чат: {e!r}")
+        await asyncio.sleep(30)
+
+async def night_kb():
+    on = (await get_setting("night_on", "false")) == "true"
+    c, o = await get_setting("night_close", "00:00"), await get_setting("night_open", "08:00")
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [IB(text=f"{'🟢' if on else '🔴'} Ночной чат: {'вкл' if on else 'выкл'}", callback_data="night_toggle")],
+        [IB(text=f"🌙 Закрывать в {c}", callback_data="night_set_close")],
+        [IB(text=f"☀️ Открывать в {o}", callback_data="night_set_open")],
+        [IB(text="🔙 Назад", callback_data="adm_system")],
+    ])
+
+def night_text() -> str:
+    warn = "" if night_chat_id() else "\n\n⚠️ Не задана переменная <code>CHANNEL_CHAT_ID</code> (ID чата, например -100...). Без неё режим не работает."
+    return ("🌙 <b>Ночной чат</b>\n\nВ заданное время бот закрывает чат (участники не могут писать), пишет об этом в чат и утром открывает. "
+            "Время по МСК. Бот должен быть админом чата с правом ограничивать участников." + warn)
+
+@router.callback_query(F.data == "adm_night")
+async def adm_night(call: CallbackQuery, state: FSMContext):
+    if not await is_main_admin(call.from_user.id): return
+    await state.clear()
+    await call.message.edit_text(night_text(), reply_markup=await night_kb(), parse_mode="HTML")
+    await call.answer()
+
+@router.callback_query(F.data == "night_toggle")
+async def night_toggle(call: CallbackQuery):
+    if not await is_main_admin(call.from_user.id): return
+    on = (await get_setting("night_on", "false")) == "true"
+    await set_setting("night_on", "false" if on else "true")
+    await alog(call.from_user.id, "night_chat", "", "выкл" if on else "вкл")
+    spawn(night_tick())
+    await call.answer(f"Ночной чат {'выключен' if on else 'включён'}")
+    await call.message.edit_reply_markup(reply_markup=await night_kb())
+
+@router.callback_query(F.data.in_({"night_set_close", "night_set_open"}))
+async def night_set_ask(call: CallbackQuery, state: FSMContext):
+    if not await is_main_admin(call.from_user.id): return
+    closing = call.data == "night_set_close"
+    await state.set_state(NightStates.close_time if closing else NightStates.open_time)
+    kb = InlineKeyboardMarkup(inline_keyboard=[[IB(style="danger", text="Отмена", callback_data="adm_night")]])
+    await call.message.edit_text(f"Напишите время, когда чат нужно <b>{'закрывать' if closing else 'открывать'}</b>, по МСК. Например: <code>{'00:00' if closing else '08:00'}</code>",
+                                 reply_markup=kb, parse_mode="HTML")
+    await call.answer()
+
+@router.message(NightStates.close_time, F.chat.type == "private")
+@router.message(NightStates.open_time, F.chat.type == "private")
+async def night_set_time(message: Message, state: FSMContext):
+    if not await is_main_admin(message.from_user.id):
+        return
+    val = parse_hhmm(message.text or "")
+    if not val:
+        await message.answer("❌ Не понял время. Напишите в формате ЧЧ:ММ, например 23:30.")
+        return
+    closing = (await state.get_state()) == NightStates.close_time.state
+    await set_setting("night_close" if closing else "night_open", val)
+    await alog(message.from_user.id, "night_chat_time", "close" if closing else "open", val)
+    await state.clear()
+    spawn(night_tick())
+    await message.answer(night_text(), reply_markup=await night_kb(), parse_mode="HTML")
 
 class WelcomeAdminStates(StatesGroup):
     waiting_text = State()
@@ -6336,6 +6485,23 @@ async def _mark_application_decision(call: CallbackQuery, accepted: bool, kind: 
     await call.answer("Заявка принята!" if accepted else "Заявка отклонена!")
     return True
 
+_TEAM_LINK_LOCK = asyncio.Lock()
+
+async def _send_retry(chat_id: int, text: str, **kw):
+    """Отправка с повтором при лимитах Telegram. Бросает исключение, если не вышло."""
+    for attempt in range(4):
+        try:
+            return await bot.send_message(chat_id, text, **kw)
+        except TelegramRetryAfter as e:
+            await asyncio.sleep(min(int(e.retry_after) + 1, 60))
+        except (TelegramForbiddenError, TelegramBadRequest):
+            raise
+        except Exception:
+            if attempt >= 2:
+                raise
+            await asyncio.sleep(2)
+    raise RuntimeError("Telegram не принял сообщение после повторов")
+
 async def _make_team_link(kind: str, uid: int):
     """Ссылка в командную группу для принятого: вход по заявке. Группа задаётся переменной TEAM_CHAT_ID
     (или TEAM_CHAT_ID_<ВИД>, например TEAM_CHAT_ID_ACTOR). Возвращает (ссылка, причина ошибки)."""
@@ -6344,12 +6510,29 @@ async def _make_team_link(kind: str, uid: int):
         cid = int(raw.strip())
     except Exception:
         return None, "не задана переменная TEAM_CHAT_ID"
+    # Под замком и с повтором: при пачке принятых подряд Telegram отвечает «слишком часто», и ссылка раньше молча не создавалась
+    async with _TEAM_LINK_LOCK:
+        inv, last_err = None, ""
+        for attempt in range(5):
+            try:
+                inv = await bot.create_chat_invite_link(cid, name=f"{kind} {uid}"[:32], creates_join_request=True)
+                break
+            except TelegramRetryAfter as e:
+                last_err = f"Telegram просит подождать {e.retry_after} с"
+                await asyncio.sleep(min(int(e.retry_after) + 1, 60))
+            except Exception as e:
+                last_err = str(e)[:100]
+                if attempt >= 1:
+                    break
+                await asyncio.sleep(2)
+        if not inv:
+            return None, f"не удалось создать ссылку ({last_err})"
+        await asyncio.sleep(1)   # небольшая пауза между ссылками, чтобы не упереться в лимит
     try:
-        inv = await bot.create_chat_invite_link(cid, name=f"{kind} {uid}"[:32], creates_join_request=True)
+        await _db_exec("INSERT INTO team_links (link, user_id, kind, chat_id) VALUES (%s, %s, %s, %s) ON CONFLICT (link) DO NOTHING",
+                       (inv.invite_link, uid, kind, cid))
     except Exception as e:
-        return None, f"не удалось создать ссылку ({str(e)[:100]})"
-    await _db_exec("INSERT INTO team_links (link, user_id, kind, chat_id) VALUES (%s, %s, %s, %s) ON CONFLICT (link) DO NOTHING",
-                   (inv.invite_link, uid, kind, cid))
+        logging.error(f"Не удалось записать ссылку в базу: {e}")
     return inv.invite_link, ""
 
 @router.chat_join_request()
@@ -6479,25 +6662,30 @@ async def recruit_decision(call: CallbackQuery):
     link, link_err = (None, "")
     if accepted:
         link, link_err = await _make_team_link(kind, user_id)
-        try:
-            await bot.send_message(call.message.chat.id,
-                                   (f"🔗 Ссылка для входа выдана человеку (одноразовая, по заявке): {html.escape(link)}" if link
-                                    else f"⚠️ Ссылку для входа не создал: {html.escape(link_err)}. Добавьте человека вручную."),
-                                   reply_to_message_id=call.message.message_id, parse_mode="HTML",
-                                   link_preview_options=LinkPreviewOptions(is_disabled=True))
-        except Exception:
-            pass
+    if accepted:
+        text_u = (f"🎉 <b>Вы приняты в команду {role_in}!</b>\n\nПоздравляем!"
+                  + (f"\n\nВаша ссылка для входа (только для вас, по ней подаётся заявка, её рассмотрит администрация): {html.escape(link)}" if link
+                     else " Администрация свяжется с вами в ближайшее время и пришлёт ссылку для входа.")
+                  + "\nНе передавайте ссылку другим: администрация видит, кто подал заявку.")
+    else:
+        text_u = f"Вам отказано по анкете на {role_on}.\n\nНе расстраивайтесь: вы можете подать анкету снова, когда набор откроется."
+    delivered, deliver_err = True, ""
     try:
-        if accepted:
-            await bot.send_message(user_id, f"🎉 <b>Вы приняты в команду {role_in}!</b>\n\nПоздравляем!"
-                                   + (f"\n\nВаша ссылка для входа (только для вас, по ней подаётся заявка, её рассмотрит администрация): {html.escape(link)}" if link
-                                      else " Администрация свяжется с вами в ближайшее время и пришлёт ссылку для входа.")
-                                   + "\nНе передавайте ссылку другим: администрация видит, кто подал заявку.",
-                                   parse_mode="HTML", link_preview_options=LinkPreviewOptions(is_disabled=True))
-        else:
-            await bot.send_message(user_id, f"Вам отказано по анкете на {role_on}.\n\nНе расстраивайтесь: вы можете подать анкету снова, когда набор откроется.", parse_mode="HTML")
-    except Exception:
-        pass
+        await _send_retry(user_id, text_u, parse_mode="HTML", link_preview_options=LinkPreviewOptions(is_disabled=True))
+    except Exception as e:
+        delivered, deliver_err = False, str(e)[:120]
+        logging.error(f"Решение по анкете не доставлено {user_id}: {e}")
+    # Стафф всегда получает итог: что создано и дошло ли до человека
+    if accepted:
+        parts = [f"🔗 Ссылка: {html.escape(link)}" if link else f"⚠️ Ссылку не создал: {html.escape(link_err)}. Добавьте человека вручную."]
+    else:
+        parts = ["Отказ"]
+    parts.append("✅ Человеку отправлено." if delivered else f"❌ Человеку НЕ доставлено ({html.escape(deliver_err)}). Напишите ему сами.")
+    try:
+        await _send_retry(call.message.chat.id, "\n".join(parts), reply_to_message_id=call.message.message_id, parse_mode="HTML",
+                          link_preview_options=LinkPreviewOptions(is_disabled=True))
+    except Exception as e:
+        logging.error(f"Итог по анкете не отправлен стаффу: {e}")
 
 @router.callback_query(F.data == "toggle_team_autoapprove")
 async def toggle_team_autoapprove(call: CallbackQuery):
@@ -9380,6 +9568,7 @@ async def main():
     spawn(_supervised(promo_hold_worker))
     spawn(_supervised(health_watchdog_worker))
     spawn(_supervised(channel_stats_worker))
+    spawn(_supervised(night_worker))
     spawn(_supervised(userbot_keepalive_worker))
     for _try in range(1, 7):   # Telegram может на минуту отдать Bad Gateway: ждём и повторяем
         try:
