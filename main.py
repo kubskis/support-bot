@@ -1688,6 +1688,7 @@ def _init_db_sync():
                     user_id BIGINT NOT NULL,
                     kind TEXT
                 );
+                ALTER TABLE app_msgs ADD COLUMN IF NOT EXISTS role TEXT;
                 CREATE TABLE IF NOT EXISTS recruit_subs (
                     user_id BIGINT NOT NULL,
                     kind TEXT NOT NULL,
@@ -6062,12 +6063,12 @@ def recruit_ask_kb(kind: str, user_id: int):
     """После решения по анкете остаётся только кнопка вопроса."""
     return InlineKeyboardMarkup(inline_keyboard=[[IB(text="❓ Задать вопрос", callback_data=f"recq_{kind}_{user_id}")]])
 
-async def app_msg_add(msg_id: int, card_id: int, user_id: int, kind: str = ""):
-    await _db_exec("INSERT INTO app_msgs (msg_id, card_id, user_id, kind) VALUES (%s, %s, %s, %s) "
-                   "ON CONFLICT (msg_id) DO NOTHING", (msg_id, card_id, user_id, kind))
+async def app_msg_add(msg_id: int, card_id: int, user_id: int, kind: str = "", role: str = ""):
+    await _db_exec("INSERT INTO app_msgs (msg_id, card_id, user_id, kind, role) VALUES (%s, %s, %s, %s, %s) "
+                   "ON CONFLICT (msg_id) DO NOTHING", (msg_id, card_id, user_id, kind, role or None))
 
 async def app_msg_get(msg_id: int):
-    return await _db_one("SELECT card_id, user_id, kind FROM app_msgs WHERE msg_id = %s", (msg_id,))
+    return await _db_one("SELECT card_id, user_id, kind, role FROM app_msgs WHERE msg_id = %s", (msg_id,))
 
 def _recruit_step_prompt(form: dict, step: dict) -> str:
     """Текст шага. Пока тексты не написаны, показывается короткая подсказка по типу шага."""
@@ -6448,7 +6449,7 @@ async def _recruit_submit_locked(message: Message, state: FSMContext, user):
         await app_pending_clear(user.id, kind)
         raise
     await map_message(sent.message_id, user.id, 0)
-    await app_msg_add(sent.message_id, sent.message_id, user.id, kind)
+    await app_msg_add(sent.message_id, sent.message_id, user.id, kind, "card")
     try:
         await _db_exec("INSERT INTO app_history (user_id, kind, msg_id, round, username, full_name) VALUES (%s, %s, %s, %s, %s, %s)",
                        (user.id, kind, sent.message_id, await recruit_round(kind), user.username or "", user.full_name or ""))
@@ -6588,7 +6589,7 @@ async def recruit_ask_button(call: CallbackQuery):
         f"❓ {call.from_user.mention_html()}, ответьте Reply на это сообщение вопросом, и я отправлю его человеку от имени поддержки. "
         "Он сможет ответить кнопкой, ответ придёт сюда.",
         reply_to_message_id=call.message.message_id, parse_mode="HTML")
-    await app_msg_add(prompt.message_id, call.message.message_id, int(uid_s), kind)
+    await app_msg_add(prompt.message_id, call.message.message_id, int(uid_s), kind, "prompt")
 
 async def app_decided(card_id: int) -> bool:
     """По этой карточке уже принято решение (принята или отклонена)."""
@@ -6612,7 +6613,6 @@ async def relay_app_question(message: Message, card_id: int, user_id: int, kind:
     except Exception as e:
         await message.answer(f"❌ Не удалось отправить (возможно, человек заблокировал бота): {e}")
         return False
-    await app_msg_add(message.message_id, card_id, user_id, kind)
     try:
         await message.react([{"type": "emoji", "emoji": "👍"}])
     except Exception:
@@ -6638,7 +6638,7 @@ async def recruit_chat_message(message: Message, state: FSMContext):
     try:
         ids = await relay_message(message, ADMIN_CHAT_ID, head_txt, (message.text or message.caption or "").strip())
         for mid in ids or []:
-            await app_msg_add(mid, card_id, user.id, kind)
+            await app_msg_add(mid, card_id, user.id, kind, "answer")
             await map_message(mid, user.id, 0)
     except Exception as e:
         logging.error(f"Ответ по анкете не доставлен: {e}")
@@ -7630,8 +7630,15 @@ async def handle_admin_group_messages(message: Message):
     # 1б) Вопрос по анкете набора (ответ Reply на анкету, на подсказку «Задать вопрос» или на ответ человека)
     app_row = await app_msg_get(replied_msg_id)
     if app_row:
-        if await can_decide_application(message.from_user.id):
-            await relay_app_question(message, int(app_row[0]), int(app_row[1]), app_row[2] or "")
+        # Человеку уходит только Reply на подсказку «Задать вопрос» или на его ответ. Reply на саму анкету это обычное обсуждение стаффа.
+        is_card = app_row[3] == "card" or int(app_row[0]) == replied_msg_id
+        if not is_card and app_row[3] in ("prompt", "answer", None) and await can_decide_application(message.from_user.id):
+            sent_ok = await relay_app_question(message, int(app_row[0]), int(app_row[1]), app_row[2] or "")
+            if sent_ok and app_row[3] == "prompt":
+                try:
+                    await _db_exec("DELETE FROM app_msgs WHERE msg_id = %s", (replied_msg_id,))   # подсказка одноразовая
+                except Exception:
+                    pass
         return
 
     # 2) Пересылка ответа клиенту в ЛС
