@@ -2049,6 +2049,8 @@ async def setup_bot_commands(bot: Bot):
             BotCommand(command="ban", description="🔨 Заблокировать игрока"),
             BotCommand(command="unban", description="🔓 Разблокировать игрока"),
             BotCommand(command="news", description="📢 Рассылка новости всем (Гл. Админ)"),
+            BotCommand(command="team", description="👥 Принятые по наборам и кто в группе"),
+            BotCommand(command="pending", description="⏳ Анкеты без решения"),
         ]
         # в обычных группах подсказок команд быть не должно: только в чате поддержки
         try:
@@ -6486,6 +6488,92 @@ async def _mark_application_decision(call: CallbackQuery, accepted: bool, kind: 
     await call.answer("Заявка принята!" if accepted else "Заявка отклонена!")
     return True
 
+def team_chat_id(kind: str) -> int:
+    raw = os.getenv(f"TEAM_CHAT_ID_{kind.upper()}") or os.getenv("TEAM_CHAT_ID") or ""
+    try:
+        return int(raw.strip())
+    except Exception:
+        return 0
+
+async def _send_chunks(chat_id: int, lines: list, reply_to: int = None):
+    """Длинный список режем на сообщения по 3800 символов."""
+    buf = ""
+    for ln in lines:
+        if len(buf) + len(ln) + 1 > 3800:
+            await bot.send_message(chat_id, buf, parse_mode="HTML", reply_to_message_id=reply_to, link_preview_options=LinkPreviewOptions(is_disabled=True))
+            buf, reply_to = "", None
+        buf += ln + "\n"
+    if buf.strip():
+        await bot.send_message(chat_id, buf, parse_mode="HTML", reply_to_message_id=reply_to, link_preview_options=LinkPreviewOptions(is_disabled=True))
+
+@router.message(Command("pending"), F.chat.id == ADMIN_CHAT_ID)
+async def cmd_pending(message: Message):
+    if not await can_decide_application(message.from_user.id):
+        return
+    rows = await _db_all("SELECT p.user_id, p.kind, p.created_at, "
+                         "(SELECT h.msg_id FROM app_history h WHERE h.user_id = p.user_id AND h.kind = p.kind ORDER BY h.id DESC LIMIT 1), "
+                         "(SELECT h.username FROM app_history h WHERE h.user_id = p.user_id AND h.kind = p.kind ORDER BY h.id DESC LIMIT 1), "
+                         "(SELECT h.full_name FROM app_history h WHERE h.user_id = p.user_id AND h.kind = p.kind ORDER BY h.id DESC LIMIT 1) "
+                         "FROM applications_pending p ORDER BY p.created_at") or []
+    if not rows:
+        await message.reply("✅ Анкет без решения нет.")
+        return
+    lines = [f"⏳ <b>Анкеты без решения: {len(rows)}</b>\n"]
+    for uid, kind, ts, mid, un, name in rows:
+        title = RECRUIT_FORMS.get(kind, {}).get("title", kind)
+        who = html.escape(name or str(uid)) + (f" @{html.escape(un)}" if un else "")
+        when = ts.astimezone(MSK_TZ).strftime("%d.%m %H:%M")
+        link = f' · <a href="{staff_msg_link(mid)}">анкета</a>' if mid else " · ссылки на анкету нет"
+        lines.append(f"• <b>{html.escape(title)}</b>: {who} (<code>{uid}</code>), {when}{link}")
+    await _send_chunks(message.chat.id, lines, message.message_id)
+
+@router.message(Command("team"), F.chat.id == ADMIN_CHAT_ID)
+async def cmd_team(message: Message):
+    """Принятые по наборам (последние 2 набора каждого вида) и отметка, кто сейчас в командной группе."""
+    if not await can_decide_application(message.from_user.id):
+        return
+    out = []
+    for kind in RECRUIT_KINDS:
+        acc = await _db_all("SELECT target, details, ts FROM admin_log WHERE action = %s ORDER BY ts DESC LIMIT 200",
+                            (f"recruit_{kind}_accept",)) or []
+        people = {}
+        for _t, details, ts in acc:
+            m = re.search(r"\d+", details or "")
+            if not m:
+                continue
+            uid = int(m.group(0))
+            if uid in people:
+                continue
+            h = await _db_one("SELECT msg_id, round, username, full_name FROM app_history WHERE user_id = %s AND kind = %s AND created_at <= %s "
+                              "ORDER BY id DESC LIMIT 1", (uid, kind, ts))
+            if not h:
+                h = await _db_one("SELECT msg_id, round, username, full_name FROM app_history WHERE user_id = %s AND kind = %s ORDER BY id DESC LIMIT 1", (uid, kind))
+            people[uid] = (ts, int(h[1] or 0) if h else 0, h[0] if h else None, h[2] if h else "", h[3] if h else "")
+        if not people:
+            continue
+        rounds = sorted({v[1] for v in people.values()}, reverse=True)[:2]
+        cid = team_chat_id(kind)
+        out.append(f"\n<b>{html.escape(RECRUIT_FORMS[kind]['title'])}</b>")
+        for uid, (ts, rnd, mid, un, name) in sorted(people.items(), key=lambda kv: kv[1][0], reverse=True):
+            if rnd not in rounds:
+                continue
+            mark = "❔"
+            if cid:
+                try:
+                    st = (await bot.get_chat_member(cid, uid)).status
+                    mark = "✅ в группе" if st in ("member", "administrator", "creator", "restricted") else "❌ не в группе"
+                except Exception:
+                    mark = "❔ не удалось проверить"
+                await asyncio.sleep(0.05)
+            who = html.escape(name or str(uid)) + (f" @{html.escape(un)}" if un else "")
+            link = f' · <a href="{staff_msg_link(mid)}">анкета</a>' if mid else ""
+            out.append(f"• {who} (<code>{uid}</code>), принят {ts.astimezone(MSK_TZ).strftime('%d.%m.%Y')} · {mark}{link}")
+    if not out:
+        await message.reply("Принятых по наборам в журнале пока нет.")
+        return
+    note = "" if any(team_chat_id(k) for k in RECRUIT_KINDS) else "\n⚠️ Не задана TEAM_CHAT_ID: членство в группе проверить нельзя."
+    await _send_chunks(message.chat.id, ["👥 <b>Принятые по наборам</b> (последние 2 набора каждого вида)" + note] + out, message.message_id)
+
 _TEAM_LINK_LOCK = asyncio.Lock()
 
 async def _send_retry(chat_id: int, text: str, **kw):
@@ -6506,10 +6594,8 @@ async def _send_retry(chat_id: int, text: str, **kw):
 async def _make_team_link(kind: str, uid: int):
     """Ссылка в командную группу для принятого: вход по заявке. Группа задаётся переменной TEAM_CHAT_ID
     (или TEAM_CHAT_ID_<ВИД>, например TEAM_CHAT_ID_ACTOR). Возвращает (ссылка, причина ошибки)."""
-    raw = os.getenv(f"TEAM_CHAT_ID_{kind.upper()}") or os.getenv("TEAM_CHAT_ID") or ""
-    try:
-        cid = int(raw.strip())
-    except Exception:
+    cid = team_chat_id(kind)
+    if not cid:
         return None, "не задана переменная TEAM_CHAT_ID"
     # Под замком и с повтором: при пачке принятых подряд Telegram отвечает «слишком часто», и ссылка раньше молча не создавалась
     async with _TEAM_LINK_LOCK:
