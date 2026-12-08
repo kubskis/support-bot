@@ -6647,7 +6647,24 @@ async def team_join_request(req: ChatJoinRequest):
             await _db_exec("DELETE FROM team_links WHERE link = %s", (inv.invite_link,))
             note = f"✅ По ссылке вошёл тот, кому её выдали: {mention}. Ссылка отозвана."
         except Exception as e:
-            note = f"⚠️ Не удалось одобрить заявку {mention}: {html.escape(str(e)[:100])}. Одобрите вручную."
+            # HIDE_REQUESTER_MISSING: заявки уже нет (одобрена вручную или повторным событием, либо человек её отозвал)
+            member = False
+            try:
+                member = (await bot.get_chat_member(req.chat.id, who.id)).status in ("member", "administrator", "creator", "restricted")
+            except Exception:
+                pass
+            if member:
+                try:
+                    await bot.revoke_chat_invite_link(req.chat.id, inv.invite_link)
+                except Exception:
+                    pass
+                await _db_exec("DELETE FROM team_links WHERE link = %s", (inv.invite_link,))
+                return   # человек уже в группе: повторное событие или одобрили руками, шуметь не нужно
+            if "HIDE_REQUESTER_MISSING" in str(e):
+                note = (f"ℹ️ Заявка {mention} уже не активна: человек отозвал её или её обработали вручную, и в группе его нет. "
+                        "Ссылка осталась рабочей, он может подать заявку снова.")
+            else:
+                note = f"⚠️ Не удалось одобрить заявку {mention}: {html.escape(str(e)[:100])}. Одобрите вручную."
     else:
         try:
             await bot.decline_chat_join_request(req.chat.id, who.id)
