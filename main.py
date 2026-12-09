@@ -1688,6 +1688,7 @@ def _init_db_sync():
                 );
                 ALTER TABLE app_history ADD COLUMN IF NOT EXISTS decided BOOLEAN DEFAULT FALSE;
                 ALTER TABLE app_history ADD COLUMN IF NOT EXISTS result TEXT;
+                ALTER TABLE app_history ADD COLUMN IF NOT EXISTS roblox_id BIGINT;
                 CREATE TABLE IF NOT EXISTS team_joins (
                     id SERIAL PRIMARY KEY,
                     ts TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
@@ -6493,6 +6494,20 @@ async def _recruit_submit_locked(message: Message, state: FSMContext, user):
                 f'<a href="{staff_msg_link(last[0])}">Прошлая анкета</a> от {last[4].astimezone(MSK_TZ).strftime("%d.%m %H:%M")}'
                 f'\nТогда: {html.escape(old_name)} {("@" + html.escape(old_un)) if old_un else "(без @username)"}'
                 + ("\n❗ <b>Профиль изменился</b>" if changed else ""))
+    rb_id = data.get("ra", {}).get("roblox_id")
+    if rb_id:
+        try:
+            twins = await _db_all("SELECT user_id, kind, msg_id, username, full_name FROM app_history WHERE roblox_id = %s AND user_id <> %s ORDER BY id DESC LIMIT 5",
+                                  (int(rb_id), user.id)) or []
+        except Exception as e:
+            logging.error(f"Проверка повтора ника Roblox: {e}")
+            twins = []
+        if twins:
+            top += "\n\n🚨 <b>Этот ник Roblox уже указывали другие люди:</b>"
+            for t_uid, t_kind, t_mid, t_un, t_name in twins:
+                lnk = f' · <a href="{staff_msg_link(t_mid)}">анкета</a>' if t_mid else ""
+                top += (f"\n• {html.escape(t_name or str(t_uid))}{(' @' + html.escape(t_un)) if t_un else ''} (<code>{t_uid}</code>), "
+                        f"{html.escape(RECRUIT_FORMS.get(t_kind, {}).get('title', t_kind or ''))}{lnk}")
     head = top + media_line                                   # коротко: для подписи к медиа
     text = top + ("\n\n" + "\n".join(lines) if lines else "") + media_line   # полная анкета
     await app_pending_set(user.id, kind)
@@ -6505,8 +6520,9 @@ async def _recruit_submit_locked(message: Message, state: FSMContext, user):
     await map_message(sent.message_id, user.id, 0)
     await app_msg_add(sent.message_id, sent.message_id, user.id, kind, "card")
     try:
-        await _db_exec("INSERT INTO app_history (user_id, kind, msg_id, round, username, full_name) VALUES (%s, %s, %s, %s, %s, %s)",
-                       (user.id, kind, sent.message_id, await recruit_round(kind), user.username or "", user.full_name or ""))
+        await _db_exec("INSERT INTO app_history (user_id, kind, msg_id, round, username, full_name, roblox_id) VALUES (%s, %s, %s, %s, %s, %s, %s)",
+                       (user.id, kind, sent.message_id, await recruit_round(kind), user.username or "", user.full_name or "",
+                        int(rb_id) if rb_id else None))
     except Exception as e:
         logging.error(f"Не удалось записать историю анкеты: {e}")
     await message.answer(f"{ICON_CHECK} Ваша анкета успешно отправлена администрации! Ожидайте ответа.{get_night_notice_application()}",
