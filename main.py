@@ -6403,11 +6403,22 @@ async def _recruit_post_card(kind: str, user, text: str, photos: list, vids: lis
         else:
             regular.append(InputMediaVideo(media=v["id"]))
     try:
-        if long_text and regular:
-            await bot.send_message(ADMIN_CHAT_ID, text, parse_mode="HTML")   # длинная анкета: полный текст отдельно, в подписи коротко
         for nid in notes:
             await bot.send_video_note(ADMIN_CHAT_ID, nid)
         if not regular:
+            return await bot.send_message(ADMIN_CHAT_ID, text, reply_markup=kb, parse_mode="HTML")
+        if long_text:
+            # длинная анкета: сначала все фото и видео без подписи, а полный текст с кнопками идёт последним, под ними
+            for i in range(0, len(regular), 10):
+                chunk = regular[i:i + 10]
+                if len(chunk) == 1:
+                    m = chunk[0]
+                    if isinstance(m, InputMediaVideo):
+                        await bot.send_video(ADMIN_CHAT_ID, m.media)
+                    else:
+                        await bot.send_photo(ADMIN_CHAT_ID, m.media)
+                else:
+                    await bot.send_media_group(ADMIN_CHAT_ID, media=chunk)
             return await bot.send_message(ADMIN_CHAT_ID, text, reply_markup=kb, parse_mode="HTML")
         head, last = regular[:-1], regular[-1]
         for i in range(0, len(head), 10):
