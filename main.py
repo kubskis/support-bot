@@ -6559,8 +6559,8 @@ async def cmd_team(message: Message):
         acc = await _db_all("SELECT target, details, ts FROM admin_log WHERE action = %s ORDER BY ts DESC LIMIT 200",
                             (f"recruit_{kind}_accept",)) or []
         people = {}
-        for _t, details, ts in acc:
-            m = re.search(r"\d+", details or "")
+        for tgt, details, ts in acc:
+            m = re.search(r"\d+", tgt or "") or re.search(r"\d+", details or "")   # ID пишется в поле target ("ID 123")
             if not m:
                 continue
             uid = int(m.group(0))
