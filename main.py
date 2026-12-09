@@ -31,7 +31,7 @@ from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.fsm.storage.memory import MemoryStorage
 from aiogram.types import (
-    ChatPermissions,
+    ChatPermissions, ReplyKeyboardRemove,
     LabeledPrice, PreCheckoutQuery,
     Message, CallbackQuery, ReplyKeyboardMarkup, KeyboardButton,
     InlineKeyboardMarkup, InlineKeyboardButton, TelegramObject,
@@ -6518,6 +6518,15 @@ async def _send_chunks(chat_id: int, lines: list, reply_to: int = None):
         buf += ln + "\n"
     if buf.strip():
         await bot.send_message(chat_id, buf, parse_mode="HTML", reply_to_message_id=reply_to, link_preview_options=LinkPreviewOptions(is_disabled=True))
+
+@router.message(Command("clearkb"))
+async def cmd_clearkb(message: Message):
+    """Убирает «залипшую» кнопку-клавиатуру внизу чата (например, оставленную чужим конструктором ботов)."""
+    if message.chat.type != "private" and message.chat.id != ADMIN_CHAT_ID:
+        return
+    if message.chat.id == ADMIN_CHAT_ID and not await can_decide_application(message.from_user.id) and not await is_main_admin(message.from_user.id):
+        return
+    await message.answer("Клавиатура убрана.", reply_markup=ReplyKeyboardRemove())
 
 @router.message(Command("pending"), F.chat.id == ADMIN_CHAT_ID)
 async def cmd_pending(message: Message):
