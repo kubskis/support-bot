@@ -16,6 +16,7 @@ import asyncio
 import html
 import logging
 import re
+import os
 import time
 from collections import deque
 
@@ -35,6 +36,21 @@ SPAM_SAME_COUNT = 4      # одинаковых сообщений подряд.
 SPAM_SAME_WINDOW = 60    # ...за столько секунд
 SPAM_STICKER_COUNT = 6   # стикеров...
 SPAM_STICKER_WINDOW = 20  # ...за столько секунд
+SPAM_STAFF_COUNT = 20     # в чате стаффа и командных чатах порог мягче: там любят повторять сообщения в шутку
+
+
+def _spam_limits(chat_id: int):
+    """(порог одинаковых, порог стикеров) для чата. Чат стаффа и командные группы (TEAM_CHAT_ID*) проверяются мягче."""
+    if chat_id == _staff_chat:
+        return SPAM_STAFF_COUNT, SPAM_STAFF_COUNT
+    for k, v in os.environ.items():
+        if k == "TEAM_CHAT_ID" or k.startswith("TEAM_CHAT_ID_"):
+            try:
+                if int(v.strip()) == chat_id:
+                    return SPAM_STAFF_COUNT, SPAM_STAFF_COUNT
+            except Exception:
+                pass
+    return SPAM_SAME_COUNT, SPAM_STICKER_COUNT
 
 _bot = _get_db = _is_main_admin = _pings = _get_ub = None
 _staff_chat = 0
@@ -379,9 +395,10 @@ async def _check_spam(m: Message):
     stickers = sum(1 for t, _f, st in dq if st and now - t <= SPAM_STICKER_WINDOW)
     same = sum(1 for t, f, _s in dq if f == fp and now - t <= SPAM_SAME_WINDOW)
     reason = ""
-    if stickers >= SPAM_STICKER_COUNT:
+    lim_same, lim_stick = _spam_limits(m.chat.id)
+    if stickers >= lim_stick:
         reason = f"{stickers} стикеров за {SPAM_STICKER_WINDOW} с"
-    elif same >= SPAM_SAME_COUNT:
+    elif same >= lim_same:
         reason = f"одно и то же сообщение {same} раз за {SPAM_SAME_WINDOW} с"
     if not reason:
         return
