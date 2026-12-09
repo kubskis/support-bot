@@ -1687,6 +1687,17 @@ def _init_db_sync():
                     created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
                 );
                 ALTER TABLE app_history ADD COLUMN IF NOT EXISTS decided BOOLEAN DEFAULT FALSE;
+                ALTER TABLE app_history ADD COLUMN IF NOT EXISTS result TEXT;
+                CREATE TABLE IF NOT EXISTS team_joins (
+                    id SERIAL PRIMARY KEY,
+                    ts TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
+                    owner_id BIGINT,
+                    user_id BIGINT,
+                    kind TEXT,
+                    username TEXT,
+                    full_name TEXT,
+                    result TEXT
+                );
                 CREATE INDEX IF NOT EXISTS app_history_user_idx ON app_history (user_id, kind);
                 CREATE TABLE IF NOT EXISTS team_links (
                     link TEXT PRIMARY KEY,
@@ -2064,6 +2075,7 @@ async def setup_bot_commands(bot: Bot):
             BotCommand(command="news", description="📢 Рассылка новости всем (Гл. Админ)"),
             BotCommand(command="team", description="👥 Принятые по наборам и кто в группе"),
             BotCommand(command="pending", description="⏳ Анкеты без решения"),
+            BotCommand(command="joins", description="🚪 Журнал входов по ссылкам"),
         ]
         # в обычных группах подсказок команд быть не должно: только в чате поддержки
         try:
@@ -6118,6 +6130,22 @@ async def recruit_round(kind: str) -> int:
     except Exception:
         return 0
 
+async def recruit_summary(kind: str) -> str:
+    """Итоги текущего набора: сколько подано, принято, отклонено и ждёт решения."""
+    rnd = await recruit_round(kind)
+    r = await _db_one("SELECT COUNT(*), COUNT(*) FILTER (WHERE result = 'ok'), COUNT(*) FILTER (WHERE result = 'no'), "
+                      "COUNT(*) FILTER (WHERE NOT COALESCE(decided, FALSE)) FROM app_history WHERE kind = %s AND round = %s", (kind, rnd))
+    total, ok, no, wait = (r or (0, 0, 0, 0))
+    return (f"📊 <b>Итоги: {html.escape(RECRUIT_FORMS[kind]['title'])}</b>\n"
+            f"Подано анкет: <b>{total}</b>\n✅ Принято: <b>{ok}</b>\n❌ Отклонено: <b>{no}</b>\n⏳ Ждут решения: <b>{wait}</b>"
+            + ("\n\nСписок ожидающих: /pending" if wait else ""))
+
+async def post_recruit_summary(kind: str):
+    try:
+        await bot.send_message(ADMIN_CHAT_ID, await recruit_summary(kind), parse_mode="HTML")
+    except Exception as e:
+        logging.error(f"Итоги набора не отправлены: {e}")
+
 async def recruit_round_bump(kind: str):
     await set_setting(f"{kind}_round", str(await recruit_round(kind) + 1))
 
@@ -6495,7 +6523,8 @@ async def _mark_application_decision(call: CallbackQuery, accepted: bool, kind: 
     if kind and target_uid:
         await app_pending_clear(target_uid, kind)
         try:
-            await _db_exec("UPDATE app_history SET decided = TRUE WHERE msg_id = %s", (call.message.message_id,))
+            await _db_exec("UPDATE app_history SET decided = TRUE, result = %s WHERE msg_id = %s",
+                           ("ok" if accepted else "no", call.message.message_id))
         except Exception as e:
             logging.error(f"Не удалось отметить решение по анкете: {e}")
     await call.answer("Заявка принята!" if accepted else "Заявка отклонена!")
@@ -6518,6 +6547,23 @@ async def _send_chunks(chat_id: int, lines: list, reply_to: int = None):
         buf += ln + "\n"
     if buf.strip():
         await bot.send_message(chat_id, buf, parse_mode="HTML", reply_to_message_id=reply_to, link_preview_options=LinkPreviewOptions(is_disabled=True))
+
+@router.message(Command("joins"), F.chat.id == ADMIN_CHAT_ID)
+async def cmd_joins(message: Message):
+    """Журнал входов по личным ссылкам: кто, когда, кому выдана ссылка и что сделал бот."""
+    if not await can_decide_application(message.from_user.id):
+        return
+    rows = await _db_all("SELECT ts, owner_id, user_id, kind, username, full_name, result FROM team_joins ORDER BY id DESC LIMIT 30") or []
+    if not rows:
+        await message.reply("Входов по ссылкам пока нет.")
+        return
+    lines = ["🚪 <b>Входы по ссылкам</b> (последние 30)\n"]
+    for ts, owner, uid, kind, un, name, res in rows:
+        who = html.escape(name or str(uid)) + (f" @{html.escape(un)}" if un else "")
+        diff = "" if owner == uid else f" ❗ ссылка была для <code>{owner}</code>"
+        lines.append(f"• {ts.astimezone(MSK_TZ).strftime('%d.%m %H:%M')} {who} (<code>{uid}</code>), "
+                     f"{html.escape(RECRUIT_FORMS.get(kind, {}).get('title', kind or ''))}: {html.escape(res or '')}{diff}")
+    await _send_chunks(message.chat.id, lines, message.message_id)
 
 @router.message(Command("clearkb"))
 async def cmd_clearkb(message: Message):
@@ -6654,7 +6700,15 @@ async def team_join_request(req: ChatJoinRequest):
     owner, kind = int(row[0]), row[1]
     who = req.from_user
     mention = f"{get_user_mention(who)}{(' (@' + html.escape(who.username) + ')') if who.username else ''} | ID: <code>{who.id}</code>"
+    async def _log_join(result: str):
+        try:
+            await _db_exec("INSERT INTO team_joins (owner_id, user_id, kind, username, full_name, result) VALUES (%s, %s, %s, %s, %s, %s)",
+                           (owner, who.id, kind, who.username or "", who.full_name or "", result))
+        except Exception as e:
+            logging.error(f"Журнал входов: {e}")
     auto = (await get_setting("team_autoapprove", "false")) == "true"
+    await _log_join(("заявка (автоприём выкл)" if not auto else ("одобрен" if who.id == owner else "отклонён: чужой")) +
+                    ("" if who.id == owner else " [не тот человек]" if not auto else ""))
     if not auto:
         note = (f"📨 Заявка в команду по ссылке для <code>{owner}</code> ({html.escape(RECRUIT_FORMS.get(kind, {}).get('title', kind or ''))}) от {mention}. "
                 + ("Это тот, кому ссылку выдали." if who.id == owner else "❗ Это НЕ тот, кому ссылку выдали.")
@@ -6845,6 +6899,8 @@ async def toggle_recruit_callback(call: CallbackQuery):
     await alog(call.from_user.id, "recruit_toggle", kind, "закрыт" if now_open else "открыт")
     if not now_open:
         spawn(notify_recruit_open(kind, call.from_user.id))
+    else:
+        spawn(post_recruit_summary(kind))
     await call.answer(f"{title}: {'закрыт' if now_open else 'открыт'}")
     try:
         await call.message.edit_reply_markup(reply_markup=await recruit_kb())
@@ -9537,6 +9593,8 @@ async def handle_adm_recruit(request):
         await recruit_round_bump(kind)
     if op:
         spawn(notify_recruit_open(kind, uid))
+    elif was_open:
+        spawn(post_recruit_summary(kind))
     await alog(uid, f"recruit_{kind}", "", ("открыт" if op else "закрыт") + " (сайт)")
     _SITE_FLAGS["t"] = 0.0
     return web.json_response({"ok": True}, headers=_NOSTORE)
