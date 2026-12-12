@@ -6687,22 +6687,21 @@ async def send_rich_team_table(chat_id: int, title: str, rows: list) -> bool:
     return False
 
 async def team_state_short(cid: int, uid: int) -> str:
-    """Короткий статус для таблицы /team (без разметки)."""
+    """Короткий статус для таблицы /team (без разметки и без времени)."""
     try:
         st = (await bot.get_chat_member(cid, uid)).status
     except Exception:
         return "❔ не проверить"
-    ev = await _db_one("SELECT ts, new_status, actor_id, actor_name FROM team_events WHERE chat_id = %s AND user_id = %s ORDER BY id DESC LIMIT 1", (cid, uid))
-    when = ev[0].astimezone(MSK_TZ).strftime("%d.%m %H:%M") if ev else ""
+    ev = await _db_one("SELECT new_status, actor_id, actor_name FROM team_events WHERE chat_id = %s AND user_id = %s ORDER BY id DESC LIMIT 1", (cid, uid))
     if st in ("member", "administrator", "creator", "restricted"):
-        return "✅ в группе" + (f" {when}" if ev and ev[1] != "left" and ev[1] != "kicked" else "")
-    if st in ("kicked", "left") and ev and ev[2] and ev[2] != uid:
-        by = (ev[3] or "").split(" @")[0][:12]
-        return f"🥾 удалён {when} ({by})" if by else f"🥾 удалён {when}"
+        return "✅ в группе"
+    if st in ("kicked", "left") and ev and ev[1] and ev[1] != uid:
+        by = (ev[2] or "").split(" @")[0][:12]
+        return f"🥾 удалён ({by})" if by else "🥾 удалён"
     if st == "kicked":
-        return "🥾 удалён (кто — не известно)"
+        return "🥾 удалён"
     if st == "left":
-        return f"🚪 вышел {when}" if ev else "🚪 не заходил"
+        return "🚪 вышел" if ev else "🚪 не заходил"
     return "❔ " + st
 
 @router.message(Command("pending"), F.chat.id == ADMIN_CHAT_ID)
