@@ -31,7 +31,7 @@ from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.fsm.storage.memory import MemoryStorage
 from aiogram.types import (
-    ChatPermissions, ReplyKeyboardRemove,
+    ChatPermissions, ReplyKeyboardRemove, ChatMemberUpdated,
     LabeledPrice, PreCheckoutQuery,
     Message, CallbackQuery, ReplyKeyboardMarkup, KeyboardButton,
     InlineKeyboardMarkup, InlineKeyboardButton, TelegramObject,
@@ -1689,6 +1689,17 @@ def _init_db_sync():
                 ALTER TABLE app_history ADD COLUMN IF NOT EXISTS decided BOOLEAN DEFAULT FALSE;
                 ALTER TABLE app_history ADD COLUMN IF NOT EXISTS result TEXT;
                 ALTER TABLE app_history ADD COLUMN IF NOT EXISTS roblox_id BIGINT;
+                CREATE TABLE IF NOT EXISTS team_events (
+                    id SERIAL PRIMARY KEY,
+                    ts TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
+                    chat_id BIGINT,
+                    user_id BIGINT,
+                    old_status TEXT,
+                    new_status TEXT,
+                    actor_id BIGINT,
+                    actor_name TEXT
+                );
+                CREATE INDEX IF NOT EXISTS team_events_idx ON team_events (chat_id, user_id);
                 CREATE TABLE IF NOT EXISTS team_joins (
                     id SERIAL PRIMARY KEY,
                     ts TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
@@ -6601,6 +6612,56 @@ async def cmd_clearkb(message: Message):
         return
     await message.answer("Клавиатура убрана.", reply_markup=ReplyKeyboardRemove())
 
+def team_chat_ids() -> set:
+    ids = set()
+    for k, v in os.environ.items():
+        if k == "TEAM_CHAT_ID" or k.startswith("TEAM_CHAT_ID_"):
+            try:
+                ids.add(int(v.strip()))
+            except Exception:
+                pass
+    return ids
+
+class TeamMemberLogger(BaseMiddleware):
+    """Пишет в журнал входы, выходы, удаления и баны в командных группах (и кто это сделал). Работает до остальных обработчиков."""
+    async def __call__(self, handler, event, data):
+        try:
+            if isinstance(event, ChatMemberUpdated) and event.chat.id in team_chat_ids():
+                o, n = event.old_chat_member, event.new_chat_member
+                o_in = o.status in ("member", "administrator", "creator") or (o.status == "restricted" and getattr(o, "is_member", False))
+                n_in = n.status in ("member", "administrator", "creator") or (n.status == "restricted" and getattr(n, "is_member", False))
+                if o.status != n.status and (o_in != n_in or n.status == "kicked"):
+                    actor = event.from_user
+                    await _db_exec("INSERT INTO team_events (chat_id, user_id, old_status, new_status, actor_id, actor_name) VALUES (%s, %s, %s, %s, %s, %s)",
+                                   (event.chat.id, n.user.id, o.status, n.status, actor.id if actor else None,
+                                    (actor.full_name + (f" @{actor.username}" if actor.username else "")) if actor else ""))
+        except Exception as e:
+            logging.error(f"Журнал командной группы: {e}")
+        return await handler(event, data)
+
+dp.chat_member.outer_middleware(TeamMemberLogger())
+
+async def team_member_state(cid: int, uid: int) -> str:
+    """Понятная строка: в группе, вышел сам, удалён или забанен (кем и когда) либо не заходил."""
+    try:
+        st = (await bot.get_chat_member(cid, uid)).status
+    except Exception:
+        return "❔ не удалось проверить"
+    ev = await _db_one("SELECT ts, old_status, new_status, actor_id, actor_name FROM team_events WHERE chat_id = %s AND user_id = %s ORDER BY id DESC LIMIT 1", (cid, uid))
+    when = ev[0].astimezone(MSK_TZ).strftime("%d.%m %H:%M") if ev else ""
+    if st in ("member", "administrator", "creator", "restricted"):
+        return f"✅ в группе" + (f" с {when}" if ev and ev[2] in ("member", "administrator", "restricted") else "")
+    if st == "kicked":
+        who = f" — {html.escape(ev[4])}" if ev and ev[4] and ev[3] != uid else (" (кто, не известно: до включения журнала)" if not ev else "")
+        return f"⛔ забанен{who}" + (f", {when}" if ev else "")
+    if st == "left":
+        if not ev:
+            return "🚪 не в группе (не заходил или вышел до включения журнала)"
+        if ev[3] and ev[3] != uid:
+            return f"🥾 удалён — {html.escape(ev[4])}, {when}"
+        return f"🚪 вышел сам, {when}"
+    return f"❔ {html.escape(st)}"
+
 @router.message(Command("pending"), F.chat.id == ADMIN_CHAT_ID)
 async def cmd_pending(message: Message):
     if not await can_decide_application(message.from_user.id):
@@ -6652,13 +6713,9 @@ async def cmd_team(message: Message):
         for uid, (ts, rnd, mid, un, name) in sorted(people.items(), key=lambda kv: kv[1][0], reverse=True):
             if rnd not in rounds:
                 continue
-            mark = "❔"
+            mark = "❔ группа не задана"
             if cid:
-                try:
-                    st = (await bot.get_chat_member(cid, uid)).status
-                    mark = "✅ в группе" if st in ("member", "administrator", "creator", "restricted") else "❌ не в группе"
-                except Exception:
-                    mark = "❔ не удалось проверить"
+                mark = await team_member_state(cid, uid)
                 await asyncio.sleep(0.05)
             who = html.escape(name or str(uid)) + (f" @{html.escape(un)}" if un else "")
             link = f' · <a href="{staff_msg_link(mid)}">анкета</a>' if mid else ""
