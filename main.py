@@ -6756,6 +6756,8 @@ async def cmd_team(message: Message):
         for uid, (ts, rnd, mid, un, name) in sorted(people.items(), key=lambda kv: kv[1][0], reverse=True):
             if rnd not in rounds:
                 continue
+            if not name and not un:
+                continue   # о человеке известен только ID (принят до появления истории анкет): в таблицу не включаем
             state = "группа не задана"
             if cid:
                 state = await team_state_short(cid, uid)
