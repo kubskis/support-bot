@@ -6662,6 +6662,30 @@ async def team_member_state(cid: int, uid: int) -> str:
         return f"🚪 вышел сам, {when}"
     return f"❔ {html.escape(st)}"
 
+async def send_rich_team_table(chat_id: int, title: str, rows: list) -> bool:
+    """Настоящая таблица Telegram (метод sendRichMessage, Bot API 10.1). Возвращает False, если не вышло."""
+    def cell(text, header=False, align="left"):
+        c = {"text": text if text else "—", "align": align, "valign": "middle"}
+        if header:
+            c["is_header"] = True
+        return c
+    table = [[cell(h, True) for h in ("Ник", "Юз", "ID", "Группа", "Анкета")]]
+    for name, un, uid, state, mid in rows:
+        link = [{"type": "url", "text": "анкета", "url": staff_msg_link(mid)}] if mid else "—"
+        table.append([cell(name), cell(un), cell(uid), cell(state), cell(link)])
+    payload = {"chat_id": chat_id, "rich_message": {"blocks": [{"type": "table", "is_bordered": True, "is_striped": True,
+                                                              "caption": title, "cells": table}]}}
+    try:
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=20)) as sess:
+            async with sess.post(f"https://api.telegram.org/bot{BOT_TOKEN}/sendRichMessage", json=payload) as r:
+                data = await r.json()
+        if data.get("ok"):
+            return True
+        logging.warning(f"sendRichMessage не принят: {data.get('description')}")
+    except Exception as e:
+        logging.warning(f"sendRichMessage не удался: {e}")
+    return False
+
 async def team_state_short(cid: int, uid: int) -> str:
     """Короткий статус для таблицы /team (без разметки)."""
     try:
@@ -6736,10 +6760,12 @@ async def cmd_team(message: Message):
             if cid:
                 state = await team_state_short(cid, uid)
                 await asyncio.sleep(0.05)
-            rows.append(((name or "—")[:14], ("@" + un) if un else "—", str(uid), state, mid))
+            rows.append(((name or "—")[:30], ("@" + un) if un else "—", str(uid), state, mid))
         if not rows:
             continue
-        # моноширинная таблица: Telegram не умеет настоящих таблиц, внутри блока кода ссылок быть не может, поэтому анкеты ссылками ниже по номерам
+        if await send_rich_team_table(message.chat.id, RECRUIT_FORMS[kind]["title"], rows):
+            continue   # настоящая таблица Telegram (Bot API 10.1+) ушла; иначе ниже запасной вариант
+        # запасной вариант: моноширинная таблица в блоке кода, анкеты ссылками ниже по номерам
         for start in range(0, len(rows), 12):
             part = rows[start:start + 12]
             w = [max(len(r[i]) for r in part + [("Ник", "Юз", "ID", "Группа", 0)]) for i in range(4)]
