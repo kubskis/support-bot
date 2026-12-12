@@ -6653,7 +6653,7 @@ async def team_member_state(cid: int, uid: int) -> str:
         return f"✅ в группе" + (f" с {when}" if ev and ev[2] in ("member", "administrator", "restricted") else "")
     if st == "kicked":
         who = f" — {html.escape(ev[4])}" if ev and ev[4] and ev[3] != uid else (" (кто, не известно: до включения журнала)" if not ev else "")
-        return f"⛔ забанен{who}" + (f", {when}" if ev else "")
+        return f"🥾 удалён{who}" + (f", {when}" if ev else "")
     if st == "left":
         if not ev:
             return "🚪 не в группе (не заходил или вышел до включения журнала)"
