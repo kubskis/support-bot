@@ -6662,6 +6662,25 @@ async def team_member_state(cid: int, uid: int) -> str:
         return f"🚪 вышел сам, {when}"
     return f"❔ {html.escape(st)}"
 
+async def team_state_short(cid: int, uid: int) -> str:
+    """Короткий статус для таблицы /team (без разметки)."""
+    try:
+        st = (await bot.get_chat_member(cid, uid)).status
+    except Exception:
+        return "❔ не проверить"
+    ev = await _db_one("SELECT ts, new_status, actor_id, actor_name FROM team_events WHERE chat_id = %s AND user_id = %s ORDER BY id DESC LIMIT 1", (cid, uid))
+    when = ev[0].astimezone(MSK_TZ).strftime("%d.%m %H:%M") if ev else ""
+    if st in ("member", "administrator", "creator", "restricted"):
+        return "✅ в группе" + (f" {when}" if ev and ev[1] != "left" and ev[1] != "kicked" else "")
+    if st in ("kicked", "left") and ev and ev[2] and ev[2] != uid:
+        by = (ev[3] or "").split(" @")[0][:12]
+        return f"🥾 удалён {when} ({by})" if by else f"🥾 удалён {when}"
+    if st == "kicked":
+        return "🥾 удалён (кто — не известно)"
+    if st == "left":
+        return f"🚪 вышел {when}" if ev else "🚪 не заходил"
+    return "❔ " + st
+
 @router.message(Command("pending"), F.chat.id == ADMIN_CHAT_ID)
 async def cmd_pending(message: Message):
     if not await can_decide_application(message.from_user.id):
@@ -6709,22 +6728,40 @@ async def cmd_team(message: Message):
             continue
         rounds = sorted({v[1] for v in people.values()}, reverse=True)[:2]
         cid = team_chat_id(kind)
-        out.append(f"\n<b>{html.escape(RECRUIT_FORMS[kind]['title'])}</b>")
+        rows = []
         for uid, (ts, rnd, mid, un, name) in sorted(people.items(), key=lambda kv: kv[1][0], reverse=True):
             if rnd not in rounds:
                 continue
-            mark = "❔ группа не задана"
+            state = "группа не задана"
             if cid:
-                mark = await team_member_state(cid, uid)
+                state = await team_state_short(cid, uid)
                 await asyncio.sleep(0.05)
-            who = html.escape(name or str(uid)) + (f" @{html.escape(un)}" if un else "")
-            link = f' · <a href="{staff_msg_link(mid)}">анкета</a>' if mid else ""
-            out.append(f"• {who} (<code>{uid}</code>), принят {ts.astimezone(MSK_TZ).strftime('%d.%m.%Y')} · {mark}{link}")
+            rows.append(((name or "—")[:14], ("@" + un) if un else "—", str(uid), state, mid))
+        if not rows:
+            continue
+        # моноширинная таблица: Telegram не умеет настоящих таблиц, внутри блока кода ссылок быть не может, поэтому анкеты ссылками ниже по номерам
+        for start in range(0, len(rows), 12):
+            part = rows[start:start + 12]
+            w = [max(len(r[i]) for r in part + [("Ник", "Юз", "ID", "Группа", 0)]) for i in range(4)]
+            def fmt(n, u, i, g, num):
+                return f"{num:>2} " + " | ".join(x.ljust(w[k]) for k, x in enumerate((n, u, i, g)))
+            body = [fmt("Ник", "Юз", "ID", "Группа", "№")]
+            body.append("-" * len(body[0]))
+            links = []
+            for k, (n, u, i, g, mid) in enumerate(part, start + 1):
+                body.append(fmt(n, u, i, g, str(k)))
+                if mid:
+                    links.append(f'<a href="{staff_msg_link(mid)}">{k}</a>')
+            msg = (f"<b>{html.escape(RECRUIT_FORMS[kind]['title'])}</b>\n<pre>{html.escape(chr(10).join(body))}</pre>"
+                   + (f"\nАнкеты: {' · '.join(links)}" if links else ""))
+            out.append(msg)
     if not out:
         await message.reply("Принятых по наборам в журнале пока нет.")
         return
     note = "" if any(team_chat_id(k) for k in RECRUIT_KINDS) else "\n⚠️ Не задана TEAM_CHAT_ID: членство в группе проверить нельзя."
-    await _send_chunks(message.chat.id, ["👥 <b>Принятые по наборам</b> (последние 2 набора каждого вида)" + note] + out, message.message_id)
+    await bot.send_message(message.chat.id, "👥 <b>Принятые по наборам</b> (последние 2 набора каждого вида)" + note, parse_mode="HTML", reply_to_message_id=message.message_id)
+    for m_ in out:
+        await bot.send_message(message.chat.id, m_, parse_mode="HTML", link_preview_options=LinkPreviewOptions(is_disabled=True))
 
 _TEAM_LINK_LOCK = asyncio.Lock()
 
