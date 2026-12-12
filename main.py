@@ -6731,7 +6731,10 @@ async def cmd_team(message: Message):
     """Принятые по наборам (последние 2 набора каждого вида) и отметка, кто сейчас в командной группе."""
     if not await can_decide_application(message.from_user.id):
         return
+    note = "" if any(team_chat_id(k) for k in RECRUIT_KINDS) else "\n⚠️ Не задана TEAM_CHAT_ID: членство в группе проверить нельзя."
+    await bot.send_message(message.chat.id, "👥 <b>Принятые по наборам</b> (последние 2 набора каждого вида)" + note, parse_mode="HTML", reply_to_message_id=message.message_id)
     out = []
+    shown = 0   # сколько настоящих таблиц уже отправлено
     for kind in RECRUIT_KINDS:
         acc = await _db_all("SELECT target, details, ts FROM admin_log WHERE action = %s ORDER BY ts DESC LIMIT 200",
                             (f"recruit_{kind}_accept",)) or []
@@ -6766,6 +6769,7 @@ async def cmd_team(message: Message):
         if not rows:
             continue
         if await send_rich_team_table(message.chat.id, RECRUIT_FORMS[kind]["title"], rows):
+            shown += 1
             continue   # настоящая таблица Telegram (Bot API 10.1+) ушла; иначе ниже запасной вариант
         # запасной вариант: моноширинная таблица в блоке кода, анкеты ссылками ниже по номерам
         for start in range(0, len(rows), 12):
@@ -6783,11 +6787,9 @@ async def cmd_team(message: Message):
             msg = (f"<b>{html.escape(RECRUIT_FORMS[kind]['title'])}</b>\n<pre>{html.escape(chr(10).join(body))}</pre>"
                    + (f"\nАнкеты: {' · '.join(links)}" if links else ""))
             out.append(msg)
-    if not out:
-        await message.reply("Принятых по наборам в журнале пока нет.")
+    if not out and not shown:
+        await bot.send_message(message.chat.id, "Принятых по наборам в журнале пока нет.")
         return
-    note = "" if any(team_chat_id(k) for k in RECRUIT_KINDS) else "\n⚠️ Не задана TEAM_CHAT_ID: членство в группе проверить нельзя."
-    await bot.send_message(message.chat.id, "👥 <b>Принятые по наборам</b> (последние 2 набора каждого вида)" + note, parse_mode="HTML", reply_to_message_id=message.message_id)
     for m_ in out:
         await bot.send_message(message.chat.id, m_, parse_mode="HTML", link_preview_options=LinkPreviewOptions(is_disabled=True))
 
