@@ -6857,9 +6857,9 @@ async def team_join_request(req: ChatJoinRequest):
         except Exception as e:
             logging.error(f"Журнал входов: {e}")
     auto = (await get_setting("team_autoapprove", "false")) == "true"
-    result = ""   # итог пишется в журнал после попытки, а не заранее
+    await _log_join(("заявка (автоприём выкл)" if not auto else ("одобрен" if who.id == owner else "отклонён: чужой")) +
+                    ("" if who.id == owner else " [не тот человек]" if not auto else ""))
     if not auto:
-        result = "заявка пришла (автоприём выкл)" + ("" if who.id == owner else " [не тот человек]")
         note = (f"📨 Заявка в команду по ссылке для <code>{owner}</code> ({html.escape(RECRUIT_FORMS.get(kind, {}).get('title', kind or ''))}) от {mention}. "
                 + ("Это тот, кому ссылку выдали." if who.id == owner else "❗ Это НЕ тот, кому ссылку выдали.")
                 + " Автоприём выключен, решайте сами в группе.")
@@ -6878,10 +6878,8 @@ async def team_join_request(req: ChatJoinRequest):
                 pass
             await _db_exec("DELETE FROM team_links WHERE link = %s", (inv.invite_link,))
             note = f"✅ По ссылке вошёл тот, кому её выдали: {mention}. Ссылка отозвана."
-            result = "одобрен"
         except Exception as e:
             # HIDE_REQUESTER_MISSING: заявки уже нет (одобрена вручную или повторным событием, либо человек её отозвал)
-            result = "НЕ одобрен: " + str(e)[:80]
             member = False
             try:
                 member = (await bot.get_chat_member(req.chat.id, who.id)).status in ("member", "administrator", "creator", "restricted")
@@ -6893,15 +6891,10 @@ async def team_join_request(req: ChatJoinRequest):
                 except Exception:
                     pass
                 await _db_exec("DELETE FROM team_links WHERE link = %s", (inv.invite_link,))
-                await _log_join("уже в группе (одобрено ранее или вручную)")
                 return   # человек уже в группе: повторное событие или одобрили руками, шуметь не нужно
             if "HIDE_REQUESTER_MISSING" in str(e):
-                note = (f"ℹ️ Заявка {mention} исчезла до одобрения: Telegram говорит «заявки нет» (HIDE_REQUESTER_MISSING), человека в группе нет. "
-                        "Это не отказ и не одобрение. Ссылка рабочая, человеку отправлено сообщение нажать на неё ещё раз.")
-                try:
-                    await bot.send_message(who.id, "Ваша заявка на вход в группу не дошла до нас. Нажмите на ссылку из сообщения о принятии ещё раз и отправьте заявку заново.")
-                except Exception:
-                    pass
+                note = (f"ℹ️ Заявка {mention} уже не активна: человек отозвал её или её обработали вручную, и в группе его нет. "
+                        "Ссылка осталась рабочей, он может подать заявку снова.")
             else:
                 note = f"⚠️ Не удалось одобрить заявку {mention}: {html.escape(str(e)[:100])}. Одобрите вручную."
     else:
@@ -6909,10 +6902,8 @@ async def team_join_request(req: ChatJoinRequest):
             await bot.decline_chat_join_request(req.chat.id, who.id)
         except Exception:
             pass
-        result = "отклонён: чужой"
         note = (f"🚫 По личной ссылке для <code>{owner}</code> ({html.escape(RECRUIT_FORMS.get(kind, {}).get('title', kind or ''))}) "
                 f"пытался войти другой человек: {mention}. Заявка отклонена, ссылка осталась рабочей для владельца.")
-    await _log_join(result or "—")
     try:
         await bot.send_message(ADMIN_CHAT_ID, note, parse_mode="HTML")
     except Exception:
