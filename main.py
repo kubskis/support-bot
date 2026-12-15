@@ -1579,24 +1579,23 @@ dp.include_router(router)
 # ----------------------------------------------------------------------
 # БАЗА ДАННЫХ
 # ----------------------------------------------------------------------
-if DATABASE_URL:
-    db_pool = psycopg2.pool.ThreadedConnectionPool(
-        minconn=2,
-        maxconn=20,
-        dsn=DATABASE_URL,
-        sslmode=DB_SSLMODE
-    )
-else:
-    db_pool = psycopg2.pool.ThreadedConnectionPool(
-        minconn=2,
-        maxconn=20,
-        host=DB_HOST,
-        port=DB_PORT,
-        dbname=DB_NAME,
-        user=DB_USER,
-        password=DB_PASSWORD,
-        sslmode=DB_SSLMODE
-    )
+def _make_db_pool():
+    # connect_timeout: без него недоступная база держит запрос по 10 минут (так было в логах), с ним ответ придёт за 5 секунд
+    if DATABASE_URL:
+        return psycopg2.pool.ThreadedConnectionPool(minconn=2, maxconn=20, dsn=DATABASE_URL, sslmode=DB_SSLMODE, connect_timeout=5)
+    return psycopg2.pool.ThreadedConnectionPool(minconn=2, maxconn=20, host=DB_HOST, port=DB_PORT, dbname=DB_NAME,
+                                                user=DB_USER, password=DB_PASSWORD, sslmode=DB_SSLMODE, connect_timeout=5)
+
+# При старте база может быть временно недоступна: пробуем до 5 минут, а не падаем сразу
+for _attempt in range(30):
+    try:
+        db_pool = _make_db_pool()
+        break
+    except psycopg2.OperationalError as _e:
+        logging.warning(f"База данных недоступна при старте (попытка {_attempt + 1}/30): {str(_e).splitlines()[0][:150]}")
+        if _attempt == 29:
+            raise
+        time.sleep(10)
 
 @contextmanager
 def get_db():
