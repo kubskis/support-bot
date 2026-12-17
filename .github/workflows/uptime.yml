@@ -21,7 +21,7 @@ concurrency:
 jobs:
   check:
     runs-on: ubuntu-latest
-    timeout-minutes: 3
+    timeout-minutes: 5
     env:
       URL: https://towerofsecrets.run.place/health
       TG_TOKEN: ${{ secrets.ALERT_BOT_TOKEN }}
@@ -36,6 +36,7 @@ jobs:
 
       - name: Проверить /health
         run: |
+          set -eo pipefail
           prev=$(cat state.txt 2>/dev/null || echo up)
           now=down
           detail=""
@@ -44,13 +45,19 @@ jobs:
             code=$(printf '%s' "$body" | tail -n1)
             text=$(printf '%s' "$body" | head -n1)
             if [ "$code" = "200" ] && [ "$text" = "ok" ]; then now=up; break; fi
-            detail="код ${code:-нет ответа}: ${text:0:150}"
+            detail="Сервис не прошёл проверку здоровья"
             sleep 20
           done
           send() {
-            if [ -z "$TG_TOKEN" ] || [ -z "$TG_CHAT" ]; then echo "Секреты оповещения не заданы, сообщение не отправлено."; return; fi
-            curl -sS --max-time 20 "https://api.telegram.org/bot${TG_TOKEN}/sendMessage" \
-              --data-urlencode "chat_id=${TG_CHAT}" --data-urlencode "text=$1" > /dev/null || true
+            if [ -z "$TG_TOKEN" ] || [ -z "$TG_CHAT" ]; then echo "Не настроены оповещения"; return 1; fi
+            for attempt in 1 2 3; do
+              if curl --fail --silent --max-time 20 "https://api.telegram.org/bot${TG_TOKEN}/sendMessage" \
+                --data-urlencode "chat_id=${TG_CHAT}" --data-urlencode "text=$1" | jq -e '.ok == true' >/dev/null 2>&1
+              then return 0; fi
+              sleep 5
+            done
+            echo "Не удалось отправить уведомление"
+            return 1
           }
           echo "прошлое: $prev, сейчас: $now"
           if [ "$now" != "$prev" ]; then
@@ -65,7 +72,7 @@ jobs:
 
       - name: Запомнить состояние
         uses: actions/cache/save@v4
-        if: always()
+        if: success()
         with:
           path: state.txt
           key: uptime-state-${{ github.run_id }}

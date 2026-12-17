@@ -20,7 +20,7 @@ import os
 import time
 from collections import deque
 
-from aiogram import BaseMiddleware, F, Router
+from aiogram import BaseMiddleware, Router
 from aiogram.exceptions import TelegramRetryAfter
 from aiogram.filters import Command
 from aiogram.types import ChatMemberUpdated, Message
@@ -66,6 +66,8 @@ _DDL = """
 CREATE TABLE IF NOT EXISTS raid_events(
     id SERIAL PRIMARY KEY, chat_id BIGINT NOT NULL, title TEXT, started TIMESTAMPTZ DEFAULT now(),
     uids TEXT DEFAULT '', active BOOLEAN DEFAULT TRUE, restored BOOLEAN DEFAULT FALSE);
+ALTER TABLE raid_events ADD COLUMN IF NOT EXISTS previous_join BOOLEAN;
+ALTER TABLE raid_events ADD COLUMN IF NOT EXISTS previous_slow INTEGER;
 """
 
 
@@ -156,7 +158,7 @@ async def _set_join_requests(cid: int, on: bool) -> str:
         await ub(ToggleJoinRequestRequest(channel=ent, enabled=on))
         return "✅ Вход по заявкам " + ("включён" if on else "выключен")
     except Exception as e:
-        return f"⚠️ Вход по заявкам не переключён ({str(e)[:80]}), сделайте вручную"
+        return f"⚠️ Вход по заявкам не переключён ({type(e).__name__}), сделайте вручную"
 
 
 async def _set_slow(cid: int, seconds: int) -> str:
@@ -168,7 +170,7 @@ async def _set_slow(cid: int, seconds: int) -> str:
         await ub(ToggleSlowModeRequest(channel=ent, seconds=seconds))
         return f"✅ Медленный режим {seconds} с" if seconds else "✅ Медленный режим выключен"
     except Exception as e:
-        return f"⚠️ Медленный режим не переключён ({str(e)[:80]}), сделайте вручную"
+        return f"⚠️ Медленный режим не переключён ({type(e).__name__}), сделайте вручную"
 
 
 async def _revoke_links(cid: int) -> str:
@@ -210,7 +212,7 @@ async def _revoke_links(cid: int) -> str:
             await _bot.export_chat_invite_link(cid)   # создаёт новую основную ссылку, старая перестаёт работать
             return "✅ Основная ссылка заменена (остальные ссылки отзовите вручную: юзербот недоступен)"
         except Exception as e:
-            return f"⚠️ Ссылки не отозваны ({str(e)[:80]}), отзовите вручную"
+            return f"⚠️ Ссылки не отозваны ({type(e).__name__}), отзовите вручную"
     return f"✅ Ссылки отозваны: {revoked}" + (f", не удалось: {failed}" if failed else "")
 
 
@@ -221,18 +223,28 @@ async def _start_raid(chat, uids: list):
     async with lock:
         if cid in _active:
             return
-        row = await q("INSERT INTO raid_events(chat_id, title, uids) VALUES(%s,%s,%s) RETURNING id",
-                      (cid, chat.title or "", ",".join(map(str, uids))), one=True)
+        try:
+            before = await _bot.get_chat(cid)
+            join = bool(before.join_by_request)
+            slow = int(before.slow_mode_delay or 0)
+        except Exception:
+            # Never overwrite settings if they cannot be restored later.
+            join = slow = None
+        row = await q("INSERT INTO raid_events(chat_id, title, uids, previous_join, previous_slow) "
+                      "VALUES(%s,%s,%s,%s,%s) RETURNING id",
+                      (cid, chat.title or "", ",".join(map(str, uids)), join, slow), one=True)
         eid = int(row[0])
         _active[cid] = eid
         _ev_uids[eid] = list(uids)
-    banned = 0
-    for uid in uids:
-        if await _is_main_admin(uid):
-            continue
-        if await _ban(cid, uid):
-            banned += 1
-    results = await asyncio.gather(_set_join_requests(cid, True), _set_slow(cid, SLOW_SECONDS), _revoke_links(cid))
+        if join is None:
+            results = ["⚠️ Настройки группы не прочитаны и оставлены без изменений.", await _revoke_links(cid)]
+        else:
+            results = await asyncio.gather(_set_join_requests(cid, True),
+                                           _set_slow(cid, max(slow, SLOW_SECONDS)), _revoke_links(cid))
+        banned = 0
+        for uid in uids:
+            if not await _is_main_admin(uid) and await _ban(cid, uid):
+                banned += 1
     title = html.escape(chat.title or str(cid))
     await _notify(
         f"🚨 <b>Рейд в «{title}»</b>\n"
@@ -241,7 +253,7 @@ async def _start_raid(chat, uids: list):
         + "\n\n/nonrade: снять бан, если это был не рейд (только с этих людей)\n/stoprade: выключить режим рейда",
         ping=True)
     try:
-        await _bot.send_message(cid, "🛡 Включена защита от рейда: вход по заявкам и медленный режим. Приносим извинения за неудобства.")
+        await _bot.send_message(cid, "🛡 Включена защита от рейда. Приносим извинения за неудобства.")
     except Exception:
         pass
 
@@ -348,17 +360,24 @@ async def cmd_stoprade(message: Message):
     cid = await _pick_chat(message, only_active=True)
     if cid is None:
         return
-    eid = _active.pop(cid, None)
-    if eid is None:
-        row = await q("SELECT id FROM raid_events WHERE chat_id=%s AND active ORDER BY id DESC LIMIT 1", (cid,), one=True)
-        eid = int(row[0]) if row else None
-    if eid is not None:
+    async with _raid_lock.setdefault(cid, asyncio.Lock()):
+        row = await q("SELECT id, previous_join, previous_slow FROM raid_events "
+                      "WHERE chat_id=%s AND active ORDER BY id DESC LIMIT 1", (cid,), one=True)
+        if not row:
+            await message.answer("Активного рейда нет. Настройки не изменены.")
+            return
+        eid, join, slow = row
+        if join is None or slow is None:
+            results = ["Прежние настройки неизвестны. Проверьте вход и медленный режим вручную."]
+        else:
+            results = await asyncio.gather(_set_join_requests(cid, join), _set_slow(cid, slow))
+            if any(not result.startswith("✅") for result in results):
+                await message.answer("Не все настройки восстановлены. Повторите /stoprade.\n" + "\n".join(results))
+                return
         await q("UPDATE raid_events SET active=FALSE WHERE id=%s", (eid,))
+        _active.pop(cid, None)
         _ev_uids.pop(eid, None)
-    res = await asyncio.gather(_set_join_requests(cid, False), _set_slow(cid, 0))
-    await message.answer("🛡 <b>Режим рейда выключен.</b> Ссылка остаётся как есть.\n" + "\n".join(res)
-                         + ("" if eid is not None else "\n(рейд не был включён, на всякий случай проверил настройки)"),
-                         parse_mode="HTML")
+    await message.answer("🛡 Режим рейда выключен. Ссылка остаётся как есть.\n" + "\n".join(results))
 
 
 # ---------------------------------------------------------------- спам
