@@ -28,7 +28,7 @@ jobs:
       TG_CHAT: ${{ secrets.ALERT_CHAT_ID }}
     steps:
       - name: Вспомнить прошлое состояние
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v6
         with:
           path: state.txt
           key: uptime-state-${{ github.run_id }}
@@ -71,7 +71,7 @@ jobs:
           echo "$now" > state.txt
 
       - name: Запомнить состояние
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@v6
         if: success()
         with:
           path: state.txt
