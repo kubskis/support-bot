@@ -6513,7 +6513,7 @@ async def userbot_watchdog_worker():
                     if not await userbot.is_user_authorized():
                         err = "сессия недействительна, нужна новая USER_SESSION_STRING"
                     else:
-                        await userbot.get_me()
+                        account = await userbot.get_me()
                 except Exception as e:
                     err = type(e).__name__
                 now = time.time()
@@ -6532,7 +6532,7 @@ async def userbot_watchdog_worker():
                         except Exception:
                             pass
                 elif _userbot_alert["bad"]:
-                    log_event("userbot_ok")
+                    log_event("userbot_ok", userbot_username=account.username)
                     _userbot_alert.update(bad=False, last=0.0)
                     if OWNER_ID:
                         try:
@@ -7495,8 +7495,8 @@ async def main():
                 log_event("session")
                 _su("Юзербот", False, "сессия недействительна, нужна новая USER_SESSION_STRING")
             else:
-                await userbot.get_me()
-                log_event("userbot_on")
+                account = await userbot.get_me()
+                log_event("userbot_on", userbot_username=account.username)
                 _su("Юзербот", True)
         except Exception as e:
             log_event("userbot_down")

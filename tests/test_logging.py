@@ -38,6 +38,18 @@ class TestLogs(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Оператор", text)
         self.assertNotIn("support.events", text)
 
+    def test_userbot_username_only_in_connection_events(self):
+        event("userbot_on", userbot_username="Example_123")
+        event("userbot_ok", userbot_username="Example_123")
+        event("ready", userbot_username="HiddenName")
+        event("userbot_on")
+        event("userbot_on", userbot_username="name\nprivate")
+        logs = self.stream.getvalue()
+        self.assertEqual(logs.count("@Example_123"), 2)
+        self.assertEqual(logs.count("юзернейм не указан"), 2)
+        self.assertNotIn("HiddenName", logs)
+        self.assertNotIn("private", logs)
+
     def test_privacy(self):
         secret = "@private_Name 123456789 postgresql://private:password@host/database"
         try:

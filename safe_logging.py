@@ -1,5 +1,6 @@
 """Russian operator log. Only catalog entries and explicitly allowed fields reach BotHost."""
 import logging
+import re
 import sys
 import time
 from datetime import datetime, timedelta, timezone
@@ -76,11 +77,11 @@ EVENTS = {
     "db_long": (ERROR, "🔴 База данных недоступна уже 5 минут. Проверьте состояние PostgreSQL в панели хостинга."),
     "tg_long": (ERROR, "🔴 Telegram не отвечает уже 5 минут. Проверьте связь с Telegram на хостинге."),
     "healthy": (INFO, "✅ Telegram и база данных снова отвечают. Сбой длился примерно {n} с."),
-    "userbot_on": (INFO, "✅ Юзербот подключён."),
+    "userbot_on": (INFO, "✅ Юзербот подключён — {account}"),
     "userbot_off": (INFO, "ℹ️ Юзербот не настроен. Если он нужен, проверьте TELEGRAM_API_ID, TELEGRAM_API_HASH и USER_SESSION_STRING."),
     "session": (ERROR, "🔴 Юзербот не авторизован. Обновите USER_SESSION_STRING в BotHost и перезапустите бота."),
     "userbot_down": (WARN, "⚠️ Юзербот не отвечает. Бот попробует подключиться снова."),
-    "userbot_ok": (INFO, "✅ Связь с юзерботом восстановлена."),
+    "userbot_ok": (INFO, "✅ Связь с юзерботом восстановлена — {account}"),
     "userbot_slow": (WARN, "⚠️ Telegram ответил юзерботу с задержкой. Запрос выполнен."),
     "limit": (WARN, "⏳ Telegram ограничил частоту запросов. Юзербот подождёт {n} с."),
     "maintenance": (WARN, "🛠 Включён технический перерыв. Для открытия доступа выключите его в админ-панели."),
@@ -111,9 +112,13 @@ EVENTS = {
 _LOG = logging.getLogger("support.events")
 
 
-def event(key, *, number=None, role=None):
+def event(key, *, number=None, role=None, userbot_username=None):
     level, _ = EVENTS[key]
-    _LOG.log(level, key, extra={"event_number": number, "event_role": role}, stacklevel=2)
+    extra = {"event_number": number, "event_role": role}
+    if key in ("userbot_on", "userbot_ok") and type(userbot_username) is str:
+        if re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{0,31}", userbot_username):
+            extra["userbot_username"] = userbot_username
+    _LOG.log(level, key, extra=extra, stacklevel=2)
 
 
 # Legacy and dependency messages may contain user input, URLs or SQL values.
@@ -137,7 +142,9 @@ def description(record):
     if record.name == _LOG.name and type(record.msg) is str and record.msg in EVENTS:
         n = getattr(record, "event_number", None)
         role = getattr(record, "event_role", None)
+        username = getattr(record, "userbot_username", None)
         return EVENTS[record.msg][1].format(
+            account=f"@{username}" if username else "юзернейм не указан",
             n=n if type(n) is int and n >= 0 else "?",
             role=ROLES.get(role, "Набор") if type(role) is str else "Набор",
         )
