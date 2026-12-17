@@ -4,7 +4,7 @@
 Только главные админы. Работают в любом чате, где есть бот.
 Команды: «бан [срок] [причина]», «разбан», «мут [срок] [причина]», «размут».
 Цель: ответом на сообщение, text_mention, @ник или числовой ID.
-Срок: 30с, 15мин, 2ч, 3д, 1нед, 2мес, 1г, «навсегда». По умолчанию: бан навсегда, мут 7 дней.
+Срок: 1мин, 15мин, 2ч, 3д, 1нед, 2мес, 1г, «навсегда». По умолчанию: бан навсегда, мут 7 дней.
 Наказания от антирейда работают через Bot API напрямую (см. antiraid.py), эти команды к ним не относятся.
 """
 import html
@@ -95,6 +95,9 @@ def _split_dur_reason(rest: list, default_sec: int):
     for i, t in enumerate(toks[:2]):
         d = _parse_dur(t)
         if d is not None:
+            # Leave time for network latency before Telegram's 30-second boundary.
+            if t.lower() not in _FOREVER and not 60 <= d <= 366 * 86400:
+                raise ValueError("Укажите срок от 1 минуты до 366 дней или «навсегда».")
             sec = d
             toks.pop(i)
             break
@@ -138,7 +141,7 @@ async def punish_cmd(msg: Message):
             if await _cannot_punish(msg, uid):
                 return
             sec, reason = _split_dur_reason(rest, 0)
-            kw = {"until_date": _until(sec)} if sec and 30 <= sec <= 366 * 86400 else {}
+            kw = {"until_date": _until(sec)} if sec else {}
             await _bot.ban_chat_member(msg.chat.id, uid, **kw)
             text = f"🔨 {_mention(uid, name)} забанен: <b>{_fmt(sec)}</b>"
             if reason:
@@ -149,13 +152,15 @@ async def punish_cmd(msg: Message):
                 return
             sec, reason = _split_dur_reason(rest, 7 * 86400)
             await _bot.restrict_chat_member(msg.chat.id, uid, permissions=ChatPermissions(can_send_messages=False),
-                                            until_date=_until(sec or 7 * 86400))
-            text = f"🔇 {_mention(uid, name)} в муте: <b>{_fmt(sec or 7 * 86400)}</b>"
+                                            until_date=_until(sec))
+            text = f"🔇 {_mention(uid, name)} в муте: <b>{_fmt(sec)}</b>"
             if reason:
                 text += f"\nПричина: {html.escape(reason)}"
             await msg.reply(text, parse_mode="HTML")
+    except ValueError:
+        await msg.reply("Укажите срок от 1 минуты до 366 дней или «навсегда».")
     except Exception as e:
-        await msg.reply(f"❌ Не получилось: {html.escape(str(e))[:200]}", parse_mode="HTML")
+        await msg.reply(f"❌ Не получилось ({type(e).__name__}).")
 
 
 def setup(dp, bot, is_main_admin, resolve_username=None):
