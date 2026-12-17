@@ -473,10 +473,26 @@ def _init_db_sync():
                 ALTER TABLE tickets ADD COLUMN IF NOT EXISTS card_msg_id BIGINT DEFAULT NULL;
                 ALTER TABLE tickets ADD COLUMN IF NOT EXISTS nopost BOOLEAN DEFAULT FALSE;
                 ALTER TABLE tickets ADD COLUMN IF NOT EXISTS card_kind TEXT DEFAULT NULL;
+                ALTER TABLE tickets ADD COLUMN IF NOT EXISTS claim_retry_at TIMESTAMPTZ;
+                CREATE INDEX IF NOT EXISTS tickets_claim_retry_idx ON tickets(claim_retry_at)
+                    WHERE status='active' AND claim_retry_at IS NOT NULL;
                 ALTER TABLE tickets ADD COLUMN IF NOT EXISTS link_msg_id BIGINT DEFAULT NULL;
                 ALTER TABLE tickets ADD COLUMN IF NOT EXISTS user_close_offered BOOLEAN DEFAULT FALSE;
                 ALTER TABLE pending_rejections ADD COLUMN IF NOT EXISTS card_message_id BIGINT;
                 ALTER TABLE pending_rejections ADD COLUMN IF NOT EXISTS card_text TEXT DEFAULT NULL;
+            """)
+
+            # Reconcile cards from older versions once. A claim alone used to count as a reply.
+            cursor.execute("""
+                WITH first_run AS (
+                    INSERT INTO settings(key, value) VALUES ('claim_recovery_v1','true')
+                    ON CONFLICT (key) DO NOTHING RETURNING key
+                )
+                UPDATE tickets t SET claim_retry_at = now(),
+                    last_actor = CASE WHEN last_actor = 'admin' AND NOT EXISTS (
+                        SELECT 1 FROM ticket_messages m WHERE m.ticket_id=t.ticket_id AND m.sender='admin'
+                    ) THEN 'user' ELSE last_actor END
+                WHERE status='active' AND admin_id IS NOT NULL AND EXISTS (SELECT 1 FROM first_run)
             """)
 
             if OWNER_ID:

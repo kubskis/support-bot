@@ -30,22 +30,23 @@ async def touch_ticket(ticket_id: int, actor: str = "user"):
     """, (actor, ticket_id))
 
 
-async def activate_ticket(ticket_id: int, admin_id: int) -> bool:
+async def activate_ticket(ticket_id: int, admin_id: int, message_id: int, kind: str) -> bool:
     # Taking ownership is not a reply to the user.
     return bool(await _db_one("""
         UPDATE tickets SET status = 'active', admin_id = %s, last_actor = 'user',
+            card_msg_id = %s, card_kind = %s, claim_retry_at = now() + interval '1 minute',
             updated_at = CURRENT_TIMESTAMP, reminded_idle = FALSE,
             last_idle_remind = NULL, user_close_offered = FALSE
         WHERE ticket_id = %s AND COALESCE(status, '') IN ('pending', '')
         RETURNING ticket_id
-    """, (admin_id, ticket_id)))
+    """, (admin_id, message_id, kind, ticket_id)))
 
 
 async def expire_ticket(ticket_id: int, admin_id: int) -> bool:
     closed = await _db_one("""
         UPDATE tickets SET status = 'closed', updated_at = CURRENT_TIMESTAMP
         WHERE ticket_id = %s AND status = 'active' AND admin_id = %s
-          AND last_actor = 'admin' AND updated_at <= CURRENT_TIMESTAMP - INTERVAL '24 hours'
+          AND claim_retry_at IS NULL AND last_actor = 'admin' AND updated_at <= CURRENT_TIMESTAMP - INTERVAL '24 hours'
         RETURNING ticket_id
     """, (ticket_id, admin_id))
     if closed:
@@ -159,3 +160,15 @@ async def retry_missing_cards(send):
             """, (message.message_id, message.message_id, ticket_id))
         except Exception:
             logging.exception("Retry failed")
+
+async def due_claims():
+    from database import _db_all
+    return await _db_all("""
+        WITH batch AS (
+            SELECT ticket_id FROM tickets
+            WHERE status='active' AND claim_retry_at <= now()
+            ORDER BY claim_retry_at LIMIT 10 FOR UPDATE SKIP LOCKED
+        )
+        UPDATE tickets t SET claim_retry_at=now()+interval '1 minute'
+        FROM batch WHERE t.ticket_id=batch.ticket_id RETURNING t.ticket_id
+    """)

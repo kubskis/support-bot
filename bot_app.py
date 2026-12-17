@@ -43,7 +43,7 @@ from health import _health, web_server
 from tickets import (
     create_ticket, reject_pending, retry_missing_cards,
     touch_ticket,
-    activate_ticket,
+    activate_ticket, due_claims,
     expire_ticket,
     map_message,
     get_user_by_group_msg,
@@ -1827,13 +1827,6 @@ def take_ticket_kb(ticket_id: int):
 def close_ticket_kb(ticket_id: int, admin_id: int, **_ignored):
     rows = [[IB(text="🔒 Закрыть тикет", callback_data=f"close_{ticket_id}_{admin_id}")]]
     return InlineKeyboardMarkup(inline_keyboard=rows)
-
-async def _ticket_nopost(ticket_id: int) -> bool:
-    try:
-        r = await _db_one("SELECT nopost FROM tickets WHERE ticket_id = %s", (ticket_id,))
-        return bool(r and r[0])
-    except Exception:
-        return False
 
 def solved_kb(ticket_id: int):
     return InlineKeyboardMarkup(inline_keyboard=[[
@@ -5846,6 +5839,61 @@ async def wrong_type_question(message: Message):
 # ----------------------------------------------------------------------
 # КНОПКИ УПРАВЛЕНИЯ ТИКЕТАМИ
 # ----------------------------------------------------------------------
+async def sync_claim_card(ticket_id, mention=None):
+    """Retry from persisted state, even if the original callback has expired."""
+    try:
+        row = await _db_one("""
+            SELECT admin_id, user_id, card_msg_id, card_kind, card_text FROM tickets
+            WHERE ticket_id=%s AND status='active' AND claim_retry_at IS NOT NULL
+        """, (ticket_id,))
+        if not row:
+            return
+        uid, user_id, mid, kind, original = row
+        number = await get_or_create_agent_number(uid)
+        mention = mention or await _mention_html(uid)
+        header = f"🟢 <b>В работе у:</b> {mention} (Агент #{number}) • №{ticket_id}"
+        base = original or f"Заявка №{ticket_id}"
+        opts = dict(chat_id=ADMIN_CHAT_ID, reply_markup=close_ticket_kb(ticket_id, uid), parse_mode="HTML")
+        replace = not mid
+        if mid:
+            try:
+                if kind == "photo":
+                    await bot.edit_message_caption(message_id=mid, caption=html_cut(header + "\n\n" + base, 1024), **opts)
+                else:
+                    text = header if kind == "ctrl" else html_cut(header + "\n\n" + base, 4096)
+                    await bot.edit_message_text(message_id=mid, text=text, **opts)
+            except TelegramBadRequest as exc:
+                reason = str(exc).lower()
+                if "message is not modified" in reason:
+                    pass  # Telegram already has the required state
+                elif any(x in reason for x in ("message to edit not found", "message can't be edited",
+                                                "there is no text", "there is no caption")):
+                    replace = True
+                else:
+                    raise
+        if replace:
+            sent = await bot.send_message(text=html_cut(header + "\n\n" + base, 4096), **opts)
+            mid, kind = sent.message_id, "text"
+            await map_message(mid, user_id, ticket_id)
+        saved = await _db_one("""
+            UPDATE tickets SET claim_retry_at=NULL, card_msg_id=%s, card_kind=%s
+            WHERE ticket_id=%s AND status='active' AND admin_id=%s RETURNING ticket_id
+        """, (mid, kind, ticket_id, uid))
+        if not saved:
+            # The ticket closed while Telegram was processing the edit.
+            await bot.edit_message_reply_markup(chat_id=ADMIN_CHAT_ID, message_id=mid, reply_markup=None)
+            await mark_ticket_card_closed(ticket_id, f"🔒 Заявка №{ticket_id} закрыта")
+    except Exception:
+        logging.exception("Ticket card sync deferred")
+
+
+async def claim_card_worker():
+    while True:
+        for (tid,) in await due_claims():
+            await sync_claim_card(tid)
+        await asyncio.sleep(20)
+
+
 @router.callback_query(F.data.startswith("take_"))
 async def take_ticket_handler(call: CallbackQuery):
     ticket_id = int(call.data.split("_")[1])
@@ -5864,12 +5912,17 @@ async def take_ticket_handler(call: CallbackQuery):
         return
 
     agent_number = await get_or_create_agent_number(call.from_user.id)
-    if not await activate_ticket(ticket_id, call.from_user.id):
+    kind = "photo" if getattr(call.message, "photo", None) or getattr(call.message, "video", None) else "text"
+    if not await activate_ticket(ticket_id, call.from_user.id, call.message.message_id, kind):
         await call.answer("Заявка уже занята или обработана.", show_alert=True)
         return
     await alog(call.from_user.id, "ticket_take", f"№{ticket_id}")
     await tlog(ticket_id, "system", call.from_user.id, "taken")
-    await call.answer("✅ Заявка взята в работу!")
+    try:
+        await call.answer("✅ Заявка взята в работу!")
+    except Exception:
+        logging.exception("Claim callback expired")
+    await sync_claim_card(ticket_id, call.from_user.mention_html())
 
     try:
         await bot.send_message(
@@ -5879,18 +5932,6 @@ async def take_ticket_handler(call: CallbackQuery):
         )
     except Exception as e:
         logging.warning(f"Не удалось уведомить пользователя {ticket_info[0]}: {e}")
-
-    base_text = ticket_info[3] if ticket_info[3] else (call.message.caption or call.message.text or f"Заявка №{ticket_id}")
-    new_text = base_text + f"\n\n🟢 <b>В работе у:</b> {call.from_user.mention_html()} (Агент #{agent_number})"
-    _np = await _ticket_nopost(ticket_id)
-
-    try:
-        if call.message.photo or call.message.video:
-            await call.message.edit_caption(caption=html_cut(new_text, 1024), reply_markup=close_ticket_kb(ticket_id, call.from_user.id, nopost=_np), parse_mode="HTML")
-        else:
-            await call.message.edit_text(text=html_cut(new_text, 4096), reply_markup=close_ticket_kb(ticket_id, call.from_user.id, nopost=_np), parse_mode="HTML")
-    except Exception as e:
-        logging.error(f"Ошибка обновления карточки при взятии: {e}")
 
 @router.callback_query(F.data.startswith("reject_"))
 async def reject_ticket_handler(call: CallbackQuery):
@@ -7403,7 +7444,7 @@ async def reminder_worker():
                             SELECT ticket_id, user_id, admin_id, card_text
                             FROM tickets
                             WHERE status = 'active'
-                              AND last_actor = 'admin'
+                              AND claim_retry_at IS NULL AND last_actor = 'admin'
                               AND updated_at <= CURRENT_TIMESTAMP - INTERVAL '24 hours'
                         """)
                         expired_active = cur.fetchall()
@@ -7659,6 +7700,7 @@ async def main():
             logging.error(f"Не удалось запустить юзербота: {e}")
             _su("Юзербот", False, e)
 
+    spawn(_supervised(claim_card_worker))
     spawn(_supervised(reminder_worker))
     spawn(_supervised(userbot_watchdog_worker))
     spawn(_supervised(promo_hold_worker))

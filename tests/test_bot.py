@@ -104,21 +104,26 @@ class TestTickets(unittest.IsolatedAsyncioTestCase):
         self.id = await self.t.create_ticket(100, card_text="question")
 
     async def test_concurrent_claim(self):
-        result = await asyncio.gather(*(self.t.activate_ticket(self.id, i) for i in range(1, 7)))
+        result = await asyncio.gather(*(self.t.activate_ticket(self.id, i, 77, "text") for i in range(1, 7)))
         self.assertEqual(sum(result), 1)
         self.assertEqual((await self.t.get_ticket_info(self.id))[1], result.index(True)+1)
         self.assertFalse(await self.t.reject_pending(self.id, 42))
+
+    async def card_delivered(self):
+        await self.db._db_exec("UPDATE tickets SET claim_retry_at=NULL WHERE ticket_id=%s", (self.id,))
 
     async def age(self):
         await self.db._db_exec("UPDATE tickets SET updated_at=now()-interval '25 hours' WHERE ticket_id=%s", (self.id,))
 
     async def test_idle_before_first_reply(self):
-        await self.t.activate_ticket(self.id, 2)
+        await self.t.activate_ticket(self.id, 2, 77, "text")
+        await self.card_delivered()
         await self.age()
         self.assertFalse(await self.t.expire_ticket(self.id, 2))
 
     async def test_stale_expiry(self):
-        await self.t.activate_ticket(self.id, 2)
+        await self.t.activate_ticket(self.id, 2, 77, "text")
+        await self.card_delivered()
         await self.t.touch_ticket(self.id, "admin")
         for actor in ("admin", "user"):
             await self.age()
@@ -126,11 +131,86 @@ class TestTickets(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(await self.t.expire_ticket(self.id, 2))
 
     async def test_expire_once(self):
-        await self.t.activate_ticket(self.id, 2)
+        await self.t.activate_ticket(self.id, 2, 77, "text")
+        await self.card_delivered()
         await self.t.touch_ticket(self.id, "admin")
         await self.age()
         self.assertTrue(await self.t.expire_ticket(self.id, 2))
         self.assertFalse(await self.t.expire_ticket(self.id, 2))
+
+    def claim_app(self):
+        with patch.dict(os.environ, BOT_TOKEN="12345:test", USER_SESSION_STRING=""):
+            import bot_app
+        return bot_app
+
+    async def test_expired_callback_still_updates(self):
+        app = self.claim_app()
+        call = NS(data=f"take_{self.id}", from_user=NS(id=7, mention_html=lambda: "@helper"),
+                  message=NS(chat=NS(id=app.ADMIN_CHAT_ID), message_id=900),
+                  answer=AsyncMock(side_effect=TimeoutError("callback expired")))
+        bot = AsyncMock()
+        with patch.object(app, "bot", bot), self.assertLogs(level="ERROR"):
+            await app.take_ticket_handler(call)
+        bot.edit_message_text.assert_awaited_once()
+        opts = bot.edit_message_text.call_args.kwargs
+        self.assertIn("В работе у:", opts["text"])
+        self.assertIn("@helper", opts["text"])
+        self.assertEqual(opts["message_id"], 900)
+        self.assertEqual(opts["reply_markup"].inline_keyboard[0][0].callback_data, f"close_{self.id}_7")
+        bot.send_message.assert_awaited_once()
+        self.assertEqual(await self.db._db_one("SELECT last_actor, claim_retry_at FROM tickets WHERE ticket_id=%s",
+                                                (self.id,)), ("user", None))
+
+    async def test_card_retry_after_restart(self):
+        app = self.claim_app()
+        await self.t.activate_ticket(self.id, 7, 901, "photo")
+        bot = AsyncMock()
+        bot.edit_message_caption.side_effect = TimeoutError()
+        with patch.object(app, "bot", bot), self.assertLogs(level="ERROR"):
+            await app.sync_claim_card(self.id, "@helper")
+        await self.t.touch_ticket(self.id, "admin")
+        await self.age()
+        self.assertFalse(await self.t.expire_ticket(self.id, 7))
+        await self.db._db_exec("UPDATE tickets SET claim_retry_at=now(),card_text=repeat('x',1500) WHERE ticket_id=%s",
+                               (self.id,))
+        await asyncio.to_thread(self.db._init_db_sync)
+        self.assertIn((self.id,), await self.t.due_claims())
+        self.assertNotIn((self.id,), await self.t.due_claims())
+        bot = AsyncMock()
+        with patch.object(app, "bot", bot), patch.object(app, "_mention_html", AsyncMock(return_value="@helper")):
+            await app.sync_claim_card(self.id)
+            await app.sync_claim_card(self.id)
+        bot.edit_message_caption.assert_awaited_once()
+        caption = bot.edit_message_caption.call_args.kwargs["caption"]
+        self.assertTrue(caption.startswith("🟢"))
+        self.assertLessEqual(app.html_visible_len(caption), 1024)
+        self.assertTrue(await self.t.expire_ticket(self.id, 7))
+
+    async def test_deleted_card_is_replaced(self):
+        app = self.claim_app()
+        await self.t.activate_ticket(self.id, 7, 902, "text")
+        bot = AsyncMock()
+        bot.edit_message_text.side_effect = app.TelegramBadRequest(method=None, message="message to edit not found")
+        bot.send_message.return_value = NS(message_id=903)
+        with patch.object(app, "bot", bot):
+            await app.sync_claim_card(self.id, "@helper")
+            await app.sync_claim_card(self.id, "@helper")
+        bot.send_message.assert_awaited_once()
+        self.assertEqual(await self.t.get_user_by_group_msg(903), (100, self.id))
+        self.assertEqual(await self.db._db_one("SELECT card_msg_id, claim_retry_at FROM tickets WHERE ticket_id=%s",
+                                                (self.id,)), (903, None))
+
+    async def test_legacy_claim_without_reply(self):
+        await self.db._db_exec("DELETE FROM settings WHERE key='claim_recovery_v1'")
+        await self.db._db_exec("UPDATE tickets SET status='active',admin_id=7,last_actor='admin' WHERE ticket_id=%s",
+                               (self.id,))
+        await self.age()
+        await asyncio.to_thread(self.db._init_db_sync)
+        self.assertEqual(await self.db._db_one(
+            "SELECT last_actor, claim_retry_at IS NOT NULL FROM tickets WHERE ticket_id=%s", (self.id,)),
+            ("user", True))
+        await self.card_delivered()
+        self.assertFalse(await self.t.expire_ticket(self.id, 7))
 
     async def test_delivery_recovery(self):
         with patch.dict(os.environ, BOT_TOKEN="12345:test", USER_SESSION_STRING=""):
