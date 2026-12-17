@@ -9,6 +9,7 @@ from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
 from database import _db_one
+from safe_logging import event
 
 TYPES = {
     "text": "Текст", "number": "Число", "yesno": "Да / Нет",
@@ -133,6 +134,8 @@ async def publish(kind, form, previous):
     else:
         result = await _db_one("UPDATE settings SET value=%s WHERE key=%s AND value=%s RETURNING key",
                                (value, key, previous))
+    if result:
+        event("form_saved", role=kind)
     return bool(result)
 
 

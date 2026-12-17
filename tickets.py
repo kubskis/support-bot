@@ -1,6 +1,6 @@
 """Atomic ticket transitions and message history."""
 import asyncio
-import logging
+from safe_logging import event
 
 from database import get_db, _db_exec, _db_one
 
@@ -18,7 +18,9 @@ async def create_ticket(user_id: int, category: str = 'general', card_text: str 
                     cur.execute("UPDATE tickets SET card_text = %s WHERE ticket_id = %s",
                                 (render(ticket_id), ticket_id))
                 return ticket_id
-    return await asyncio.to_thread(_query)
+    tid = await asyncio.to_thread(_query)
+    event("new", number=tid)
+    return tid
 
 
 
@@ -32,14 +34,17 @@ async def touch_ticket(ticket_id: int, actor: str = "user"):
 
 async def activate_ticket(ticket_id: int, admin_id: int, message_id: int, kind: str) -> bool:
     # Taking ownership is not a reply to the user.
-    return bool(await _db_one("""
+    taken = await _db_one("""
         UPDATE tickets SET status = 'active', admin_id = %s, last_actor = 'user',
             card_msg_id = %s, card_kind = %s, claim_retry_at = now() + interval '1 minute',
             updated_at = CURRENT_TIMESTAMP, reminded_idle = FALSE,
             last_idle_remind = NULL, user_close_offered = FALSE
         WHERE ticket_id = %s AND COALESCE(status, '') IN ('pending', '')
         RETURNING ticket_id
-    """, (admin_id, message_id, kind, ticket_id)))
+    """, (admin_id, message_id, kind, ticket_id))
+    if taken:
+        event("take", number=ticket_id)
+    return bool(taken)
 
 
 async def expire_ticket(ticket_id: int, admin_id: int) -> bool:
@@ -50,6 +55,7 @@ async def expire_ticket(ticket_id: int, admin_id: int) -> bool:
         RETURNING ticket_id
     """, (ticket_id, admin_id))
     if closed:
+        event("expired", number=ticket_id)
         await tlog(ticket_id, "system", admin_id, "closed")
     return bool(closed)
 
@@ -108,8 +114,8 @@ async def tlog(ticket_id: int, sender: str, sender_id, text: str = "", media: st
         await _db_exec(
             "INSERT INTO ticket_messages (ticket_id, sender, sender_id, text, media, via) VALUES (%s,%s,%s,%s,%s,%s)",
             (int(ticket_id), sender, int(sender_id) if sender_id else None, (text or "")[:4000], media[:20], via[:10]))
-    except Exception as e:
-        logging.warning(f"Архив обращений: не удалось записать сообщение по №{ticket_id}: {e}")
+    except Exception:
+        event("archive", number=ticket_id)
 
 async def close_ticket_db(ticket_id: int, status: str = 'closed', admin_id: int = None):
     def _query():
@@ -126,6 +132,7 @@ async def close_ticket_db(ticket_id: int, status: str = 'closed', admin_id: int 
                         (status, ticket_id)
                     )
     await asyncio.to_thread(_query)
+    event("rejected" if status == "rejected" else "closed", number=ticket_id)
     await tlog(ticket_id, "system", admin_id, "closed" if status == "closed" else status)
 
 async def reject_pending(ticket_id, admin_id):
@@ -134,6 +141,7 @@ async def reject_pending(ticket_id, admin_id):
         WHERE ticket_id=%s AND COALESCE(status,'') IN ('pending','') RETURNING ticket_id
     """, (admin_id, ticket_id))
     if changed:
+        event("rejected", number=ticket_id)
         await tlog(ticket_id, "system", admin_id, "rejected")
     return bool(changed)
 
@@ -158,8 +166,9 @@ async def retry_missing_cards(send):
                 UPDATE tickets SET card_msg_id=%s, card_kind='text', link_msg_id=%s
                 WHERE ticket_id=%s AND card_msg_id IS NULL
             """, (message.message_id, message.message_id, ticket_id))
+            event("restored", number=ticket_id)
         except Exception:
-            logging.exception("Retry failed")
+            event("deferred", number=ticket_id)
 
 async def due_claims():
     from database import _db_all

@@ -1,6 +1,6 @@
 """PostgreSQL pool, schema and common queries."""
 import asyncio
-import logging
+from safe_logging import event
 import os
 import time
 from contextlib import contextmanager
@@ -27,13 +27,19 @@ def initialize():
         try:
             db_pool = _make_db_pool()
             break
-        except psycopg2.OperationalError as _e:
-            logging.warning(f"База данных недоступна при старте (попытка {_attempt + 1}/30): {str(_e).splitlines()[0][:150]}")
+        except psycopg2.OperationalError:
             if _attempt == 29:
+                event("db_failed")
                 raise
+            event("db_retry", number=_attempt + 1)
             time.sleep(10)
 
-    _init_db_sync()
+    try:
+        _init_db_sync()
+    except Exception:
+        event("db_schema")
+        raise
+    event("db_ready")
 
 def _make_db_pool():
     # connect_timeout: без него недоступная база держит запрос по 10 минут (так было в логах), с ним ответ придёт за 5 секунд
@@ -522,7 +528,6 @@ def _init_db_sync():
                 cursor.execute("DELETE FROM shop_services WHERE kind IN ('prelinks', 'bl_remove')")
                 cursor.execute("INSERT INTO settings (key, value) VALUES ('shop_cleared_brookhaven', 'true') ON CONFLICT (key) DO NOTHING")
 
-    logging.info("База данных успешно инициализирована.")
 
 def _db_all(sql: str, params=()):
     def _q():

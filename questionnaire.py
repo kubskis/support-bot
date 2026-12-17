@@ -1,7 +1,7 @@
 """Candidate flow. Each application owns a snapshot of its published questions."""
 import asyncio
 import html
-import logging
+from safe_logging import event
 import re
 from urllib.parse import urlsplit
 
@@ -170,7 +170,7 @@ async def respond(message, state, d, lookup, submit, spawn):
         try:
             found = await lookup(nick)
         except Exception:
-            logging.exception("Roblox unavailable")
+            event("roblox")
             answer["value"] = nick + " (Roblox недоступен, ник не проверен)"
         else:
             if not found:

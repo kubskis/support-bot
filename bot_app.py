@@ -40,6 +40,9 @@ from telethon.errors import FloodWaitError
 # ----------------------------------------------------------------------
 from database import get_db, _db_exec, _db_one, _db_all
 from health import _health, web_server
+from safe_logging import event as log_event
+from aiogram.methods import GetUpdates
+from aiogram.exceptions import TelegramConflictError, TelegramUnauthorizedError
 import question_editor as editor
 import questionnaire
 from tickets import (
@@ -85,7 +88,29 @@ if not BOT_TOKEN:
 class RetrySession(AiohttpSession):
     """Сбой соединения с api.telegram.org (Connection reset, Cannot connect) обычно разовый: повторяем запрос до 3 раз.
     Повторяем только когда соединение не удалось установить, поэтому сообщение не может прийти дважды."""
+    _poll_status = None
+
     async def make_request(self, bot, method, *args, **kwargs):
+        if not isinstance(method, GetUpdates):
+            return await self._request(bot, method, *args, **kwargs)
+        try:
+            result = await self._request(bot, method, *args, **kwargs)
+        except Exception as exc:
+            status = "poll_error"
+            if isinstance(exc, TelegramConflictError):
+                status = "conflict"
+            elif isinstance(exc, TelegramUnauthorizedError):
+                status = "token"
+            if status != self._poll_status:
+                log_event(status)
+            self._poll_status = status
+            raise
+        if self._poll_status != "ready":
+            log_event("ready" if self._poll_status is None else "poll_ok")
+            self._poll_status = "ready"
+        return result
+
+    async def _request(self, bot, method, *args, **kwargs):
         for attempt in range(3):
             try:
                 return await super().make_request(bot, method, *args, **kwargs)
@@ -109,16 +134,11 @@ if USER_SESSION_STRING and TELEGRAM_API_ID and TELEGRAM_API_HASH:
             api_id=TELEGRAM_API_ID,
             api_hash=TELEGRAM_API_HASH
         )
-    except Exception as _e:
+    except Exception:
         userbot = None
-        logging.error(
-            "Юзербот отключён: строка USER_SESSION_STRING повреждена (длина %d, нужно 352): %s. "
-            "Скопируйте строку целиком заново.", len(_sess), _e
-        )
+        log_event("session")
 else:
-    logging.warning(
-        "Юзербот отключён: задайте переменные окружения USER_SESSION_STRING, TELEGRAM_API_ID и TELEGRAM_API_HASH."
-    )
+    log_event("userbot_off")
 
 _BG_TASKS: set = set()
 
@@ -130,7 +150,7 @@ def spawn(coro):
     def _done(t):
         _BG_TASKS.discard(t)
         if not t.cancelled() and t.exception() is not None:
-            logging.error(f"Фоновая задача упала: {t.exception()!r}")
+            log_event("background")
     task.add_done_callback(_done)
     return task
 
@@ -144,12 +164,11 @@ async def _supervised(fn):
         t0 = time.time()
         try:
             await fn()
-            logging.warning(f"Воркер {name} завершился сам.")
+            log_event("worker_stop")
             return
         except asyncio.CancelledError:
             raise
         except Exception as e:
-            logging.error(f"Воркер {name} упал: {e!r}", exc_info=True)
             now = time.time()
             if now - _WORKER_ALERT.get(name, 0) > 3600:
                 _WORKER_ALERT[name] = now
@@ -162,6 +181,7 @@ async def _supervised(fn):
                 except Exception:
                     pass
         delay = 5 if time.time() - t0 > 300 else min(delay * 2, 300)
+        log_event("worker", number=delay)
         await asyncio.sleep(delay)
 
 creation_lock = asyncio.Lock()
@@ -555,8 +575,8 @@ class TgpMiddleware(BaseRequestMiddleware):
         global BUTTON_ICONS_ON, TEXT_EMOJI_ON
         try:
             new_method, used_text = _convert_request(method)
-        except Exception as conv_err:
-            logging.warning(f"Автозамена эмодзи пропущена: {conv_err}")
+        except Exception:
+            log_event("emoji")
             new_method, used_text = method, False
         used_icons = BUTTON_ICONS_ON and _markup_has_icons(getattr(new_method, "reply_markup", None))
         try:
@@ -573,10 +593,10 @@ class TgpMiddleware(BaseRequestMiddleware):
             about_text = "emoji" in low or "entit" in low or "parse" in low
             if used_icons and BUTTON_ICONS_ON and (about_buttons or not about_text):
                 BUTTON_ICONS_ON = False
-                logging.warning(f"Иконки на кнопках отключены: Telegram их не принял ({e}). Нужен Premium у владельца бота.")
+                log_event("emoji")
             if used_text and TEXT_EMOJI_ON and (about_text or not about_buttons):
                 TEXT_EMOJI_ON = False
-                logging.warning(f"Автозамена эмодзи в текстах отключена: Telegram не принял сообщение ({e}).")
+                log_event("emoji")
             return result
 
 
@@ -630,9 +650,9 @@ async def lookup_roblox(raw_nick: str):
                         u = user_list[0]
                         return "ok", nick, {"id": u["id"], "name": u["name"], "displayName": u["displayName"]}
                     return "notfound", nick, None
-                logging.warning(f"Roblox API вернул {resp.status} при проверке {nick}")
-    except Exception as e:
-        logging.error(f"Ошибка проверки Roblox профиля {nick}: {e}")
+                log_event("profile")
+    except Exception:
+        log_event("profile")
     return "error", nick, None
 
 NICK_NOT_FOUND_TEXT = (
@@ -656,8 +676,8 @@ async def check_roblox_username(username: str) -> dict | None:
                             "name": user_list[0]["name"],
                             "displayName": user_list[0]["displayName"]
                         }
-    except Exception as e:
-        logging.error(f"Ошибка проверки Roblox профиля {username}: {e}")
+    except Exception:
+        log_event("profile")
     return None
 
 async def build_admin_hidden_pings() -> str:
@@ -674,8 +694,8 @@ async def build_admin_hidden_pings() -> str:
 
     try:
         staff_ids = await asyncio.to_thread(_get_staff_ids)
-    except Exception as e:
-        logging.error(f"Ошибка получения списка стаффа: {e}")
+    except Exception:
+        log_event("staff_check")
         staff_ids = []
 
     if OWNER_ID and OWNER_ID not in staff_ids:
@@ -697,8 +717,8 @@ async def in_admin_chat(uid: int) -> bool:
         ok = m.status not in ("left", "kicked")
     except TelegramBadRequest as e:
         ok = "not found" not in str(e).lower() and "participant" not in str(e).lower()
-    except Exception as e:
-        logging.warning(f"Не удалось проверить участие {uid} в админ-группе: {e}")
+    except Exception:
+        log_event("staff_check")
         return True
     _member_cache[uid] = (ok, time.time())
     return ok
@@ -718,8 +738,8 @@ async def get_staff_ids() -> list:
                 return [row[0] for row in cur.fetchall() if row[0]]
     try:
         ids = await asyncio.to_thread(_q)
-    except Exception as e:
-        logging.error(f"Ошибка получения списка стаффа: {e}")
+    except Exception:
+        log_event("staff_check")
         ids = []
     if OWNER_ID and OWNER_ID not in ids:
         ids.append(OWNER_ID)
@@ -782,8 +802,8 @@ async def resolve_username(name: str) -> int | None:
         row = await _db_one("SELECT user_id FROM users WHERE LOWER(username) = %s LIMIT 1", (name,))
         if row:
             return int(row[0])
-    except Exception as e:
-        logging.warning(f"Поиск юзернейма в базе не удался: {e}")
+    except Exception:
+        log_event("username")
     if userbot:
         try:
             if not userbot.is_connected():
@@ -795,8 +815,8 @@ async def resolve_username(name: str) -> int | None:
                 except Exception:
                     pass
                 return int(ent.id)
-        except Exception as e:
-            logging.info(f"Юзербот не нашёл @{name}: {type(e).__name__}")
+        except Exception:
+            logging.info("Поиск пользователя не дал результата")
     try:
         ci = await bot.get_chat("@" + name)
         if ci.type == "private":
@@ -882,20 +902,6 @@ TEST_MODE_ON = False    # тест-режим: публикации идут в 
 TEST_CHANNEL_ID = ""    # числовой ID тест-канала (задаёт только владелец)
 TEST_STARTED_AT = None  # когда включён тест режим (UTC), для сводки теста
 
-class TestErrorCollector(logging.Handler):
-    """Пока включён тест режим, запоминает ошибки из лога для итоговой сводки."""
-    def __init__(self):
-        super().__init__(level=logging.ERROR)
-        self.records: list = []
-    def emit(self, record):
-        if TEST_MODE_ON and len(self.records) < 50:
-            try:
-                self.records.append(f"{record.name}: {record.getMessage()}"[:300])
-            except Exception:
-                pass
-
-test_error_collector = TestErrorCollector()
-logging.getLogger().addHandler(test_error_collector)
 MAINTENANCE_TEXT = (
     "🛠 <b>Технический перерыв</b>\n\n"
     "Бот временно недоступен: идут технические работы. Пожалуйста, загляните немного позже!"
@@ -970,8 +976,8 @@ async def _save_username(uid: int, uname: str):
             if len(_UNAME_CACHE) > 50000:
                 _UNAME_CACHE.clear()
             _UNAME_CACHE[uid] = uname
-    except Exception as e:
-        logging.warning(f"Не удалось запомнить юзернейм {uid}: {e}")
+    except Exception:
+        log_event("username")
 
 # ---------------------------------------------------------------- сценарии: выход в меню, «Назад» и «Отмена»
 from aiogram.methods import SendMessage as _SendMessage
@@ -1107,12 +1113,12 @@ async def setup_bot_commands(bot: Bot):
         # в обычных группах подсказок команд быть не должно: только в чате поддержки
         try:
             await bot.delete_my_commands(scope=BotCommandScopeAllGroupChats())
-        except Exception as _e:
-            logging.warning(f"Не удалось убрать подсказки в группах: {_e}")
+        except Exception:
+            log_event("commands")
         await bot.set_my_commands(admin_commands, scope=BotCommandScopeChat(chat_id=ADMIN_CHAT_ID))
         logging.info("Подсказки команд Telegram успешно зарегистрированы.")
-    except Exception as e:
-        logging.warning(f"Ошибка настройки подсказок команд: {e}")
+    except Exception:
+        log_event("commands")
 
 # Кэш ролей: проверки роли идут почти в каждом обработчике, а база удалённая. Пока ответ свежий (30 с),
 # в БД не ходим. При смене ролей кэш сбрасывается сразу (invalidate_roles), так что изменения видны мгновенно.
@@ -1180,8 +1186,8 @@ async def is_support_member(user_id: int) -> bool:
         return hit
     try:
         member = await bot.get_chat_member(chat_id=ADMIN_CHAT_ID, user_id=user_id)
-    except Exception as e:
-        logging.error(f"Ошибка проверки статуса участника {user_id}: {e}")
+    except Exception:
+        log_event("staff_check")
         return False
     val = member.status in ["creator", "administrator", "member", "restricted"]
     _role_put("sup", user_id, val, ttl=300 if val else 60)   # вопрос к Telegram дорогой: помним дольше
@@ -1295,8 +1301,8 @@ async def alog(actor_id, action: str, target="", details=""):
             "INSERT INTO admin_log (actor_id, action, target, details) VALUES (%s, %s, %s, %s)",
             (int(actor_id) if actor_id else None, str(action)[:40], str(target)[:60] if action.startswith("ticket_") else "", "")
         )
-    except Exception as e:
-        logging.warning(f"Журнал действий: не удалось записать {action}: {e}")
+    except Exception:
+        log_event("audit")
 
 # ----------------------------------------------------------------------
 # УВЕДОМЛЕНИЕ ОБ ОТКРЫТИИ НАБОРА (подписка из бота)
@@ -1313,8 +1319,8 @@ RECRUIT_NOTIFY_KEYS = {"notify_actors": "actor", "notify_operators": "operator",
 async def recruit_sub_has(uid: int, kind: str) -> bool:
     try:
         return bool(await _db_one("SELECT 1 FROM recruit_subs WHERE user_id = %s AND kind = %s", (uid, kind)))
-    except Exception as e:
-        logging.warning(f"Подписка на набор: не удалось прочитать {uid}: {e}")
+    except Exception:
+        log_event("subscriptions")
         return False
 
 async def recruit_sub_set(uid: int, kind: str, on: bool):
@@ -1353,8 +1359,8 @@ async def register_user(user_id: int):
                 cur.execute("INSERT INTO users (user_id) VALUES (%s) ON CONFLICT (user_id) DO NOTHING", (user_id,))
     try:
         await asyncio.to_thread(_query)
-    except Exception as e:
-        logging.error(f"Ошибка регистрации пользователя: {e}")
+    except Exception:
+        log_event("registration")
 
 async def get_all_users_count() -> int:
     def _query():
@@ -1495,8 +1501,8 @@ async def get_ticket_links(ticket_ids: list) -> dict:
                 return {r[0]: _ticket_url(r[1]) for r in cur.fetchall()}
     try:
         return await asyncio.to_thread(_q)
-    except Exception as e:
-        logging.error(f"Ошибка получения ссылок тикетов: {e}")
+    except Exception:
+        log_event("card_link")
         return {}
 
 def ticket_num_html(ticket_id: int, url: str) -> str:
@@ -1516,8 +1522,8 @@ async def mark_ticket_card_closed(ticket_id: int, status_line: str):
                 return cur.fetchone()
     try:
         row = await asyncio.to_thread(_q)
-    except Exception as e:
-        logging.error(f"Тикет #{ticket_id}: не удалось найти карточку: {e}")
+    except Exception:
+        log_event("card_link")
         return
     if not row:
         return
@@ -1536,8 +1542,8 @@ async def mark_ticket_card_closed(ticket_id: int, status_line: str):
             await bot.edit_message_text(chat_id=ADMIN_CHAT_ID, message_id=msg_id, text=html_cut(base + "\n\n" + status_line, 4096), reply_markup=None, parse_mode="HTML")
         else:
             await bot.edit_message_reply_markup(chat_id=ADMIN_CHAT_ID, message_id=msg_id, reply_markup=None)
-    except Exception as e:
-        logging.warning(f"Тикет #{ticket_id}: не удалось обновить карточку ({e}), пробую убрать только кнопки.")
+    except Exception:
+        log_event("edit_card")
         try:
             await bot.edit_message_reply_markup(chat_id=ADMIN_CHAT_ID, message_id=msg_id, reply_markup=None)
         except Exception:
@@ -1555,8 +1561,8 @@ async def user_close_ticket(ticket_id: int, by_offer: bool):
             f"🔒 Заявка №{ticket_id} закрыта пользователем" + (" (поддержка не отвечала более часа)." if by_offer else " (до взятия в работу)."), parse_mode="HTML"
         )
         await map_message(sent.message_id, info[0] if info else 0, ticket_id)
-    except Exception as e:
-        logging.warning(f"Не удалось уведомить админ-чат о закрытии тикета №{ticket_id}: {e}")
+    except Exception:
+        log_event("ticket_staff")
 
 async def is_banned(user_id: int):
     def _query():
@@ -1640,8 +1646,8 @@ async def _ub_reconnect():
         pass
     try:
         await asyncio.wait_for(userbot.connect(), 20)
-    except Exception as e:
-        logging.warning(f"Юзербот: переподключение не удалось: {type(e).__name__}: {e}")
+    except Exception:
+        log_event("userbot_down")
 
 async def _ub_request(label: str, make_coro, attempts: int = 3, on_retry=None):
     """Выполняет запрос юзербота с таймаутом. При обрыве или зависании переподключает клиента и повторяет,
@@ -1663,17 +1669,17 @@ async def _ub_request(label: str, make_coro, attempts: int = 3, on_retry=None):
             res = await asyncio.wait_for(make_coro(), UB_REQUEST_TIMEOUT)
             dt = time.monotonic() - t0
             if dt > 10:
-                logging.warning(f"{label}: запрос к Telegram занял {dt:.0f} с (попытка {i})")
+                log_event("userbot_slow")
             return res
         except FloodWaitError as fw:
             last = fw
             if fw.seconds > 120:
                 raise
-            logging.warning(f"{label}: FloodWait {fw.seconds} с, жду и повторяю (попытка {i}/{attempts})")
+            log_event("limit", number=fw.seconds + 1)
             await asyncio.sleep(fw.seconds + 1)
         except (asyncio.TimeoutError, OSError) as e:
             last = e
-            logging.warning(f"{label}: юзербот завис или потерял связь ({type(e).__name__}) за {time.monotonic() - t0:.0f} с, переподключаю (попытка {i}/{attempts})")
+            log_event("userbot_down")
             await _ub_reconnect()
     raise last if last else RuntimeError(f"{label}: запрос юзербота не удался")
 
@@ -1689,8 +1695,8 @@ async def userbot_keepalive_worker():
                 if not userbot.is_connected():
                     await asyncio.wait_for(userbot.connect(), 20)
                 await asyncio.wait_for(userbot.get_me(), 20)
-            except Exception as e:
-                logging.warning(f"Keepalive: юзербот не отвечает ({type(e).__name__}), переподключаю.")
+            except Exception:
+                log_event("userbot_down")
                 await _ub_reconnect()
         await asyncio.sleep(45)
 
@@ -1943,12 +1949,14 @@ async def dispatch_ticket_to_admin(user_id: int, user, category: str, text: str,
             _card_msg, _card_kind, _link_msg = sent.message_id, "text", sent.message_id
     except Exception:
         # Media may already have reached Telegram. Never delete the ticket or its mappings.
-        logging.exception("Ticket delivery incomplete")
+        log_event("partial", number=ticket_id)
         try:
             sent = await send_recovery_card(ticket_id, card_html)
             _card_msg, _card_kind, _link_msg = sent.message_id, "text", sent.message_id
             await map_message(sent.message_id, user_id, ticket_id)
+            log_event("restored", number=ticket_id)
         except Exception:
+            log_event("deferred", number=ticket_id)
             await _db_exec("UPDATE tickets SET last_unassigned_remind = CURRENT_TIMESTAMP - INTERVAL '2 hours' WHERE ticket_id = %s", (ticket_id,))
             return ticket_id
 
@@ -1961,8 +1969,8 @@ async def dispatch_ticket_to_admin(user_id: int, user, category: str, text: str,
                 )
     try:
         await asyncio.to_thread(_save_card_ref)
-    except Exception as e:
-        logging.error(f"Тикет #{ticket_id}: не удалось сохранить ссылку на карточку: {e}")
+    except Exception:
+        log_event("card_link")
 
     return ticket_id
 
@@ -1978,8 +1986,8 @@ async def start_cmd(message: Message, state: FSMContext, command: CommandObject)
         try:
             if not await is_banned(message.from_user.id):
                 await _promo_redeem_reply(message, payload[6:])
-        except Exception as e:
-            logging.error(f"Ошибка активации промокода по ссылке: {e}", exc_info=True)
+        except Exception:
+            log_event("promo")
 
 WELCOME_DEFAULT = (
     '<tg-emoji emoji-id="5206693654990717395">🔥</tg-emoji>'
@@ -2082,8 +2090,8 @@ async def night_worker():
             await night_tick()
         except asyncio.CancelledError:
             raise
-        except Exception as e:
-            logging.error(f"Ночной чат: {e!r}")
+        except Exception:
+            log_event("night")
         await asyncio.sleep(30)
 
 async def night_kb():
@@ -2225,8 +2233,8 @@ async def welcome_reset(call: CallbackQuery, state: FSMContext):
 async def _start_welcome(message: Message, state: FSMContext):
     try:
         await register_user(message.from_user.id)
-    except Exception as e:
-        logging.error(f"Ошибка при регистрации {message.from_user.id}: {e}")
+    except Exception:
+        log_event("registration")
 
     banned = await is_banned(message.from_user.id)
     if banned:
@@ -2248,16 +2256,16 @@ async def _start_welcome(message: Message, state: FSMContext):
             try:
                 await message.answer_photo(photo=FSInputFile(PHOTO_FILENAME), caption=html_cut(caption, 1024), reply_markup=kb, parse_mode="HTML")
                 return
-            except TelegramBadRequest as e:
-                logging.error(f"Приветствие: Telegram не принял фото/текст ({e})")
+            except TelegramBadRequest:
+                log_event("welcome")
                 continue
-            except Exception as e:
-                logging.error(f"Не удалось отправить локальное фото {PHOTO_FILENAME}: {e}")
+            except Exception:
+                log_event("welcome")
         try:
             await message.answer(text=caption, reply_markup=kb, parse_mode="HTML")
             return
-        except TelegramBadRequest as e:
-            logging.error(f"Приветствие: Telegram не принял текст ({e})")
+        except TelegramBadRequest:
+            log_event("welcome")
     await message.answer("Выберите нужный раздел на клавиатуре ниже.", reply_markup=kb)
 
 @router.message(F.text.in_(btn_texts(BTN_REFRESH)), F.chat.type == "private")
@@ -2407,7 +2415,7 @@ async def toggle_maintenance_callback(call: CallbackQuery):
     MAINTENANCE_ON = not MAINTENANCE_ON
     await set_setting("maintenance_mode", "true" if MAINTENANCE_ON else "false")
     await alog(call.from_user.id, "maintenance", "", "включён" if MAINTENANCE_ON else "выключен")
-    logging.warning(f"Технический перерыв {'ВКЛЮЧЁН' if MAINTENANCE_ON else 'выключен'} пользователем {call.from_user.id}")
+    log_event("maintenance" if MAINTENANCE_ON else "public")
     await call.answer(
         "🛠 Перерыв ВКЛЮЧЁН: бот закрыт для всех, кроме вас." if MAINTENANCE_ON else "🟢 Перерыв выключен, бот работает для всех.",
         show_alert=True
@@ -2626,8 +2634,8 @@ _REF_CFG = {"gate": False}   # обязательная подписка на к
 async def _ref_cfg_load():
     try:
         _REF_CFG["gate"] = True   # обязательная подписка всегда включена
-    except Exception as e:
-        logging.error(f"Не удалось прочитать настройку обязательной подписки: {e}")
+    except Exception:
+        log_event("gate")
     logging.info(f"Обязательная подписка: {'ВКЛ' if _REF_CFG['gate'] else 'выкл'}")
 
 _SUB_CACHE: Dict[int, tuple] = {}
@@ -2636,7 +2644,7 @@ _STAFF_CACHE: Dict[int, tuple] = {}
 _REF_SEEN: set = set()
 
 async def _sub_infra_alert(reason: str):
-    logging.error(f"Проверка подписки на {SUB_CHANNEL} не работает: {reason}")
+    log_event("subscription")
     now = time.time()
     if OWNER_ID and now - _SUB_ALERT["last"] > 3600:
         _SUB_ALERT["last"] = now
@@ -2671,8 +2679,8 @@ async def check_subscription(uid: int, fresh: bool = False):
     except TelegramForbiddenError as e:
         await _sub_infra_alert(type(e).__name__)
         return None
-    except Exception as e:
-        logging.warning(f"Не удалось проверить подписку {uid}: {e}")
+    except Exception:
+        log_event("gate")
         return None
     if len(_SUB_CACHE) > 100000:
         _SUB_CACHE.clear()
@@ -3046,8 +3054,8 @@ async def _promo_hold_pass():
                         "Ввести его снова можно будет только после 00:00 по МСК. Другие промокоды можно вводить в любой момент.",
                         parse_mode="HTML", disable_notification=is_night_time()
                     )
-                except Exception as e:
-                    logging.warning(f"Не удалось уведомить {uid} о снятии промокода: {e}")
+                except Exception:
+                    log_event("promo_dm")
             continue
         if not valid:
             continue
@@ -3073,8 +3081,8 @@ async def _promo_hold_pass():
                     reply_markup=InlineKeyboardMarkup(inline_keyboard=[[IB(text="💎 Платные услуги", callback_data="shop_home")]]),
                     parse_mode="HTML", disable_notification=is_night_time()
                 )
-            except Exception as e:
-                logging.warning(f"Не удалось отправить напоминание о промокоде {uid}: {e}")
+            except Exception:
+                log_event("promo_dm")
 
 async def promo_hold_worker():
     logging.info("Фоновый воркер закрепления промокодов запущен.")
@@ -3082,8 +3090,8 @@ async def promo_hold_worker():
     while True:
         try:
             await _promo_hold_pass()
-        except Exception as err:
-            logging.error(f"Ошибка в promo_hold_worker: {err}", exc_info=True)
+        except Exception:
+            log_event("promo_worker")
         await asyncio.sleep(60)
 
 _PROMO_CANCEL_KB = InlineKeyboardMarkup(inline_keyboard=[[IB(style="danger", text="❌ Отмена", callback_data="shop_promocancel")]])
@@ -3250,8 +3258,8 @@ async def shop_buy(call: CallbackQuery):
         return
     try:
         await _send_shop_invoice(call.from_user.id, t, False, promo)
-    except Exception as e:
-        logging.error(f"Не удалось выставить счёт Stars: {e}")
+    except Exception:
+        log_event("invoice")
         await call.answer("Не удалось выставить счёт. Попробуйте позже.", show_alert=True)
         return
     await call.answer("Счёт отправлен ⬇️")
@@ -3278,8 +3286,8 @@ async def shop_addon_choice(call: CallbackQuery):
     promo = await _best_promo(call.from_user.id, t[1], t[0])
     try:
         await _send_shop_invoice(call.from_user.id, t, take, promo)
-    except Exception as e:
-        logging.error(f"Не удалось выставить счёт Stars (допуслуга): {e}")
+    except Exception:
+        log_event("invoice")
         await call.answer("Не удалось выставить счёт. Попробуйте позже.", show_alert=True)
         return
     await call.answer("Счёт отправлен ⬇️")
@@ -3325,8 +3333,8 @@ async def shop_pre_checkout(q: PreCheckoutQuery):
             await q.answer(ok=False, error_message="Цена изменилась. Откройте услугу заново.")
             return
         await q.answer(ok=True)
-    except Exception as e:
-        logging.error(f"Ошибка pre_checkout: {e}")
+    except Exception:
+        log_event("checkout")
         try:
             await q.answer(ok=False, error_message="Техническая ошибка, попробуйте позже.")
         except Exception:
@@ -3339,16 +3347,16 @@ async def get_main_admin_ids() -> list:
     try:
         rows = await _db_all("SELECT admin_id FROM main_admins")
         ids.update(r[0] for r in rows if r[0])
-    except Exception as e:
-        logging.error(f"Не удалось прочитать главных админов: {e}")
+    except Exception:
+        log_event("admins")
     return list(ids)
 
 async def notify_admins_payment(text: str):
     for aid in await get_main_admin_ids():
         try:
             await bot.send_message(aid, text, parse_mode="HTML")
-        except Exception as e:
-            logging.warning(f"Не удалось отправить уведомление об оплате админу {aid}: {e}")
+        except Exception:
+            log_event("payment_dm")
 
 
 # ---------- «Спасибо проекту»: добровольные донаты Stars ----------
@@ -3414,8 +3422,8 @@ async def _process_donation(message: Message, sp, is_test: bool):
             "INSERT INTO shop_payments (user_id, service_id, tariff_id, service_title, tariff_label, stars, charge_id, status, kind) "
             "VALUES (%s, NULL, NULL, %s, %s, %s, %s, %s, 'donation') ON CONFLICT (charge_id) DO NOTHING RETURNING id",
             (user.id, "Поддержка проекта", "Донат", sp.total_amount, charge_id, "test" if is_test else "paid"))
-    except Exception as e:
-        logging.error(f"Не удалось записать донат {charge_id}: {e}")
+    except Exception:
+        log_event("payment")
         await notify_admins_payment(f"🚨 <b>Донат не записался в базу!</b>\n{get_user_mention(user)} (<code>{user.id}</code>), {sp.total_amount} ⭐\n"
                                     f"Платёж: <code>{html.escape(charge_id)}</code>")
         await message.answer("💖 Спасибо за поддержку!", parse_mode="HTML")
@@ -3461,8 +3469,8 @@ async def _process_shop_payment(message: Message, sp, is_test: bool, state: FSMC
             _pr = await _db_one("SELECT code, percent FROM shop_promos WHERE id = %s", (promo_id,))
             if _pr:
                 promo_code, promo_pct = _pr
-        except Exception as e:
-            logging.error(f"Не удалось прочитать промокод платежа: {e}")
+        except Exception:
+            log_event("promo")
     rec_kind = t[7] if t else None
     rec_grant = None
     svc_title = t[6] if t else "удалённая услуга"
@@ -3476,8 +3484,8 @@ async def _process_shop_payment(message: Message, sp, is_test: bool, state: FSMC
             "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s) ON CONFLICT (charge_id) DO NOTHING RETURNING id",
             (user.id, sid, tid or None, svc_title, label, sp.total_amount, charge_id, "test" if is_test else "paid", addon_title, addon_stars, promo_code, promo_pct, rec_kind, rec_grant)
         )
-    except Exception as e:
-        logging.error(f"Не удалось записать платёж {charge_id}: {e}")
+    except Exception:
+        log_event("payment")
         await notify_admins_payment(
             f"🚨 <b>Оплата Stars не записалась в базу!</b>\nПользователь: {get_user_mention(user)} (<code>{user.id}</code>)\n"
             f"Сумма: {sp.total_amount} ⭐\nПлатёж: <code>{html.escape(charge_id)}</code>\nНужна ручная обработка."
@@ -3492,8 +3500,8 @@ async def _process_shop_payment(message: Message, sp, is_test: bool, state: FSMC
                 "UPDATE shop_promo_users SET used_at = CURRENT_TIMESTAMP WHERE promo_id = %s AND user_id = %s AND used_at IS NULL",
                 (promo_id, user.id)
             )
-        except Exception as e:
-            logging.error(f"Не удалось отметить промокод использованным: {e}")
+        except Exception:
+            log_event("promo")
 
     who = f"{get_user_mention(user)}" + (f" (@{user.username})" if user.username else "") + f", ID <code>{user.id}</code>"
     addon_note = f"\n➕ <b>Доп. услуга: {html.escape(addon_title)}</b> (+{addon_stars} ⭐) — <b>ВЗЯТА</b>" if addon_title else ""
@@ -4053,8 +4061,8 @@ async def _bot_username():
     if not _BOT_USERNAME:
         try:
             _BOT_USERNAME = (await bot.get_me()).username
-        except Exception as e:
-            logging.warning(f"Не удалось получить username бота: {e}")
+        except Exception:
+            log_event("bot_name")
             return None
     return _BOT_USERNAME
 
@@ -4378,8 +4386,8 @@ async def _shopp_create(target, state: FSMContext, max_uses):
             "INSERT INTO shop_promos (code, percent, service_id, expires_at, max_uses, for_user, tariff_id) VALUES (%s, %s, %s, %s, %s, %s, %s) RETURNING id",
             (code, pct, sid or None, expires, max_uses, data.get("fuser") or None, data.get("tid") or None)
         )
-    except Exception as e:
-        logging.error(f"Не удалось создать промокод: {e}")
+    except Exception:
+        log_event("promo")
         await state.clear()
         msg = target.message if isinstance(target, CallbackQuery) else target
         await msg.answer(f"{ICON_CROSS} Не удалось создать промокод (возможно, такой код уже есть).", parse_mode="HTML")
@@ -4435,8 +4443,8 @@ async def shopp_send_personal(call: CallbackQuery):
     kb = InlineKeyboardMarkup(inline_keyboard=[[IB(text="🎟 Активировать", url=link)]]) if link else None
     try:
         await bot.send_message(p[8], text, reply_markup=kb, parse_mode="HTML")
-    except Exception as e:
-        logging.warning(f"Не удалось отправить личный промокод {p[8]}: {e}")
+    except Exception:
+        log_event("promo_dm")
         await call.answer("Не удалось отправить: человек не запускал бота или заблокировал его.", show_alert=True)
         return
     await call.answer("Отправлено человеку ✅", show_alert=True)
@@ -4572,8 +4580,8 @@ async def notify_recruit_open(kind: str, admin_id: int = 0):
     setting, title, _go = RECRUIT_KINDS[kind]
     try:
         rows = await _db_all("SELECT user_id FROM recruit_subs WHERE kind = %s ORDER BY created_at", (kind,))
-    except Exception as e:
-        logging.error(f"Подписки на набор: не удалось прочитать список ({kind}): {e}")
+    except Exception:
+        log_event("subscriptions")
         return
     if not rows:
         return
@@ -4704,8 +4712,8 @@ async def app_pending_exists(uid: int, kind: str) -> bool:
         return bool(await _db_one(
             "SELECT 1 FROM applications_pending WHERE user_id = %s AND kind = %s AND created_at > CURRENT_TIMESTAMP - INTERVAL '7 days'",
             (uid, kind)))
-    except Exception as e:
-        logging.error(f"Ошибка проверки анкеты без решения: {e}")
+    except Exception:
+        log_event("pending")
         return False
 
 async def app_pending_set(uid: int, kind: str):
@@ -4713,14 +4721,14 @@ async def app_pending_set(uid: int, kind: str):
         await _db_exec(
             "INSERT INTO applications_pending (user_id, kind) VALUES (%s, %s) "
             "ON CONFLICT (user_id, kind) DO UPDATE SET created_at = CURRENT_TIMESTAMP", (uid, kind))
-    except Exception as e:
-        logging.error(f"Ошибка записи анкеты без решения: {e}")
+    except Exception:
+        log_event("pending")
 
 async def app_pending_clear(uid: int, kind: str):
     try:
         await _db_exec("DELETE FROM applications_pending WHERE user_id = %s AND kind = %s", (uid, kind))
-    except Exception as e:
-        logging.error(f"Ошибка очистки анкеты без решения: {e}")
+    except Exception:
+        log_event("pending")
 
 _APP_PENDING_TEXT = f"{ICON_WARN} Ваша анкета уже отправлена и ждёт решения. Дождитесь ответа, подать вторую до этого нельзя."
 
@@ -4778,8 +4786,8 @@ async def recruit_summary(kind: str) -> str:
 async def post_recruit_summary(kind: str):
     try:
         await bot.send_message(ADMIN_CHAT_ID, await recruit_summary(kind), parse_mode="HTML")
-    except Exception as e:
-        logging.error(f"Итоги набора не отправлены: {e}")
+    except Exception:
+        log_event("results")
 
 async def recruit_round_bump(kind: str):
     await set_setting(f"{kind}_round", str(await recruit_round(kind) + 1))
@@ -4930,8 +4938,8 @@ async def _recruit_submit_locked(message: Message, state: FSMContext, user):
         try:
             twins = await _db_all("SELECT user_id, kind, msg_id, username, full_name FROM app_history WHERE roblox_id = %s AND user_id <> %s ORDER BY id DESC LIMIT 5",
                                   (int(rb_id), user.id)) or []
-        except Exception as e:
-            logging.error(f"Проверка повтора ника Roblox: {e}")
+        except Exception:
+            log_event("duplicate")
             twins = []
         if twins:
             top += "\n\n🚨 <b>Этот ник Roblox уже указывали другие люди:</b>"
@@ -4943,11 +4951,12 @@ async def _recruit_submit_locked(message: Message, state: FSMContext, user):
     try:
         sent = await _recruit_post_card(kind, user, top, lines, attachments)
     except Exception:
-        logging.exception("Application delivery failed")
+        log_event("application_error", role=kind)
         await app_pending_clear(user.id, kind)
         await message.answer("Отправить анкету не удалось. Повторите ответ на последний вопрос.",
                              reply_markup=questionnaire.keyboard(data))
         return
+    log_event("application", role=kind)
     await state.clear()
     await map_message(sent.message_id, user.id, 0)
     await app_msg_add(sent.message_id, sent.message_id, user.id, kind, "card")
@@ -4955,8 +4964,8 @@ async def _recruit_submit_locked(message: Message, state: FSMContext, user):
         await _db_exec("INSERT INTO app_history (user_id, kind, msg_id, round, username, full_name, roblox_id) VALUES (%s, %s, %s, %s, %s, %s, %s)",
                        (user.id, kind, sent.message_id, await recruit_round(kind), user.username or "", user.full_name or "",
                         int(rb_id) if rb_id else None))
-    except Exception as e:
-        logging.error(f"Не удалось записать историю анкеты: {e}")
+    except Exception:
+        log_event("application_history")
     await message.answer(f"{ICON_CHECK} Ваша анкета успешно отправлена администрации! Ожидайте ответа.{get_night_notice_application()}",
                          reply_markup=await main_keyboard(user.id), parse_mode="HTML")
 
@@ -4984,8 +4993,8 @@ async def _mark_application_decision(call: CallbackQuery, accepted: bool, kind: 
         try:
             await _db_exec("UPDATE app_history SET decided = TRUE, result = %s WHERE msg_id = %s",
                            ("ok" if accepted else "no", call.message.message_id))
-        except Exception as e:
-            logging.error(f"Не удалось отметить решение по анкете: {e}")
+        except Exception:
+            log_event("application_history")
     await call.answer("Заявка принята!" if accepted else "Заявка отклонена!")
     return True
 
@@ -5056,8 +5065,8 @@ class TeamMemberLogger(BaseMiddleware):
                     await _db_exec("INSERT INTO team_events (chat_id, user_id, old_status, new_status, actor_id, actor_name) VALUES (%s, %s, %s, %s, %s, %s)",
                                    (event.chat.id, n.user.id, o.status, n.status, actor.id if actor else None,
                                     (actor.full_name + (f" @{actor.username}" if actor.username else "")) if actor else ""))
-        except Exception as e:
-            logging.error(f"Журнал командной группы: {e}")
+        except Exception:
+            log_event("team_log")
         return await handler(event, data)
 
 dp.chat_member.outer_middleware(TeamMemberLogger())
@@ -5102,9 +5111,9 @@ async def send_rich_team_table(chat_id: int, title: str, rows: list) -> bool:
                 data = await r.json()
         if data.get("ok"):
             return True
-        logging.warning(f"sendRichMessage не принят: {data.get('description')}")
-    except Exception as e:
-        logging.warning(f"sendRichMessage не удался: {e}")
+        log_event("rich")
+    except Exception:
+        log_event("rich")
     return False
 
 async def team_state_short(cid: int, uid: int) -> str:
@@ -5257,8 +5266,8 @@ async def _make_team_link(kind: str, uid: int):
     try:
         await _db_exec("INSERT INTO team_links (link, user_id, kind, chat_id) VALUES (%s, %s, %s, %s) ON CONFLICT (link) DO NOTHING",
                        (inv.invite_link, uid, kind, cid))
-    except Exception as e:
-        logging.error(f"Не удалось записать ссылку в базу: {e}")
+    except Exception:
+        log_event("invite")
     return inv.invite_link, ""
 
 @router.chat_join_request()
@@ -5275,8 +5284,8 @@ async def team_join_request(req: ChatJoinRequest):
         try:
             await _db_exec("INSERT INTO team_joins (owner_id, user_id, kind, username, full_name, result) VALUES (%s, %s, %s, %s, %s, %s)",
                            (owner, who.id, kind, who.username or "", who.full_name or "", result))
-        except Exception as e:
-            logging.error(f"Журнал входов: {e}")
+        except Exception:
+            log_event("team_log")
     auto = (await get_setting("team_autoapprove", "false")) == "true"
     result = ""   # итог пишется в журнал после попытки, а не заранее
     if not auto:
@@ -5405,8 +5414,8 @@ async def recruit_chat_message(message: Message, state: FSMContext):
         for mid in ids or []:
             await app_msg_add(mid, card_id, user.id, kind, "answer")
             await map_message(mid, user.id, 0)
-    except Exception as e:
-        logging.error(f"Ответ по анкете не доставлен: {e}")
+    except Exception:
+        log_event("applicant")
         await message.answer(f"{ICON_CROSS} Не удалось передать ответ, попробуйте ещё раз позже.", parse_mode="HTML")
         return
     await state.clear()
@@ -5439,7 +5448,7 @@ async def recruit_decision(call: CallbackQuery):
         await _send_retry(user_id, text_u, parse_mode="HTML", link_preview_options=LinkPreviewOptions(is_disabled=True))
     except Exception as e:
         delivered, deliver_err = False, type(e).__name__
-        logging.error(f"Решение по анкете не доставлено {user_id}: {e}")
+        log_event("applicant")
     # Стафф всегда получает итог: что создано и дошло ли до человека
     if accepted:
         parts = [f"🔗 Ссылка: {html.escape(link)}" if link else f"⚠️ Ссылку не создал: {html.escape(link_err)}. Добавьте человека вручную."]
@@ -5449,8 +5458,8 @@ async def recruit_decision(call: CallbackQuery):
     try:
         await _send_retry(call.message.chat.id, "\n".join(parts), reply_to_message_id=call.message.message_id, parse_mode="HTML",
                           link_preview_options=LinkPreviewOptions(is_disabled=True))
-    except Exception as e:
-        logging.error(f"Итог по анкете не отправлен стаффу: {e}")
+    except Exception:
+        log_event("results")
 
 @router.callback_query(F.data == "toggle_team_autoapprove")
 async def toggle_team_autoapprove(call: CallbackQuery):
@@ -5622,7 +5631,7 @@ async def wrong_type_question(message: Message):
 # ----------------------------------------------------------------------
 # КНОПКИ УПРАВЛЕНИЯ ТИКЕТАМИ
 # ----------------------------------------------------------------------
-async def sync_claim_card(ticket_id, mention=None):
+async def sync_claim_card(ticket_id, mention=None, *, retry=False):
     """Retry from persisted state, even if the original callback has expired."""
     try:
         row = await _db_one("""
@@ -5662,18 +5671,20 @@ async def sync_claim_card(ticket_id, mention=None):
             UPDATE tickets SET claim_retry_at=NULL, card_msg_id=%s, card_kind=%s
             WHERE ticket_id=%s AND status='active' AND admin_id=%s RETURNING ticket_id
         """, (mid, kind, ticket_id, uid))
+        if saved and (replace or retry):
+            log_event("restored", number=ticket_id)
         if not saved:
             # The ticket closed while Telegram was processing the edit.
             await bot.edit_message_reply_markup(chat_id=ADMIN_CHAT_ID, message_id=mid, reply_markup=None)
             await mark_ticket_card_closed(ticket_id, f"🔒 Заявка №{ticket_id} закрыта")
     except Exception:
-        logging.exception("Ticket card sync deferred")
+        log_event("deferred", number=ticket_id)
 
 
 async def claim_card_worker():
     while True:
         for (tid,) in await due_claims():
-            await sync_claim_card(tid)
+            await sync_claim_card(tid, retry=True)
         await asyncio.sleep(20)
 
 
@@ -5704,7 +5715,7 @@ async def take_ticket_handler(call: CallbackQuery):
     try:
         await call.answer("✅ Заявка взята в работу!")
     except Exception:
-        logging.exception("Claim callback expired")
+        log_event("old_button", number=ticket_id)
     await sync_claim_card(ticket_id, call.from_user.mention_html())
 
     try:
@@ -5713,8 +5724,8 @@ async def take_ticket_handler(call: CallbackQuery):
             f"👨‍💻 <b>Агент #{agent_number}</b> взял вашу заявку <b>№{ticket_id}</b> в работу!\nТеперь вы можете писать сюда сообщения.",
             parse_mode="HTML"
         )
-    except Exception as e:
-        logging.warning(f"Не удалось уведомить пользователя {ticket_info[0]}: {e}")
+    except Exception:
+        log_event("ticket_notify", number=ticket_id)
 
 @router.callback_query(F.data.startswith("reject_"))
 async def reject_ticket_handler(call: CallbackQuery):
@@ -5792,8 +5803,8 @@ async def close_ticket_handler(call: CallbackQuery):
             await call.message.edit_caption(caption=new_content, reply_markup=None, parse_mode="HTML")
         else:
             await call.message.edit_text(text=new_content, reply_markup=None, parse_mode="HTML")
-    except Exception as e:
-        logging.error(f"Ошибка редактирования карточки при закрытии: {e}")
+    except Exception:
+        log_event("edit_card")
         try:
             await call.message.edit_reply_markup(reply_markup=None)
         except Exception:
@@ -5868,8 +5879,8 @@ async def user_mark_solved(call: CallbackQuery):
             ADMIN_CHAT_ID, f"✅ Заявка №{ticket_id} закрыта: пользователь отметил, что вопрос решён.", parse_mode="HTML"
         )
         await map_message(sent.message_id, info[0], ticket_id)
-    except Exception as e:
-        logging.warning(f"Не удалось уведомить админ-чат о решённой заявке №{ticket_id}: {e}")
+    except Exception:
+        log_event("ticket_staff")
     try:
         await call.message.edit_reply_markup(reply_markup=None)
     except Exception:
@@ -5879,8 +5890,8 @@ async def user_mark_solved(call: CallbackQuery):
             call.from_user.id,
             f"{ICON_CHECK} Рады, что вопрос решён! Заявка <b>№{ticket_id}</b> закрыта.", parse_mode="HTML"
         )
-    except Exception as e:
-        logging.warning(f"Не удалось отправить оценку по заявке №{ticket_id}: {e}")
+    except Exception:
+        log_event("rating")
 
 # ----------------------------------------------------------------------
 # ДИАЛОГ В ЛС С ПОЛЬЗОВАТЕЛЕМ (ОТПРАВКА В ТЕМУ ПОДДЕРЖКИ)
@@ -5902,8 +5913,8 @@ async def user_private_message(message: Message, state: FSMContext):
         header = f"📩 <b>Сообщение по заявке №{active_ticket[0]} от {user_mention} | ID: <code>{message.from_user.id}</code>:</b>"
         try:
             ids = await relay_message(message, ADMIN_CHAT_ID, header, message.text or message.caption or "")
-        except Exception as e:
-            logging.error(f"Заявка №{active_ticket[0]}: не удалось переслать сообщение игрока ({_ctype(message)}): {e}")
+        except Exception:
+            log_event("relay")
             try:
                 await bot.send_message(ADMIN_CHAT_ID, header + f"\n\n⚠️ Вложение ({_ctype(message)}) переслать не удалось. Игрок его отправил, напишите ему в личку, если нужно.\n"
                                        + html.escape(message.text or message.caption or ""), parse_mode="HTML")
@@ -6125,7 +6136,7 @@ async def cmd_admin_note(message: Message):
     try:
         note_id = await add_user_note(user_id, note_content, author_str)
     except Exception as e:
-        logging.error(f"Ошибка сохранения заметки: {e}")
+        log_event("note")
         await message.answer(f"❌ Ошибка сохранения в базе данных: {type(e).__name__}")
         return
 
@@ -6208,14 +6219,14 @@ async def cmd_news_broadcast(message: Message):
                 else:
                     await target_msg.copy_to(chat_id=user_id)
                 success += 1
-            except Exception as ex_retry:
-                logging.error(f"Ошибка повторной отправки пользователю {user_id}: {ex_retry}")
+            except Exception:
+                log_event("broadcast")
                 errors += 1
-        except TelegramBadRequest as ex_bad:
-            logging.error(f"Невозможно доставить пользователю {user_id} (BadRequest): {ex_bad}")
+        except TelegramBadRequest:
+            log_event("broadcast")
             errors += 1
-        except Exception as ex_other:
-            logging.error(f"Неизвестная ошибка отправки пользователю {user_id}: {ex_other}")
+        except Exception:
+            log_event("broadcast")
             errors += 1
 
     await status_msg.edit_text(
@@ -6431,10 +6442,10 @@ async def handle_admin_group_messages(message: Message):
                             reply_markup=None,
                             parse_mode="HTML"
                         )
-                    except Exception as e:
-                        logging.error(f"Не удалось обновить подпись карточки: {e}")
-                except Exception as e:
-                    logging.error(f"Не удалось обновить текст карточки: {e}")
+                    except Exception:
+                        log_event("edit_card")
+                except Exception:
+                    log_event("edit_card")
 
         try:
             await bot.delete_message(chat_id=ADMIN_CHAT_ID, message_id=replied_msg_id)
@@ -6480,7 +6491,7 @@ async def handle_admin_group_messages(message: Message):
                 try:
                     await message.react([{"type": "emoji", "emoji": "👍"}])
                 except Exception:
-                    logging.exception("Reaction failed")
+                    log_event("reaction")
                 await tlog(ticket_id, "admin", message.from_user.id, text or "", media=("" if message.text else _ctype(message)))
             except Exception as e:
                 await message.answer(f"❌ Ошибка отправки ({type(e).__name__})")
@@ -6507,9 +6518,11 @@ async def userbot_watchdog_worker():
                     err = type(e).__name__
                 now = time.time()
                 if err:
-                    logging.error(f"Сторож: юзербот не работает: {err}")
-                    if OWNER_ID and (not _userbot_alert["bad"] or now - _userbot_alert["last"] > 6 * 3600):
-                        _userbot_alert["bad"], _userbot_alert["last"] = True, now
+                    if not _userbot_alert["bad"]:
+                        log_event("session" if "USER_SESSION_STRING" in err else "userbot_down")
+                    _userbot_alert["bad"] = True
+                    if OWNER_ID and now - _userbot_alert["last"] > 6 * 3600:
+                        _userbot_alert["last"] = now
                         try:
                             await _notify_ops(
                                 f"⚠️ <b>Юзербот не работает.</b>\n<code>{html.escape(err[:300])}</code>\n"
@@ -6519,14 +6532,15 @@ async def userbot_watchdog_worker():
                         except Exception:
                             pass
                 elif _userbot_alert["bad"]:
-                    _userbot_alert["bad"] = False
+                    log_event("userbot_ok")
+                    _userbot_alert.update(bad=False, last=0.0)
                     if OWNER_ID:
                         try:
                             await _notify_ops("✅ Юзербот снова работает.")
                         except Exception:
                             pass
-        except Exception as err2:
-            logging.error(f"Ошибка в userbot_watchdog_worker: {err2}")
+        except Exception:
+            log_event("watchdog")
         await asyncio.sleep(600)
 
 # ----------------------------------------------------------------------
@@ -6548,8 +6562,8 @@ async def _staff_general(text: str, silent: bool = False) -> bool:
         await bot.send_message(ADMIN_CHAT_ID, text, parse_mode="HTML", disable_notification=silent,
                                link_preview_options=LinkPreviewOptions(is_disabled=True))
         return True
-    except Exception as e:
-        logging.warning(f"Не удалось написать в основную тему чата стаффа: {e}")
+    except Exception:
+        log_event("notify")
         return False
 
 async def _startup_report():
@@ -6576,8 +6590,8 @@ async def _notify_ops(text: str) -> bool:
         try:
             await bot.send_message(aid, text, parse_mode="HTML")
             ok = True
-        except Exception as e:
-            logging.warning(f"Не удалось написать {aid}: {e}")
+        except Exception:
+            log_event("notify")
     return ok
 
 def _err_register(exc):
@@ -6615,8 +6629,8 @@ async def _notify_owner(text: str) -> bool:
     try:
         await bot.send_message(OWNER_ID, text, parse_mode="HTML")
         return True
-    except Exception as e:
-        logging.warning(f"Не удалось написать владельцу: {e}")
+    except Exception:
+        log_event("notify")
         return False
 
 async def health_watchdog_worker():
@@ -6635,8 +6649,8 @@ async def health_watchdog_worker():
                     f"ℹ️ <b>Бот снова запущен.</b>\nОн не работал примерно <b>{_fmt_minutes(gap)}</b> (с {started} по МСК). "
                     "Это перезапуск или сбой: отложенные публикации, которые не успели выйти, восстановлены."
                 )
-    except Exception as e:
-        logging.warning(f"Сторож здоровья: не удалось прочитать прошлый сигнал: {e}")
+    except Exception:
+        log_event("heartbeat")
     while True:
         try:
             reason = await _health_check_once()
@@ -6645,9 +6659,13 @@ async def health_watchdog_worker():
             if reason:
                 if _health["bad_since"] is None:
                     _health["bad_since"] = now
+                if _health["reason"] != reason:
+                    log_event("tg_down" if reason.startswith("Telegram") else "db_down")
                 _health["reason"] = reason
-                logging.warning(f"Сторож здоровья: {reason}")
                 if not _health["alerted"] and now - _health["bad_since"] >= HEALTH_ALERT_AFTER:
+                    if not _health.get("long_logged"):
+                        log_event("tg_long" if reason.startswith("Telegram") else "db_long")
+                        _health["long_logged"] = True
                     if await _notify_ops(f"⚠️ <b>Проблема с ботом уже {_fmt_minutes(now - _health['bad_since'])}:</b> {html.escape(reason)}."):
                         _health["alerted"] = True
                         await alog(None, "incident", "", reason)
@@ -6655,16 +6673,17 @@ async def health_watchdog_worker():
                 _health["last_ok"] = now
                 if _health["bad_since"] is not None:
                     dur = now - _health["bad_since"]
+                    log_event("healthy", number=max(1, round(dur)))
                     if _health["alerted"] or dur >= HEALTH_ALERT_AFTER:
                         await _notify_ops(f"✅ <b>Бот снова в порядке.</b> Сбой длился {_fmt_minutes(dur)} ({html.escape(_health['reason'])}).")
                         await alog(None, "incident", "", f"восстановлено, сбой длился {_fmt_minutes(dur)}")
-                    _health.update(bad_since=None, reason="", alerted=False)
+                    _health.update(bad_since=None, reason="", alerted=False, long_logged=False)
                 await set_setting("last_heartbeat", str(int(now)))
                 if now - _LOG_PRUNE["t"] > 3600:
                     _LOG_PRUNE["t"] = now
                     await _db_exec(f"DELETE FROM admin_log WHERE ts < CURRENT_TIMESTAMP - INTERVAL '{int(ALOG_KEEP_DAYS)} days'")
-        except Exception as e:
-            logging.error(f"Ошибка в health_watchdog_worker: {e}", exc_info=True)
+        except Exception:
+            log_event("watchdog")
         await asyncio.sleep(60)
 
 
@@ -6695,8 +6714,8 @@ async def channel_stats_worker():
     while True:
         try:
             await _chan_snapshot()
-        except Exception as err:
-            logging.warning(f"Аналитика канала: снимок не записан: {err}")
+        except Exception:
+            log_event("stats")
         await asyncio.sleep(3600)
 
 async def channel_analytics(force: bool = False) -> dict:
@@ -6827,7 +6846,7 @@ async def _on_widget_query(wq: dict):
     answer = f"pong, {who}, {datetime.now(MSK_TZ).strftime('%H:%M:%S')} МСК" if data == "ping" else "неизвестный запрос"
     ok, res = await _bot_api_raw("answerWidgetQuery", {"widget_query_id": qid, "data": answer[:200]})
     if not ok:
-        logging.warning(f"answerWidgetQuery: {res}")
+        log_event("widget")
 
 
 class WidgetQueryMiddleware(BaseMiddleware):
@@ -6984,8 +7003,8 @@ async def load_emoji_pack_setting():
             if ids:
                 _apply_pack_ids(ids)
                 logging.info(f"Пак тгп-эмодзи подключён: {len(ids)} эмодзи.")
-    except Exception as e:
-        logging.warning(f"Пак тгп-эмодзи не загружен: {e}")
+    except Exception:
+        log_event("pack")
 
 
 async def _tg_call(method: str, fields: dict, files: dict = None, ctype: str = "image/png"):
@@ -7066,8 +7085,8 @@ async def _sync_one(folder: str, force: bool):
         try:
             await _tg_call("setStickerSetTitle", {"name": pack, "title": title})
             title_changed = True
-        except Exception as e:
-            logging.warning(f"Название пака не изменено: {e}")
+        except Exception:
+            log_event("pack")
     added = replaced = deleted = 0
     errors = []
     todo_rep, stale, have = [], [], {}
@@ -7178,7 +7197,7 @@ async def emoji_pack_autosync():
         else:
             logging.info("Пак тгп-эмодзи актуален (изменений и новых ошибок нет).")
     except Exception as e:
-        logging.warning(f"Автообновление пака не удалось: {e}")
+        log_event("pack")
         text = f"{ICON_WARN} Автообновление пака эмодзи не удалось: {type(e).__name__}"
         try:
             sig = hashlib.sha1(text.encode()).hexdigest()
@@ -7256,8 +7275,8 @@ async def reminder_worker():
                         "Если вопрос уже неактуален или вы хотите создать новую заявку, вы можете закрыть эту самостоятельно.",
                         parse_mode="HTML", reply_markup=user_force_close_kb(o_id)
                     )
-                except Exception as e:
-                    logging.warning(f"Не удалось предложить закрыть тикет №{o_id}: {e}")
+                except Exception:
+                    log_event("reminder")
                 def _mark_offered(o_id=o_id):
                     with get_db() as conn:
                         with conn.cursor() as cur:
@@ -7285,8 +7304,8 @@ async def reminder_worker():
                             with conn.cursor() as cur:
                                 cur.execute("UPDATE tickets SET last_unassigned_remind = CURRENT_TIMESTAMP WHERE ticket_id = %s", (t_id,))
                     await asyncio.to_thread(_update_last_remind)
-                except Exception as e:
-                    logging.error(f"Ошибка отправки напоминания о заявке №{t_id}: {e}")
+                except Exception:
+                    log_event("reminder")
 
             for t_id, adm_id, u_id, mins, agent_no, last_act, was_reminded in idle_tickets:
                 if last_act == 'admin':
@@ -7316,8 +7335,8 @@ async def reminder_worker():
                             await asyncio.to_thread(_mark_blocked)
                         except Exception:
                             pass
-                    except Exception as e:
-                        logging.error(f"Ошибка отправки напоминания пользователю по тикету №{t_id}: {e}")
+                    except Exception:
+                        log_event("reminder")
                 else:
                     if quiet_hours:
                         continue
@@ -7352,8 +7371,8 @@ async def reminder_worker():
                                         WHERE ticket_id = %s
                                     """, (t_id,))
                         await asyncio.to_thread(_mark_admin_reminded)
-                    except Exception as e:
-                        logging.error(f"Ошибка отправки напоминания хелперу по тикету №{t_id}: {e}")
+                    except Exception:
+                        log_event("reminder")
 
             for t_id, u_id, adm_id, c_txt in expired_active:
                 try:
@@ -7371,11 +7390,11 @@ async def reminder_worker():
                         f"⏱ <b>Тикет №{t_id} автоматически закрыт</b> (пользователь не отвечал более 24 часов).",
                         parse_mode="HTML"
                     )
-                except Exception as ex:
-                    logging.error(f"Ошибка автозакрытия тикета №{t_id}: {ex}")
+                except Exception:
+                    log_event("auto_close")
 
-        except Exception as err:
-            logging.error(f"Ошибка в цикле reminder_worker: {err}")
+        except Exception:
+            log_event("reminders")
 
         await asyncio.sleep(60)
 
@@ -7387,11 +7406,12 @@ async def global_error_handler(event):
     exc = event.exception
     upd = event.update
     text = str(exc).lower()
-    logging.error(f"Необработанная ошибка: {exc!r}", exc_info=exc)
     if isinstance(exc, TelegramBadRequest) and ("not modified" in text or "query is too old" in text or "query id is invalid" in text):
         return True
     if isinstance(exc, TelegramNetworkError):
-        return True   # разовый сбой сети до Telegram: уже записан в лог, пугать людей и стафф ни к чему
+        log_event("network")
+        return True
+    log_event("update")
     _err_register(exc)
     try:
         if upd.message and upd.message.chat.type == "private":
@@ -7445,14 +7465,14 @@ async def main():
     MAINTENANCE_ON = (await get_setting("maintenance_mode", "false")) == "true"
     await _ref_cfg_load()
     if MAINTENANCE_ON:
-        logging.warning("Бот запущен в режиме ТЕХНИЧЕСКОГО ПЕРЕРЫВА (включён ранее).")
+        log_event("maintenance")
     try:
         import punish
         punish.setup(dp, bot, is_main_admin, resolve_username)
         logging.info("Ручные наказания (бан/мут) подключены.")
         _su("Бан и мут командами", True)
     except Exception as e:
-        logging.error(f"Ручные наказания не подключены: {e}")
+        log_event("punish")
         _su("Бан и мут командами", False, e)
     try:
         import antiraid
@@ -7461,7 +7481,7 @@ async def main():
         logging.info("Антирейд подключён.")
         _su("Антирейд", True)
     except Exception as e:
-        logging.error(f"Антирейд не подключён: {e}")
+        log_event("raid")
         _su("Антирейд", False, e)
     health_runner = await web_server()
     await setup_bot_commands(bot)
@@ -7472,15 +7492,14 @@ async def main():
         try:
             await userbot.connect()
             if not await userbot.is_user_authorized():
-                logging.error("Юзербот не авторизован: сессия недействительна. Создайте новую USER_SESSION_STRING. Публикации через юзербота отключены.")
+                log_event("session")
                 _su("Юзербот", False, "сессия недействительна, нужна новая USER_SESSION_STRING")
             else:
-                me = await userbot.get_me()
-                _un = telethon_primary_username(me)
-                logging.info(f"Premium-юзербот успешно запущен под аккаунтом: {me.first_name} (@{_un})")
+                await userbot.get_me()
+                log_event("userbot_on")
                 _su("Юзербот", True)
         except Exception as e:
-            logging.error(f"Не удалось запустить юзербота: {e}")
+            log_event("userbot_down")
             _su("Юзербот", False, e)
 
     spawn(_supervised(claim_card_worker))
@@ -7493,16 +7512,19 @@ async def main():
     spawn(_supervised(userbot_keepalive_worker))
     for _try in range(1, 7):   # Telegram может на минуту отдать Bad Gateway: ждём и повторяем
         try:
-            me_bot = await bot.get_me()
+            await bot.get_me()
             await bot.delete_webhook(drop_pending_updates=False)   # вебхук мешал бы polling
-            logging.info(f"Бот @{me_bot.username} проверен, начинаю получать сообщения.")
+            log_event("prepare")
             break
         except Exception as e:
-            logging.error(f"НЕ УДАЛОСЬ связаться с Telegram Bot API (попытка {_try}/6; проверьте BOT_TOKEN/сеть): {e}")
-            if "Unauthorized" in str(e):
+            if isinstance(e, TelegramUnauthorizedError) or "Unauthorized" in str(e):
+                log_event("token")
                 break
+            if _try < 6:
+                log_event("connect", number=_try)
+            else:
+                log_event("webhook")
             await asyncio.sleep(min(5 * _try, 20))
-    logging.info("Бот успешно запущен и готов к работе!")
     spawn(_startup_report())
 
     try:
@@ -7518,7 +7540,11 @@ async def main():
             except Exception as e:
                 _fails = 1 if time.monotonic() - _t0 > 120 else _fails + 1
                 _wait = min(5 * _fails, 60)
-                logging.error(f"Polling прервался ({type(e).__name__}: {e}). Перезапуск через {_wait} с.")
+                bot.session._poll_status = "poll_error"
+                if isinstance(e, TelegramUnauthorizedError):
+                    log_event("token")
+                else:
+                    log_event("poll_retry", number=_wait)
                 await asyncio.sleep(_wait)
     finally:
         await health_runner.cleanup()
