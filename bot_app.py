@@ -40,6 +40,8 @@ from telethon.errors import FloodWaitError
 # ----------------------------------------------------------------------
 from database import get_db, _db_exec, _db_one, _db_all
 from health import _health, web_server
+import question_editor as editor
+import questionnaire
 from tickets import (
     create_ticket, reject_pending, retry_missing_cards,
     touch_ticket,
@@ -975,7 +977,7 @@ async def _save_username(uid: int, uname: str):
 from aiogram.methods import SendMessage as _SendMessage
 from aiogram.fsm.storage.base import StorageKey as _StorageKey
 
-_FLOW_EXCLUDE = ("BlStates:",)   # у них свои кнопки отмены или заказ нельзя «отменить» общей кнопкой
+_FLOW_EXCLUDE = ("BlStates:", "QuestionEditor:", "RecruitStates:answering")   # у них свои кнопки отмены или заказ нельзя «отменить» общей кнопкой
 _FLOW_HIST = {}     # uid -> стек предыдущих состояний сценария
 _FLOW_PROMPT = {}   # (uid, состояние) -> последний вопрос (текст, parse_mode), чтобы «Назад» его показал снова
 
@@ -1798,10 +1800,11 @@ async def recruit_kb():
     def _st(v):
         return ("🟢", "открыт") if v == "true" else ("🔴", "закрыт")
     rows = []
-    for kind, (setting, title, _go) in RECRUIT_KINDS.items():
+    for kind, (setting, _title, _go) in RECRUIT_KINDS.items():
         ic, word = _st(await get_setting(setting, "false"))
         # кружок стоит первым: в таком случае он становится тгп-иконкой кнопки
-        rows.append([IB(text=f"{ic} {title}: {word}", callback_data=f"toggle_recruit_{kind}")])
+        rows.append([IB(text=f"{ic} {RECRUIT_FORMS[kind]['title']} · {word}", callback_data=f"toggle_recruit_{kind}"),
+                     IB(text="✏️ Вопросы", callback_data=f"qe:open:{kind}")])
     rows.append([IB(text="🔙 Назад", callback_data="adm_access")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
@@ -2284,7 +2287,7 @@ async def back_to_admin_panel(call: CallbackQuery):
 async def adm_recruit_screen(call: CallbackQuery):
     if not await is_main_admin(call.from_user.id): return
     await call.message.edit_text(
-        "📝 <b>Наборы</b>\n\nВключайте и выключайте приём заявок. 🟢 открыт, 🔴 закрыт.\n"
+        "📝 <b>Наборы</b>\n\nСлева — открыть или закрыть набор. Справа — изменить вопросы.\n"
         f"🔔 Ждут открытия: актёры {await recruit_sub_count('actor')}, операторы {await recruit_sub_count('operator')}, ведущие {await recruit_sub_count('host')}, творческие {await recruit_sub_count('creative')}. "
         "Когда включите набор, им уйдёт разовое уведомление.",
         reply_markup=await recruit_kb(), parse_mode="HTML"
@@ -4566,7 +4569,7 @@ async def notify_recruit_open(kind: str, admin_id: int = 0):
     """Набор открыли: один раз пишем подписчикам. Если набор успели снова закрыть, остальные подписки остаются до следующего раза."""
     if kind not in RECRUIT_KINDS:
         return
-    setting, title, go = RECRUIT_KINDS[kind]
+    setting, title, _go = RECRUIT_KINDS[kind]
     try:
         rows = await _db_all("SELECT user_id FROM recruit_subs WHERE kind = %s ORDER BY created_at", (kind,))
     except Exception as e:
@@ -4574,10 +4577,9 @@ async def notify_recruit_open(kind: str, admin_id: int = 0):
         return
     if not rows:
         return
-    uname = await _bot_username()
-    kb = None
-    if uname:
-        kb = InlineKeyboardMarkup(inline_keyboard=[[IB(text="📝 Подать заявку", url=f"https://t.me/{uname}?start={go}")]])
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [IB(text="📝 Подать заявку", callback_data=f"recopen_{kind}")]
+    ])
     text = (f"🟢 <b>{html.escape(title)} открыт!</b>\n\nМожно подавать заявку, нажмите кнопку ниже.\n"
             "<i>Это разовое уведомление. Чтобы получить следующее, подпишитесь снова в боте.</i>")
     sent = failed = 0
@@ -4612,25 +4614,16 @@ async def notify_recruit_open(kind: str, admin_id: int = 0):
 # ----------------------------------------------------------------------
 # НАБОРЫ: АКТЁР, ОПЕРАТОР, ПРОВОДЯЩИЙ
 # ----------------------------------------------------------------------
-# Анкета устроена как список шагов (RECRUIT_FORMS):
-# чтобы добавить вопрос, достаточно дописать шаг в нужный набор.
-#   type "text"   : текстовый ответ
-#   type "photos" : фото, нужно не меньше "min" штук (человек присылает их и жмёт «Готово»)
-#   type "video"  : одно видео не короче "min_seconds" секунд
-# "prompt": текст вопроса; пока None, показывается короткая подсказка по умолчанию.
+# Исходные анкеты используются до первой публикации в редакторе.
 ACTOR_MIN_PHOTOS = 3              # актёр: минимум фото
 OPERATOR_MIN_VIDEO_SECONDS = 25   # оператор: минимальная длина видео
-RECRUIT_MAX_PHOTOS = 10           # больше фото в одной анкете не принимаем
-RECRUIT_MAX_VIDEOS = 5            # больше видео в одной анкете не принимаем
-_REC_LOCKS: Dict[int, "asyncio.Lock"] = {}     # по человеку: альбом приходит пачкой сообщений одновременно
-_REC_LASTKB: Dict[int, int] = {}               # id последнего сообщения с «Готово»: у прошлого кнопку снимаем
-_REC_TOKEN: Dict[int, int] = {}                # номер последнего медиа: ответ шлёт только последнее сообщение альбома
+_REC_LOCKS: Dict[int, asyncio.Lock] = {}
 
 RECRUIT_FORMS = {
     "actor": {"title": "Актёр",
         "intro": ("<b>Требования:</b>\n"
                   "• быть подписанным на наш ТГК и ТТ;\n"
-                  f"• скинуть минимум {ACTOR_MIN_PHOTOS} разных скина (можно из Roblox или Brookhaven);\n"
+                  "• показать разные скины из Roblox или Brookhaven;\n"
                   "• иметь свободное время и желание сниматься в проектах."),
         "steps": [
         {"key": "name", "type": "text", "label": "Псевдоним или имя", "prompt": "Псевдоним или ваше имя"},
@@ -4641,7 +4634,7 @@ RECRUIT_FORMS = {
          "follow": "В каком проекте или команде?"},
         {"key": "before", "type": "text", "label": "Были у нас раньше", "prompt": "Были раньше у нас?"},
         {"key": "skins", "type": "photos", "label": "Скины", "min": ACTOR_MIN_PHOTOS,
-         "prompt": f"Покажите ваши скины: пришлите не меньше {ACTOR_MIN_PHOTOS} фото (не больше {RECRUIT_MAX_PHOTOS}) и нажмите «Готово»."},
+         "prompt": "Покажите ваши скины."},
         {"key": "style", "type": "text", "label": "Стиль в Roblox", "prompt": "Какой у вас стиль в Roblox?"},
         {"key": "free", "type": "text", "label": "Как часто свободны", "prompt": "Как часто вы свободны?"},
         {"key": "priority", "type": "text", "label": "Отложит дела ради съёмок", "prompt": "Вы сможете откладывать свои дела ради съёмок?"},
@@ -4658,9 +4651,9 @@ RECRUIT_FORMS = {
         {"key": "other", "type": "yesno", "label": "Другой проект или команда", "prompt": "Состоите в другом проекте или команде?",
          "follow": "В каком проекте или команде?"},
         {"key": "video", "type": "video", "label": "Видео", "min_seconds": OPERATOR_MIN_VIDEO_SECONDS,
-         "prompt": "Пришлите запись от 30 секунд в Brookhaven на публичном сервере с людьми (видео, не файлом)."},
+         "suggested_seconds": 30, "prompt": "Пришлите запись в Brookhaven на публичном сервере с людьми (видео, не файлом)."},
     ]},
-    # на будущее: набор выключен и скрыт, вопросов пока нет (только ник Roblox, остальное допишем)
+    # Скрыт до первой публикации анкеты главным администратором.
     "creative": {"title": "Творческая личность", "hidden": True, "steps": [
         {"key": "roblox", "type": "text", "label": "Ник в Roblox", "roblox": True, "prompt": "Ваш ник в Roblox. Нужен именно основной ник (username), а не отображаемое имя (display name). Он есть в профиле под отображаемым именем со знаком @."},
     ]},
@@ -4705,9 +4698,6 @@ async def roblox_lookup(name: str):
             return int(u["id"]), u["name"]
     return None
 
-def roblox_link(uid) -> str:
-    return f"https://www.roblox.com/users/{uid}/profile"
-
 async def app_pending_exists(uid: int, kind: str) -> bool:
     """Есть ли у человека анкета этого типа без решения (старше 7 суток не считаем: карточку могли потерять)."""
     try:
@@ -4751,31 +4741,22 @@ async def app_msg_add(msg_id: int, card_id: int, user_id: int, kind: str = "", r
 async def app_msg_get(msg_id: int):
     return await _db_one("SELECT card_id, user_id, kind, role FROM app_msgs WHERE msg_id = %s", (msg_id,))
 
-def _recruit_step_prompt(form: dict, step: dict) -> str:
-    """Текст шага. Пока тексты не написаны, показывается короткая подсказка по типу шага."""
-    if step.get("prompt"):
-        return step["prompt"]
-    if step["type"] == "photos":
-        return (f"📷 Пришлите фото (не меньше {step.get('min', 1)}, не больше {RECRUIT_MAX_PHOTOS}). "
-                "Когда отправите все, нажмите «Готово».")
-    if step["type"] == "video":
-        return (f"🎬 Пришлите видео (каждое не короче {step.get('min_seconds', 1)} сек, можно несколько, не больше {RECRUIT_MAX_VIDEOS}). "
-                "Именно видео, не файлом. Когда отправите все, нажмите «Готово».")
-    return "Ваш ответ:"
+@router.callback_query(F.data.startswith("qe:"))
+async def edit_recruit_questions(call: CallbackQuery, state: FSMContext):
+    if not call.message or call.message.chat.type != "private" or not await is_main_admin(call.from_user.id):
+        return await call.answer("Только для главных администраторов в личных сообщениях.", show_alert=True)
+    async with _REC_LOCKS.setdefault(call.from_user.id, asyncio.Lock()):
+        await editor.navigate(call, state, RECRUIT_FORMS, adm_recruit_screen)
 
-def _recruit_done_kb():
-    return InlineKeyboardMarkup(inline_keyboard=[[IB(text="✅ Готово", callback_data="rec_done")]])
 
-async def _recruit_ask(message: Message, kind: str, idx: int):
-    form = RECRUIT_FORMS[kind]
-    step = form["steps"][idx]
-    kb = None   # «Готово» появляется только после первого принятого фото или видео
-    if step["type"] == "yesno":
-        kb = InlineKeyboardMarkup(inline_keyboard=[[IB(text="✅ Да", callback_data="recyn_yes"), IB(text="❌ Нет", callback_data="recyn_no")]])
-    text = _recruit_step_prompt(form, step)
-    if idx == 0 and form.get("intro"):
-        text = form["intro"] + "\n\n" + text
-    await message.answer(text, reply_markup=kb, parse_mode="HTML")
+@router.message(editor.QuestionEditor.editing, F.chat.type == "private")
+async def edit_recruit_input(message: Message, state: FSMContext):
+    if not await is_main_admin(message.from_user.id):
+        return await state.clear()
+    async with _REC_LOCKS.setdefault(message.from_user.id, asyncio.Lock()):
+        if await state.get_state() == editor.QuestionEditor.editing.state:
+            await editor.receive(message, state)
+
 
 async def recruit_round(kind: str) -> int:
     """Номер «открытия» набора: растёт каждый раз, когда набор включают заново."""
@@ -4823,14 +4804,13 @@ async def _recruit_start(kind: str, message: Message, state: FSMContext, user=No
     if await app_pending_exists(uid, kind):
         await message.answer(_APP_PENDING_TEXT, parse_mode="HTML")
         return
-    form = RECRUIT_FORMS[kind]
+    form, _ = await editor.load(kind, RECRUIT_FORMS)
     if not form["steps"] or form.get("hidden"):
         await message.answer(f"{ICON_WARN} Анкета для набора «{html.escape(form['title'])}» пока не готова. Загляните позже.", parse_mode="HTML")
         return
     await state.clear()
     await state.set_state(RecruitStates.answering)
-    await state.update_data(rk=kind, ri=0, ra={}, rphotos=[], rvideos=[])
-    await _recruit_ask(message, kind, 0)
+    await questionnaire.ask(message, state, dict(rk=kind, rform=form, responses={}), 0)
 
 async def start_actor_apply(message: Message, state: FSMContext):
     await _recruit_start("actor", message, state)
@@ -4852,7 +4832,12 @@ async def recruit_menu(message: Message, state: FSMContext):
     if await is_banned(uid):
         return
     await state.clear()
-    opened = [(k, v[1]) for k, v in RECRUIT_KINDS.items() if RECRUIT_FORMS[k]["steps"] and not RECRUIT_FORMS[k].get("hidden") and await get_setting(v[0], "false") == "true"]
+    opened = []
+    for k, v in RECRUIT_KINDS.items():
+        if await get_setting(v[0], "false") == "true":
+            form, _ = await editor.load(k, RECRUIT_FORMS)
+            if form["steps"] and not form.get("hidden"):
+                opened.append((k, v[1]))
     if not opened:
         await message.answer(f"{ICON_LOCK} Сейчас все наборы закрыты. Следите за новостями.", parse_mode="HTML")
         return
@@ -4862,249 +4847,59 @@ async def recruit_menu(message: Message, state: FSMContext):
 @router.callback_query(F.data.regexp(r"^recopen_(actor|operator|host|creative)$"))
 async def recruit_menu_pick(call: CallbackQuery, state: FSMContext):
     await call.answer()
-    await _recruit_start(call.data.split("_", 1)[1], call.message, state, user=call.from_user)
+    async with _REC_LOCKS.setdefault(call.from_user.id, asyncio.Lock()):
+        await _recruit_start(call.data.split("_", 1)[1], call.message, state, user=call.from_user)
 
 _RECRUIT_STARTERS = {"actor": start_actor_apply, "operator": start_operator_apply, "host": start_host_apply, "creative": start_creative_apply}
 
-async def _recruit_advance(message: Message, state: FSMContext, user):
-    """Шаг принят: идём к следующему или отправляем анкету."""
-    data = await state.get_data()
-    kind, idx = data["rk"], int(data["ri"]) + 1
-    form = RECRUIT_FORMS[kind]
-    if idx < len(form["steps"]):
-        await state.update_data(ri=idx)
-        await _recruit_ask(message, kind, idx)
-        return
-    await _recruit_submit(message, state, user)
+@router.callback_query(F.data.startswith("qa:"))
+async def recruit_button(call: CallbackQuery, state: FSMContext):
+    async with _REC_LOCKS.setdefault(call.from_user.id, asyncio.Lock()):
+        await questionnaire.button(call, state, await state.get_data(), _recruit_submit_locked, flow_cancel)
 
-@router.callback_query(RecruitStates.answering, F.data.regexp(r"^recyn_(yes|no)$"))
-async def recruit_yesno(call: CallbackQuery, state: FSMContext):
-    data = await state.get_data()
-    kind, idx = data.get("rk"), int(data.get("ri", 0))
-    form = RECRUIT_FORMS.get(kind)
-    if not form or idx >= len(form["steps"]) or form["steps"][idx]["type"] != "yesno":
-        await call.answer()
-        return
-    step = form["steps"][idx]
-    await call.answer()
-    try:
-        await call.message.edit_reply_markup(reply_markup=None)
-    except Exception:
-        pass
-    if call.data == "recyn_no":
-        answers = dict(data.get("ra", {}))
-        answers[step["key"]] = "Нет"
-        await state.update_data(ra=answers, ryn=False)
-        await _recruit_advance(call.message, state, call.from_user)
-    else:
-        await state.update_data(ryn=True)
-        await call.message.answer(step.get("follow") or "Уточните:")
 
 @router.message(RecruitStates.answering, F.chat.type == "private")
 async def recruit_answer(message: Message, state: FSMContext):
-    data = await state.get_data()
-    kind, idx = data.get("rk"), int(data.get("ri", 0))
-    form = RECRUIT_FORMS.get(kind)
-    if not form or idx >= len(form["steps"]):
-        await state.clear()
-        return
-    step = form["steps"][idx]
-    if step["type"] == "yesno":
-        if data.get("ryn") and message.text:
-            answers = dict(data.get("ra", {}))
-            answers[step["key"]] = "Да: " + message.text.strip()
-            await state.update_data(ra=answers, ryn=False)
-            await _recruit_advance(message, state, message.from_user)
-        elif data.get("ryn"):
-            await message.answer(f"{ICON_CROSS} Напишите ответ текстом.", parse_mode="HTML")
-        else:
-            await message.answer(f"{ICON_CROSS} Нажмите кнопку «Да» или «Нет» под вопросом.", parse_mode="HTML")
-        return
-    if step["type"] == "text":
-        if not message.text:
-            await message.answer(f"{ICON_CROSS} Здесь нужен текстовый ответ.", parse_mode="HTML")
-            return
-        txt = message.text.strip()
-        if step.get("digits") and not (txt.isdigit() and 1 <= len(txt) <= 3 and int(txt) > 0):
-            await message.answer(f"{ICON_CROSS} Напишите только цифры, например: 15", parse_mode="HTML")
-            return
-        answers = dict(data.get("ra", {}))
-        if step.get("roblox"):
-            nick = txt.lstrip("@").strip()
-            if not re.fullmatch(r"[A-Za-z0-9_]{3,20}", nick):
-                await message.answer(f"{ICON_CROSS} Ник Roblox состоит из 3–20 латинских букв, цифр и знака _. Напишите основной ник (username), не отображаемое имя.", parse_mode="HTML")
-                return
-            try:
-                found = await roblox_lookup(nick)
-            except Exception as e:
-                logging.warning(f"Проверка ника Roblox не удалась: {e}")
-                found = "skip"
-            if found is None:
-                await message.answer(f"{ICON_CROSS} Аккаунт Roblox с ником <b>{html.escape(nick)}</b> не найден. Нужен основной ник (username), "
-                                     "а не отображаемое имя (display name). Проверьте написание и отправьте ещё раз.", parse_mode="HTML")
-                return
-            if found == "skip":
-                answers[step["key"]] = nick + " (не проверен: Roblox не ответил)"
-            else:
-                answers[step["key"]] = found[1]
-                answers[step["key"] + "_id"] = found[0]
-        else:
-            answers[step["key"]] = txt
-        await state.update_data(ra=answers)
-        await _recruit_advance(message, state, message.from_user)
-    elif step["type"] in ("photos", "video"):
-        if step.get("optional") and message.text:
-            answers = dict(data.get("ra", {}))
-            answers[step["key"]] = message.text.strip()
-            await state.update_data(ra=answers)
-            if step["type"] == "photos" and not (await state.get_data()).get("rphotos"):
-                await _recruit_advance(message, state, message.from_user)
-            else:
-                await message.answer("Принято. Нажмите «Готово».", reply_markup=_recruit_done_kb(), parse_mode="HTML")
-            return
-        await _recruit_media(message, state, step)
+    async with _REC_LOCKS.setdefault(message.from_user.id, asyncio.Lock()):
+        await questionnaire.respond(message, state, await state.get_data(), roblox_lookup, _recruit_submit_locked, spawn)
 
-async def _recruit_media(message: Message, state: FSMContext, step: dict):
-    """Фото или видео. Альбом приходит отдельными сообщениями одновременно: считаем под замком, отвечаем один раз."""
-    uid = message.from_user.id
-    is_photo = step["type"] == "photos"
-    vid = None if is_photo else (message.video or message.video_note)
-    if is_photo and not message.photo:
-        await message.answer(f"{ICON_CROSS} Нужны именно фото. Отправьте их сюда и нажмите «Готово».", parse_mode="HTML")
-        return
-    if not is_photo and not vid:
-        await message.answer(f"{ICON_CROSS} Нужно видео. Отправьте его как видео, а не файлом.", parse_mode="HTML")
-        return
-    lock = _REC_LOCKS.setdefault(uid, asyncio.Lock())
-    async with lock:
-        data = await state.get_data()
-        key, limit = ("rphotos", RECRUIT_MAX_PHOTOS) if is_photo else ("rvideos", RECRUIT_MAX_VIDEOS)
-        items = list(data.get(key, []))
-        if len(items) >= limit:
-            reply = f"{ICON_WARN} Больше {limit} {'фото' if is_photo else 'видео'} принять не могу. Нажмите «Готово»."
-        else:
-            reply = None
-            if is_photo:
-                items.append(message.photo[-1].file_id)
-            else:
-                need = int(step.get("min_seconds", 1))
-                dur = int(getattr(vid, "duration", 0) or 0)
-                if dur < need:
-                    await message.answer(
-                        f"{ICON_CROSS} Видео слишком короткое: {dur} сек. Нужно не меньше {need} сек. Пришлите другое видео.",
-                        parse_mode="HTML")
-                    return
-                items.append({"id": vid.file_id, "sec": dur, "note": bool(message.video_note)})
-            await state.update_data(**{key: items})
-        token = _REC_TOKEN.get(uid, 0) + 1
-        _REC_TOKEN[uid] = token
-        count = len(items)
-    if message.media_group_id:
-        await asyncio.sleep(1.2)          # ждём остальной альбом
-        if _REC_TOKEN.get(uid) != token:
-            return                        # пришло ещё медиа: ответит последнее
-    if reply is None:
-        need = int(step.get("min", 1)) if is_photo else 1
-        tail = "Можно нажать «Готово»." if count >= need else f"Нужно ещё хотя бы {need - count}."
-        reply = f"{ICON_CHECK} {'Фото' if is_photo else 'Видео'} принято: {count}. {tail}"
-    old_id = _REC_LASTKB.get(uid)
-    if old_id:
-        try:
-            await bot.edit_message_reply_markup(chat_id=message.chat.id, message_id=old_id, reply_markup=None)
-        except Exception:
-            pass
-    sent = await message.answer(reply, reply_markup=_recruit_done_kb(), parse_mode="HTML")
-    _REC_LASTKB[uid] = sent.message_id
 
-@router.callback_query(F.data == "rec_done", RecruitStates.answering)
-async def recruit_done(call: CallbackQuery, state: FSMContext):
-    data = await state.get_data()
-    kind, idx = data.get("rk"), int(data.get("ri", 0))
-    form = RECRUIT_FORMS.get(kind)
-    if not form or idx >= len(form["steps"]):
-        await call.answer()
-        return
-    step = form["steps"][idx]
-    if step["type"] not in ("photos", "video"):
-        await call.answer()
-        return
-    if step["type"] == "photos":
-        have, need, what = len(data.get("rphotos", [])), int(step.get("min", 1)), "фото"
-    else:
-        have, need, what = len(data.get("rvideos", [])), 1, "видео"
-    if have < need:
-        await call.answer(f"Нужно не меньше {need} {what}, сейчас {have}.", show_alert=True)
-        return
-    try:
-        await call.message.edit_reply_markup(reply_markup=None)
-    except Exception:
-        pass
-    await call.answer()
-    await _recruit_advance(call.message, state, call.from_user)
-
-async def _recruit_post_card(kind: str, user, text: str, photos: list, vids: list, head: str = ""):
-    """Анкета в чат стаффа: фото и видео человека, текст анкеты и кнопки решения под ними.
-    У альбома кнопок быть не может, поэтому последнее медиа уходит отдельным сообщением с подписью и кнопками."""
-    kb = recruit_decision_kb(kind, user.id)
-    text = html_cut(text, 4000)
-    long_text = html_visible_len(text) > 900
-    caption = html_cut(head if (long_text and head) else text, 900)   # 1024 минус место под строку о решении
-    regular = [InputMediaPhoto(media=p) for p in photos]
-    notes = []
-    for v in vids:
-        if v.get("note"):
-            notes.append(v["id"])
-        else:
-            regular.append(InputMediaVideo(media=v["id"]))
-    try:
-        for nid in notes:
-            await bot.send_video_note(ADMIN_CHAT_ID, nid)
-        if not regular:
-            return await bot.send_message(ADMIN_CHAT_ID, text, reply_markup=kb, parse_mode="HTML")
-        if long_text:
-            # длинная анкета: сначала все фото и видео без подписи, а полный текст с кнопками идёт последним, под ними
-            for i in range(0, len(regular), 10):
-                chunk = regular[i:i + 10]
-                if len(chunk) == 1:
-                    m = chunk[0]
-                    if isinstance(m, InputMediaVideo):
-                        await bot.send_video(ADMIN_CHAT_ID, m.media)
-                    else:
-                        await bot.send_photo(ADMIN_CHAT_ID, m.media)
-                else:
-                    await bot.send_media_group(ADMIN_CHAT_ID, media=chunk)
-            return await bot.send_message(ADMIN_CHAT_ID, text, reply_markup=kb, parse_mode="HTML")
-        head, last = regular[:-1], regular[-1]
-        for i in range(0, len(head), 10):
-            chunk = head[i:i + 10]
-            if len(chunk) == 1:
-                m = chunk[0]
-                if isinstance(m, InputMediaVideo):
-                    await bot.send_video(ADMIN_CHAT_ID, m.media)
-                else:
-                    await bot.send_photo(ADMIN_CHAT_ID, m.media)
+async def _recruit_post_card(kind, user, top, lines, attachments):
+    for label, typ, answer in attachments:
+        caption = f"{label} · @{html.escape(user.username)}"
+        if typ in ("voice", "document"):
+            send = bot.send_voice if typ == "voice" else bot.send_document
+            await send(ADMIN_CHAT_ID, answer["file"], caption=caption, parse_mode="HTML")
+            continue
+        media = []
+        for item in answer["items"]:
+            if typ == "photos":
+                media.append(InputMediaPhoto(media=item))
+            elif item.get("note"):
+                await bot.send_message(ADMIN_CHAT_ID, caption, parse_mode="HTML")
+                await bot.send_video_note(ADMIN_CHAT_ID, item["id"])
             else:
-                await bot.send_media_group(ADMIN_CHAT_ID, media=chunk)
-        if isinstance(last, InputMediaVideo):
-            return await bot.send_video(ADMIN_CHAT_ID, last.media, caption=caption, reply_markup=kb, parse_mode="HTML")
-        return await bot.send_photo(ADMIN_CHAT_ID, last.media, caption=caption, reply_markup=kb, parse_mode="HTML")
-    except Exception as e:
-        logging.error(f"Анкета {kind} от {user.id}: не удалось переслать медиа: {e}")
+                media.append(InputMediaVideo(media=item["id"]))
+        if len(media) == 1:
+            send = bot.send_photo if typ == "photos" else bot.send_video
+            await send(ADMIN_CHAT_ID, media[0].media, caption=caption, parse_mode="HTML")
+        elif media:
+            media[0] = media[0].model_copy(update={"caption": caption, "parse_mode": "HTML"})
+            await bot.send_media_group(ADMIN_CHAT_ID, media=media)
+
+    pages = questionnaire.pages(top, lines)
+    for i, text in enumerate(pages):
+        if len(pages) > 1:
+            text = f"<b>{html.escape(RECRUIT_FORMS[kind]['title'])} · @{html.escape(user.username)} · {i+1}/{len(pages)}</b>\n" + text
+        kb = recruit_decision_kb(kind, user.id) if i == len(pages)-1 else None
         sent = await bot.send_message(ADMIN_CHAT_ID, text, reply_markup=kb, parse_mode="HTML")
-        await bot.send_message(ADMIN_CHAT_ID, f"{ICON_WARN} Не удалось переслать фото или видео анкеты, попросите их у человека.", parse_mode="HTML")
-        return sent
+    return sent
 
-async def _recruit_submit(message: Message, state: FSMContext, user):
-    """Отправка анкеты под замком: двойное нажатие «Готово» или дубль сообщения давали две карточки."""
-    async with _REC_LOCKS.setdefault(user.id, asyncio.Lock()):
-        if not (await state.get_data()).get("rk"):
-            return   # первая отправка уже прошла и очистила состояние
-        await _recruit_submit_locked(message, state, user)
 
 async def _recruit_submit_locked(message: Message, state: FSMContext, user):
     data = await state.get_data()
     kind = data["rk"]
-    form = RECRUIT_FORMS[kind]
+    form = data["rform"]
     if not user.username:
         await message.answer(
             f"{ICON_WARN} <b>У вас не установлен @username в профиле Telegram!</b>\n\n"
@@ -5116,23 +4911,7 @@ async def _recruit_submit_locked(message: Message, state: FSMContext, user):
         await state.clear()
         await message.answer(_APP_PENDING_TEXT, reply_markup=await main_keyboard(user.id), parse_mode="HTML")
         return
-    photos, vids = list(data.get("rphotos", [])), list(data.get("rvideos", []))
-    _ans_cut = 200 if len(form["steps"]) > 9 else 150
-    lines = []
-    n = 0
-    for st in form["steps"]:
-        if st["type"] in ("text", "yesno") or (st.get("optional") and data.get("ra", {}).get(st["key"])):
-            n += 1
-            val = html.escape(str(data.get('ra', {}).get(st['key'], ''))[:_ans_cut])
-            rid = data.get('ra', {}).get(st['key'] + "_id")
-            if rid:
-                val = f'<a href="{roblox_link(rid)}">{val}</a>'
-            lines.append(f"{n}. <b>{html.escape(st.get('label', st['key']))}:</b> {val}")
-    media_line = ""
-    if photos:
-        media_line += f"\n📷 <b>Фото:</b> {len(photos)} шт."
-    if vids:
-        media_line += f"\n🎬 <b>Видео:</b> {len(vids)} шт."
+    lines, attachments, rb_id = questionnaire.results(data)
     top = (
         f"📝 <b>Новая заявка: {html.escape(form['title'])}</b>\n\n"
         f"👤 От: {get_user_mention(user)}\n🆔 ID: <code>{user.id}</code>\n👤 Username: @{html.escape(user.username)}"
@@ -5147,7 +4926,6 @@ async def _recruit_submit_locked(message: Message, state: FSMContext, user):
                 f'<a href="{staff_msg_link(last[0])}">Прошлая анкета</a> от {last[4].astimezone(MSK_TZ).strftime("%d.%m %H:%M")}'
                 f'\nТогда: {html.escape(old_name)} {("@" + html.escape(old_un)) if old_un else "(без @username)"}'
                 + ("\n❗ <b>Профиль изменился</b>" if changed else ""))
-    rb_id = data.get("ra", {}).get("roblox_id")
     if rb_id:
         try:
             twins = await _db_all("SELECT user_id, kind, msg_id, username, full_name FROM app_history WHERE roblox_id = %s AND user_id <> %s ORDER BY id DESC LIMIT 5",
@@ -5161,15 +4939,16 @@ async def _recruit_submit_locked(message: Message, state: FSMContext, user):
                 lnk = f' · <a href="{staff_msg_link(t_mid)}">анкета</a>' if t_mid else ""
                 top += (f"\n• {html.escape(t_name or str(t_uid))}{(' @' + html.escape(t_un)) if t_un else ''} (<code>{t_uid}</code>), "
                         f"{html.escape(RECRUIT_FORMS.get(t_kind, {}).get('title', t_kind or ''))}{lnk}")
-    head = top + media_line                                   # коротко: для подписи к медиа
-    text = top + ("\n\n" + "\n".join(lines) if lines else "") + media_line   # полная анкета
     await app_pending_set(user.id, kind)
-    await state.clear()
     try:
-        sent = await _recruit_post_card(kind, user, text, photos, vids, head)
+        sent = await _recruit_post_card(kind, user, top, lines, attachments)
     except Exception:
+        logging.exception("Application delivery failed")
         await app_pending_clear(user.id, kind)
-        raise
+        await message.answer("Отправить анкету не удалось. Повторите ответ на последний вопрос.",
+                             reply_markup=questionnaire.keyboard(data))
+        return
+    await state.clear()
     await map_message(sent.message_id, user.id, 0)
     await app_msg_add(sent.message_id, sent.message_id, user.id, kind, "card")
     try:
@@ -5694,6 +5473,10 @@ async def toggle_recruit_callback(call: CallbackQuery):
         return
     setting, title, _go = RECRUIT_KINDS[kind]
     now_open = (await get_setting(setting, "false")) == "true"
+    if not now_open:
+        form, _ = await editor.load(kind, RECRUIT_FORMS)
+        if form.get("hidden"):
+            return await call.answer("Сначала опубликуйте анкету через «Вопросы».", show_alert=True)
     await set_setting(setting, "false" if now_open else "true")
     if not now_open:
         await recruit_round_bump(kind)
