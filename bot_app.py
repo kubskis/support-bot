@@ -38,6 +38,7 @@ from telethon.tl.functions.channels import GetFullChannelRequest
 from telethon.errors import FloodWaitError
 
 # ----------------------------------------------------------------------
+import database
 from database import get_db, _db_exec, _db_one, _db_all
 from health import _health, web_server
 from safe_logging import event as log_event
@@ -3089,7 +3090,8 @@ async def promo_hold_worker():
     await asyncio.sleep(30)
     while True:
         try:
-            await _promo_hold_pass()
+            if not database.offline():
+                await _promo_hold_pass()
         except Exception:
             log_event("promo_worker")
         await asyncio.sleep(60)
@@ -3294,6 +3296,9 @@ async def shop_addon_choice(call: CallbackQuery):
 
 @router.pre_checkout_query()
 async def shop_pre_checkout(q: PreCheckoutQuery):
+    if database.offline():
+        await q.answer(ok=False, error_message="Оплата временно недоступна. Попробуйте позже.")
+        return
     try:
         if (q.invoice_payload or "").startswith("donate:") and q.currency == "XTR":
             try:
@@ -6566,12 +6571,39 @@ async def _staff_general(text: str, silent: bool = False) -> bool:
         log_event("notify")
         return False
 
+async def reserve_worker():
+    previous = "offline" if database.offline() else "online"
+    raid_pending = database.offline()
+    notices = {
+        "offline": "🟡 <b>PostgreSQL недоступна.</b> Тикеты, анкеты и переписка работают на локальной копии. Автозакрытие на паузе.",
+        "conflict": "🔴 <b>Данные в двух базах различаются.</b> Бот продолжает работать локально. Сохраните папку data и сообщите разработчику.",
+        "online": "✅ <b>Связь с PostgreSQL восстановлена.</b> Изменения перенесены. Автозакрытие возобновится через сутки.",
+    }
+    while True:
+        current = database.mode()
+        if current == "online" and raid_pending:
+            try:
+                import antiraid
+                await antiraid.init_tables()
+                raid_pending = False
+            except Exception:
+                log_event("raid")
+        if current != previous and await _staff_general(notices[current]):
+            previous = current
+        if database.offline():
+            await asyncio.to_thread(database.reconnect)
+            if not database.offline():
+                continue
+        await asyncio.sleep(15)
+
+
 async def _startup_report():
     """Один раз при запуске: что работает, а что нет, в основную тему чата стаффа."""
     lines = []
     try:
         await asyncio.wait_for(_db_one("SELECT 1"), timeout=15)
-        lines.append("✅ База данных")
+        lines.append("🟡 Тикеты и анкеты работают на локальной копии. Автозакрытие на паузе."
+                     if database.offline() else "✅ База данных")
     except Exception as e:
         lines.append(f"❌ База данных: {html.escape(type(e).__name__)}")
     if userbot is None:
@@ -6713,7 +6745,8 @@ async def channel_stats_worker():
     await asyncio.sleep(120)
     while True:
         try:
-            await _chan_snapshot()
+            if not database.offline():
+                await _chan_snapshot()
         except Exception:
             log_event("stats")
         await asyncio.sleep(3600)
@@ -7215,6 +7248,9 @@ async def reminder_worker():
     while True:
         try:
             await retry_missing_cards(send_recovery_card)
+            if database.offline():
+                await asyncio.sleep(60)
+                continue
             def _check():
                 with get_db() as conn:
                     with conn.cursor() as cur:
@@ -7477,9 +7513,11 @@ async def main():
     try:
         import antiraid
         antiraid.setup(dp, bot, get_db, is_main_admin, ADMIN_CHAT_ID, build_admin_hidden_pings, lambda: userbot)
-        await antiraid.init_tables()
-        logging.info("Антирейд подключён.")
-        _su("Антирейд", True)
+        if not database.offline():
+            await antiraid.init_tables()
+            _su("Антирейд", True)
+        else:
+            _su("Антирейд", False, "ожидает подключения PostgreSQL")
     except Exception as e:
         log_event("raid")
         _su("Антирейд", False, e)
@@ -7502,6 +7540,7 @@ async def main():
             log_event("userbot_down")
             _su("Юзербот", False, e)
 
+    spawn(_supervised(reserve_worker))
     spawn(_supervised(claim_card_worker))
     spawn(_supervised(reminder_worker))
     spawn(_supervised(userbot_watchdog_worker))

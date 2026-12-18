@@ -1,5 +1,6 @@
 """Atomic ticket transitions and message history."""
 import asyncio
+import database
 from safe_logging import event
 
 from database import get_db, _db_exec, _db_one
@@ -48,6 +49,8 @@ async def activate_ticket(ticket_id: int, admin_id: int, message_id: int, kind: 
 
 
 async def expire_ticket(ticket_id: int, admin_id: int) -> bool:
+    if database.paused():
+        return False
     closed = await _db_one("""
         UPDATE tickets SET status = 'closed', updated_at = CURRENT_TIMESTAMP
         WHERE ticket_id = %s AND status = 'active' AND admin_id = %s

@@ -2,6 +2,10 @@
 import asyncio
 from safe_logging import event
 import os
+import threading
+import sqlite3
+from pathlib import Path
+from reserve import Conflict, Reserve, projected
 import time
 from contextlib import contextmanager
 
@@ -18,50 +22,231 @@ DB_SSLMODE = os.getenv("DB_SSLMODE", "prefer")
 OWNER_ID = int(os.getenv("ADMIN_ID", "0"))
 db_pool = None
 
-def initialize():
-    global db_pool
-    if db_pool is not None and not db_pool.closed:
-        return
-    # При старте база может быть временно недоступна: пробуем до 5 минут, а не падаем сразу
-    for _attempt in range(30):
-        try:
-            db_pool = _make_db_pool()
-            break
-        except psycopg2.OperationalError:
-            if _attempt == 29:
-                event("db_failed")
-                raise
-            event("db_retry", number=_attempt + 1)
-            time.sleep(10)
+_store = None
+_gate = threading.Lock()
+_conflict = False
+_disconnect = (psycopg2.OperationalError, psycopg2.InterfaceError)
 
-    try:
-        _init_db_sync()
-    except Exception:
-        event("db_schema")
-        raise
-    event("db_ready")
+
+def offline():
+    return _store is not None and _store.offline
+
+
+def mode():
+    return "conflict" if _conflict else "offline" if offline() else "online"
+
+
+def paused():
+    return offline() or (_store is not None and time.time() < _store.resume_at)
+
 
 def _make_db_pool():
-    # connect_timeout: без него недоступная база держит запрос по 10 минут (так было в логах), с ним ответ придёт за 5 секунд
+    kwargs = dict(sslmode=DB_SSLMODE, connect_timeout=4, keepalives=1,
+                  keepalives_idle=5, keepalives_interval=2, keepalives_count=3,
+                  tcp_user_timeout=10000, options="-c statement_timeout=15000 -c lock_timeout=5000")
     if DATABASE_URL:
-        return psycopg2.pool.ThreadedConnectionPool(minconn=2, maxconn=20, dsn=DATABASE_URL, sslmode=DB_SSLMODE, connect_timeout=5)
-    return psycopg2.pool.ThreadedConnectionPool(minconn=2, maxconn=20, host=DB_HOST, port=DB_PORT, dbname=DB_NAME,
-                                                user=DB_USER, password=DB_PASSWORD, sslmode=DB_SSLMODE, connect_timeout=5)
+        kwargs["dsn"] = DATABASE_URL
+    else:
+        kwargs.update(host=DB_HOST, port=DB_PORT, dbname=DB_NAME,
+                      user=DB_USER, password=DB_PASSWORD)
+    return psycopg2.pool.ThreadedConnectionPool(1, 20, **kwargs)
+
+
+def _restore(pool, startup):
+    global db_pool, _conflict
+    with _postgres(pool) as conn, conn.cursor() as pg:
+        pg.execute("SELECT 1")
+        _store.flush(pg)
+    with _store.db:
+        if not startup or _store.db.execute("SELECT 1 FROM dirty LIMIT 1").fetchone():
+            _store.resume_at = time.time() + 86400
+            _store.db.execute("INSERT OR REPLACE INTO meta VALUES ('resume_at',?)", (_store.resume_at,))
+        _store.db.execute("DELETE FROM dirty")
+    if startup:
+        with _postgres(pool) as conn, conn.cursor() as pg:
+            pg.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+            _store.seed(pg)
+    _store.offline = False
+    old, db_pool = db_pool, pool
+    if old and not old.closed and old is not pool:
+        old.closeall()
+    _conflict = False
+    event("db_ready" if startup else "reserve_back")
+    if startup:
+        event("reserve_ready")
+
+
+def initialize():
+    global _store, _conflict
+    root = Path(os.getenv("DATA_DIR") or ("/app/data" if Path("/app").is_dir() else "data"))
+    bot_id = int(os.getenv("BOT_TOKEN", "0:").split(":")[0])
+    chat = int(os.getenv("ADMIN_CHAT_ID") or -1003522510756)
+    try:
+        _store = Reserve(root / f"support-{bot_id}-{chat}.sqlite3")
+    except (OSError, sqlite3.Error):
+        event("reserve_disk")
+        raise
+    while True:
+        pool = None
+        try:
+            pool = _make_db_pool()
+            _init_db_sync(pool)
+            _restore(pool, True)
+            return
+        except (psycopg2.Error, Conflict) as exc:
+            if pool:
+                pool.closeall()
+            if _store.schema:
+                _conflict = isinstance(exc, (Conflict, psycopg2.IntegrityError))
+                event("reserve_conflict" if _conflict else "reserve_on")
+                return
+            if not isinstance(exc, _disconnect):
+                event("db_schema")
+                raise
+            event("reserve_wait")
+            time.sleep(10)
+        except sqlite3.Error:
+            event("reserve_disk")
+            raise
+        except Exception:
+            event("db_schema")
+            raise
+
+
+def reconnect():
+    global _conflict
+    if not offline():
+        return
+    pool = None
+    try:
+        pool = _make_db_pool()
+        with _gate:
+            if offline():
+                _restore(pool, False)
+    except (Conflict, psycopg2.IntegrityError):
+        _conflict = True
+        event("reserve_conflict")
+    except _disconnect:
+        pass
+    except Exception:
+        event("reserve_sync")
+    finally:
+        if pool and pool is not db_pool:
+            pool.closeall()
+
+
+@contextmanager
+def _postgres(pool):
+    conn = pool.getconn()
+    try:
+        with conn:
+            yield conn
+    finally:
+        pool.putconn(conn)
+
+
+class Transaction:
+    def __init__(self, conn):
+        self.conn = conn
+        self.rows = iter(())
+        self.changes = []
+        self.support_only = True
+
+    @contextmanager
+    def cursor(self):
+        yield self
+
+    def execute(self, sql, args=()):
+        if self.conn is not None:
+            try:
+                self._execute_pg(sql, args)
+                return
+            except _disconnect:
+                _fall_back()
+                self.conn.close()
+                self.conn = None
+                self.preserve_changes()
+        self.rows = iter(_store.local(sql, args))
+
+    def preserve_changes(self):
+        # A lost COMMIT reply is ambiguous. Keep the returned after-images
+        # with their original identifiers. Synchronization compares both sides.
+        if not self.support_only:
+            raise psycopg2.OperationalError("PostgreSQL operation interrupted")
+        _store.db.rollback()
+        for change in self.changes:
+            _store.mirror(*change)
+
+    def _execute_pg(self, sql, args):
+        query, table, delete = projected(sql)
+        with self.conn.cursor() as cur:
+            cur.execute(query, args)
+            if not table and not sql.strip().lower().startswith("select"):
+                self.support_only = False
+            rows = cur.fetchall() if cur.description else []
+            if table and rows:
+                size = len(_store.schema[table])
+                names = [d.name for d in cur.description[-size:]]
+                if names != list(_store.schema[table]):
+                    raise RuntimeError("reserve schema changed")
+                change = (table, delete, names, [r[-size:] for r in rows])
+                self.changes.append(change)
+                _store.mirror(*change)
+                rows = [r[:-size] for r in rows] if len(cur.description) > size else []
+            self.rows = iter(rows)
+
+    def fetchone(self):
+        return next(self.rows, None)
+
+    def fetchall(self):
+        return list(self.rows)
+
+
+def _fall_back():
+    if not _store.offline:
+        _store.offline = True
+        event("reserve_on")
+
 
 @contextmanager
 def get_db():
-    conn = db_pool.getconn()
-    try:
-        yield conn
-        conn.commit()
-    except Exception:
-        conn.rollback()
-        raise
-    finally:
-        db_pool.putconn(conn)
+    if _store is None:
+        with _postgres(db_pool) as conn:
+            yield conn
+        return
+    # Keep commit order consistent with the snapshot during failover.
+    # No Telegram I/O is done under this lock.
+    with _gate, _store.db:
+        conn = None
+        if not offline():
+            try:
+                conn = db_pool.getconn()
+            except _disconnect:
+                _fall_back()
+        tx = Transaction(conn)
+        try:
+            yield tx
+            if tx.conn is not None:
+                try:
+                    tx.conn.commit()
+                except _disconnect:
+                    _fall_back()
+                    tx.conn.close()
+                    tx.preserve_changes()
+        except BaseException:
+            if conn and not conn.closed:
+                try:
+                    conn.rollback()
+                except _disconnect:
+                    conn.close()
+            raise
+        finally:
+            if conn is not None:
+                db_pool.putconn(conn, close=bool(conn.closed))
 
-def _init_db_sync():
-    with get_db() as conn:
+
+def _init_db_sync(pool=None):
+    with _postgres(pool or db_pool) as conn:
         with conn.cursor() as cursor:
             cursor.execute("""
                 CREATE TABLE IF NOT EXISTS user_notes (

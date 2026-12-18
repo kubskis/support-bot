@@ -26,6 +26,63 @@ def step(typ, key="a", **kwargs):
     return {**ed.change_type(dict(key=key, prompt="<test>", label=key), typ), **kwargs}
 
 
+async def editor_and_candidate(self):
+    a, s, m = self.app, context(), msg()
+    defaults = a.RECRUIT_FORMS
+    await a._db_exec("DELETE FROM settings WHERE key='recruit_form_creative'")
+    original, rev = await ed.load("creative", defaults)
+    self.assertTrue(original["hidden"])
+    self.enterContext(patch.object(a, "is_main_admin", AsyncMock(return_value=True)))
+
+    async def press(act):
+        d = (await s.get_data()).get("editor")
+        nonce = d["nonce"] if d else "open"
+        cb = NS(message=m, from_user=m.from_user, data=f"qe:{nonce}:{act}", answer=AsyncMock())
+        await a.edit_recruit_questions(cb, s)
+        return cb
+
+    await press("creative")
+    await press("add")
+    await press("type_choice")
+    await a.edit_recruit_input(msg("Опыт <&>"), s)
+    await a.edit_recruit_input(msg("Есть\nНет"), s)
+    await press("up")
+    await press("preview0")
+    await press("list")
+    await press("item1")
+    await press("delete")
+    await press("remove")
+    self.assertTrue((await ed.load("creative", defaults))[0]["hidden"])
+    await press("save")
+    await press("publish")
+    published, rev2 = await ed.load("creative", defaults)
+    self.assertFalse(published.get("hidden"))
+    self.assertFalse(await ed.publish("creative", original, rev))
+    self.assertEqual(published["steps"][0]["options"], ["Есть", "Нет"])
+    self.assertEqual(len(published["steps"]), 1)
+    self.assertEqual(original["steps"], defaults["creative"]["steps"])
+    self.enterContext(patch.object(a, "get_setting", AsyncMock(return_value="true")))
+    self.enterContext(patch.object(a, "is_banned", AsyncMock(return_value=False)))
+    self.enterContext(patch.object(a, "main_keyboard", AsyncMock(return_value=None)))
+    self.enterContext(patch.object(a, "recruit_round", AsyncMock(return_value=1)))
+    self.enterContext(patch.object(a, "bot", AsyncMock()))
+    a.bot.send_message.return_value = NS(message_id=12344)
+    await a.app_pending_clear(11, "creative")
+    await a._recruit_start("creative", m, s)
+    published["steps"][0]["label"] = "Changed"
+    self.assertTrue(await ed.publish("creative", published, rev2))
+    nonce = (await s.get_data())["nonce"]
+    cb = NS(message=m, from_user=m.from_user, data=f"qa:{nonce}:0", answer=AsyncMock())
+    await a.recruit_button(cb, s)
+    args = a.bot.send_message.call_args
+    self.assertIn("Опыт &lt;&amp;&gt;", args.args[1])
+    self.assertIn("Есть", args.args[1])
+    self.assertNotIn("Changed", args.args[1])
+    self.assertTrue(args.kwargs["reply_markup"])
+    self.assertTrue(await a.app_pending_exists(11, "creative"))
+    self.assertIsNone(await s.get_state())
+
+
 class TestQuestions(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.state = context()
@@ -150,60 +207,7 @@ class TestPublishing(unittest.IsolatedAsyncioTestCase):
         database._init_db_sync()
 
     async def test_full_editor_and_candidate(self):
-        a, s, m = self.app, context(), msg()
-        defaults = a.RECRUIT_FORMS
-        await a._db_exec("DELETE FROM settings WHERE key='recruit_form_creative'")
-        original, rev = await ed.load("creative", defaults)
-        self.assertTrue(original["hidden"])
-        self.enterContext(patch.object(a, "is_main_admin", AsyncMock(return_value=True)))
-
-        async def press(act):
-            d = (await s.get_data()).get("editor")
-            nonce = d["nonce"] if d else "open"
-            cb = NS(message=m, from_user=m.from_user, data=f"qe:{nonce}:{act}", answer=AsyncMock())
-            await a.edit_recruit_questions(cb, s)
-            return cb
-
-        await press("creative")
-        await press("add")
-        await press("type_choice")
-        await a.edit_recruit_input(msg("Опыт <&>"), s)
-        await a.edit_recruit_input(msg("Есть\nНет"), s)
-        await press("up")
-        await press("preview0")
-        await press("list")
-        await press("item1")
-        await press("delete")
-        await press("remove")
-        self.assertTrue((await ed.load("creative", defaults))[0]["hidden"])
-        await press("save")
-        await press("publish")
-        published, rev2 = await ed.load("creative", defaults)
-        self.assertFalse(published.get("hidden"))
-        self.assertFalse(await ed.publish("creative", original, rev))
-        self.assertEqual(published["steps"][0]["options"], ["Есть", "Нет"])
-        self.assertEqual(len(published["steps"]), 1)
-        self.assertEqual(original["steps"], defaults["creative"]["steps"])
-        self.enterContext(patch.object(a, "get_setting", AsyncMock(return_value="true")))
-        self.enterContext(patch.object(a, "is_banned", AsyncMock(return_value=False)))
-        self.enterContext(patch.object(a, "main_keyboard", AsyncMock(return_value=None)))
-        self.enterContext(patch.object(a, "recruit_round", AsyncMock(return_value=1)))
-        self.enterContext(patch.object(a, "bot", AsyncMock()))
-        a.bot.send_message.return_value = NS(message_id=12344)
-        await a.app_pending_clear(11, "creative")
-        await a._recruit_start("creative", m, s)
-        published["steps"][0]["label"] = "Changed"
-        self.assertTrue(await ed.publish("creative", published, rev2))
-        nonce = (await s.get_data())["nonce"]
-        cb = NS(message=m, from_user=m.from_user, data=f"qa:{nonce}:0", answer=AsyncMock())
-        await a.recruit_button(cb, s)
-        args = a.bot.send_message.call_args
-        self.assertIn("Опыт &lt;&amp;&gt;", args.args[1])
-        self.assertIn("Есть", args.args[1])
-        self.assertNotIn("Changed", args.args[1])
-        self.assertTrue(args.kwargs["reply_markup"])
-        self.assertTrue(await a.app_pending_exists(11, "creative"))
-        self.assertIsNone(await s.get_state())
+        await editor_and_candidate(self)
 
     async def test_permissions(self):
         s, m = context(), msg()
