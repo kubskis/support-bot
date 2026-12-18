@@ -220,6 +220,8 @@ class TestReserve(unittest.IsolatedAsyncioTestCase):
         self.enterContext(patch.object(a, "can_decide_application", AsyncMock(return_value=True)))
         self.enterContext(patch.object(a, "bot", AsyncMock()))
         send = self.enterContext(patch.object(a, "_send_retry", AsyncMock()))
+        self.enterContext(patch.object(a, "team_chat_id", return_value=-100123))
+        self.enterContext(patch.object(a, "_team_status", AsyncMock(return_value="left")))
         link = self.enterContext(patch.object(a, "_make_team_link", AsyncMock(return_value=("test", ""))))
         for i in range(9):
             app = await self.add_application(9100+i, "operator", 53001+i, 845)

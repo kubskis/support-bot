@@ -5070,10 +5070,17 @@ class TeamMemberLogger(BaseMiddleware):
 
 dp.chat_member.outer_middleware(TeamMemberLogger())
 
+async def _team_status(cid: int, uid: int):
+    member = await asyncio.wait_for(bot.get_chat_member(cid, uid), timeout=10)
+    if member.status == "restricted":
+        return "member" if member.is_member else "left"
+    return member.status
+
+
 async def team_member_state(cid: int, uid: int) -> str:
     """Понятная строка: в группе, вышел сам, удалён или забанен (кем и когда) либо не заходил."""
     try:
-        st = (await bot.get_chat_member(cid, uid)).status
+        st = await _team_status(cid, uid)
     except Exception:
         return "❔ не удалось проверить"
     ev = await _db_one("SELECT ts, old_status, new_status, actor_id, actor_name FROM team_events WHERE chat_id = %s AND user_id = %s ORDER BY id DESC LIMIT 1", (cid, uid))
@@ -5118,7 +5125,7 @@ async def send_rich_team_table(chat_id: int, title: str, rows: list) -> bool:
 async def team_state_short(cid: int, uid: int) -> str:
     """Короткий статус для таблицы /team (без разметки и без времени)."""
     try:
-        st = (await bot.get_chat_member(cid, uid)).status
+        st = await _team_status(cid, uid)
     except Exception:
         return "❔ не проверить"
     ev = await _db_one("SELECT new_status, actor_id, actor_name FROM team_events WHERE chat_id = %s AND user_id = %s ORDER BY id DESC LIMIT 1", (cid, uid))
@@ -5545,14 +5552,32 @@ async def _notify_decision(call, app, accepted):
     kind, user_id = app.kind, app.uid
     await alog(call.from_user.id, f"recruit_{kind}_{'accept' if accepted else 'reject'}", f"ID {user_id}")
     role_in, role_on = _RECRUIT_ROLES[kind]
-    link, link_err = (None, "")
+    already_in = False
+    link, link_err = None, ""
     if accepted:
-        link, link_err = await _make_team_link(kind, user_id)
-    if accepted:
-        text_u = (f"🎉 <b>Вы приняты в команду {role_in}!</b>\n\nПоздравляем!"
-                  + (f"\n\nВаша ссылка для входа (только для вас, по ней подаётся заявка, её рассмотрит администрация): {html.escape(link)}" if link
-                     else " Администрация свяжется с вами в ближайшее время и пришлёт ссылку для входа.")
-                  + "\nНе передавайте ссылку другим: администрация видит, кто подал заявку.")
+        cid = team_chat_id(kind)
+        if cid:
+            try:
+                status = await _team_status(cid, user_id)
+            except Exception:
+                status = None
+            already_in = status in ("member", "administrator", "creator")
+            if status == "left":
+                link, link_err = await _make_team_link(kind, user_id)
+            elif status == "kicked":
+                link_err = "кандидат заблокирован в группе"
+            elif not already_in:
+                link_err = "Telegram не подтвердил статус участника"
+        else:
+            link_err = "не задана переменная TEAM_CHAT_ID"
+        text_u = f"🎉 <b>Вы приняты в команду {role_in}!</b>\n\nПоздравляем!"
+        if already_in:
+            text_u += "\n\nУ команды общая группа. Вы уже в ней, поэтому новая ссылка вам не нужна."
+        elif link:
+            text_u += (f"\n\nВаша ссылка для входа (заявку рассмотрит администрация): {html.escape(link)}"
+                       "\nНе передавайте ссылку другим.")
+        else:
+            text_u += "\n\nЕсли вы ещё не в группе команды, свяжитесь с администрацией для входа."
     else:
         text_u = f"Вам отказано по анкете на {role_on}.\n\nНе расстраивайтесь: вы можете подать анкету снова, когда набор откроется."
     delivered, deliver_err = True, ""
@@ -5562,8 +5587,11 @@ async def _notify_decision(call, app, accepted):
         delivered, deliver_err = False, type(e).__name__
         log_event("applicant")
     # Стафф получает результат даже при недоступной исходной карточке.
-    if accepted:
-        parts = [f"🔗 Ссылка: {html.escape(link)}" if link else f"⚠️ Ссылку не создал: {html.escape(link_err)}. Добавьте человека вручную."]
+    if already_in:
+        parts = ["✅ Уже в группе команды. Новая ссылка не создавалась."]
+    elif accepted:
+        parts = [f"🔗 Ссылка: {html.escape(link)}" if link else
+                 f"⚠️ Ссылку не создал — {html.escape(link_err)}. Проверьте доступ вручную."]
     else:
         parts = ["Отказ"]
     parts.insert(0, f"{html.escape(_queue_label(app))} · {get_user_mention(call.from_user)}")
