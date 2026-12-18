@@ -147,3 +147,91 @@ class TestReserve(unittest.IsolatedAsyncioTestCase):
         db.reconnect()
         self.assertFalse(db.offline())
         self.assertTrue(await self.app.app_pending_exists(11, "creative"))
+
+    async def add_application(self, uid, kind, mid, rnd=812):
+        row = await db._db_one("""INSERT INTO app_history(user_id,kind,msg_id,round,full_name)
+            VALUES (%s,%s,%s,%s,'A & B') RETURNING id""", (uid, kind, mid, rnd))
+        return await self.app.rq.find(row[0])
+
+    async def test_queue_counts_and_archive_offline(self):
+        from unittest.mock import AsyncMock
+        a = self.app
+        self.enterContext(patch.object(a, "recruit_round", AsyncMock(return_value=812)))
+        await a.app_pending_set(701, "secret")
+        actor = await self.add_application(702, "actor", None)
+        hosts = [await self.add_application(703+i, "host", 800+i) for i in range(3)]
+        await self.add_application(709, "actor", 810, 811)
+        db._fall_back()
+        text, kb = await a._queue_page(0, 0)
+        self.assertIn("ждут решения: 4", text)
+        self.assertNotIn("secret", text)
+        self.assertIn("Ждут решения: <b>3", await a.recruit_summary("host"))
+        self.assertIn("Ждут решения: <b>1", await a.recruit_summary("actor"))
+        self.assertEqual(sum(b.callback_data.startswith("rq:view:") for r in kb.inline_keyboard for b in r), 4)
+        self.assertTrue(await a.rq.decide(actor, "archived"))
+        self.assertFalse(await a.rq.decide(actor, "ok"))
+        self.assertTrue(await a.rq.decide(hosts[0], "no"))
+        db.reconnect()
+        self.assertFalse(db.offline())
+        self.assertIn("ждут решения: 2", (await a._queue_page(0, 0))[0])
+        self.assertIn("Закрыто без уведомления: <b>1", await a.recruit_summary("actor"))
+
+    async def test_old_card_and_concurrent_decisions(self):
+        a = self.app
+        old = await self.add_application(8712, "actor", 987621, 814)
+        await a.app_pending_set(8712, "actor")
+        new = await self.add_application(8712, "actor", 987622, 814)
+        self.assertTrue(await a.rq.decide(old, "archived"))
+        self.assertTrue(await a.app_pending_exists(8712, "actor"))
+        results = await asyncio.gather(a.rq.decide(new, "ok"), a.rq.decide(new, "no"))
+        self.assertEqual(sum(results), 1)
+        self.assertFalse(await a.app_pending_exists(8712, "actor"))
+
+    async def test_deleted_card_and_permissions(self):
+        from types import SimpleNamespace as NS
+        from unittest.mock import AsyncMock
+        a = self.app
+        app = await self.add_application(8813, "host", 99876, 815)
+        user = NS(id=21, full_name="Admin", username="staff")
+        message = NS(chat=NS(id=a.ADMIN_CHAT_ID), message_id=22, edit_text=AsyncMock())
+        call = NS(message=message, from_user=user, answer=AsyncMock(), data=f"rq:do_no:{app.id}:0:0")
+        can = self.enterContext(patch.object(a, "can_decide_application", AsyncMock(return_value=False)))
+        send = self.enterContext(patch.object(a, "_send_retry", AsyncMock()))
+        bot = self.enterContext(patch.object(a, "bot", AsyncMock()))
+        bot.edit_message_reply_markup.side_effect = RuntimeError("deleted")
+        await a.queue_action(call)
+        send.assert_not_awaited()
+        self.assertIsNotNone(await a.rq.find(app.id))
+        can.return_value = True
+        call.data = f"rq:no:{app.id}:0:0"
+        await a.queue_action(call)
+        send.assert_not_awaited()
+        call.data = f"rq:do_no:{app.id}:0:0"
+        await a.queue_action(call)
+        await a.queue_action(call)
+        self.assertEqual(sum(c.args[0] == app.uid for c in send.await_args_list), 1)
+        self.assertIsNone(await a.rq.find(app.id))
+
+    async def test_queue_pages_and_accept(self):
+        from types import SimpleNamespace as NS
+        from unittest.mock import AsyncMock
+        a = self.app
+        self.enterContext(patch.object(a, "recruit_round", AsyncMock(return_value=845)))
+        self.enterContext(patch.object(a, "can_decide_application", AsyncMock(return_value=True)))
+        self.enterContext(patch.object(a, "bot", AsyncMock()))
+        send = self.enterContext(patch.object(a, "_send_retry", AsyncMock()))
+        link = self.enterContext(patch.object(a, "_make_team_link", AsyncMock(return_value=("test", ""))))
+        for i in range(9):
+            app = await self.add_application(9100+i, "operator", 53001+i, 845)
+        _, kb = await a._queue_page(0, 1)
+        self.assertEqual(kb.inline_keyboard[0][0].callback_data, f"rq:view:{app.id}:0:1")
+        user = NS(id=21, full_name="Admin", username=None)
+        message = NS(chat=NS(id=a.ADMIN_CHAT_ID), message_id=77, edit_text=AsyncMock())
+        call = NS(message=message, from_user=user, answer=AsyncMock(), data=f"rq:do_ok:{app.id}:0:1")
+        await a.queue_action(call)
+        message.message_id = app.mid
+        call.data = f"recdec_no_operator_{app.uid}"
+        await a.recruit_decision(call)
+        link.assert_awaited_once_with("operator", app.uid)
+        self.assertEqual(sum(c.args[0] == app.uid for c in send.await_args_list), 1)
+        self.assertIn("ждут решения: 8", (await a._queue_page(0, 1))[0])

@@ -39,6 +39,7 @@ from telethon.errors import FloodWaitError
 
 # ----------------------------------------------------------------------
 import database
+import recruitment_queue as rq
 from database import get_db, _db_exec, _db_one, _db_all
 from health import _health, web_server
 from safe_logging import event as log_event
@@ -1174,7 +1175,8 @@ async def can_decide_application(user_id: int) -> bool:
             hit = bool(await _db_one("SELECT 1 FROM recruiters LIMIT 1"))
             _role_put("anyrec", 0, hit)
         except Exception:
-            hit = False
+            log_event("staff_check")
+            return False
     if hit:
         return await is_recruiter(user_id)
     return await is_main_admin(user_id) or await is_support_member(user_id)
@@ -4781,11 +4783,12 @@ async def recruit_round(kind: str) -> int:
 async def recruit_summary(kind: str) -> str:
     """Итоги текущего набора: сколько подано, принято, отклонено и ждёт решения."""
     rnd = await recruit_round(kind)
-    r = await _db_one("SELECT COUNT(*), COUNT(*) FILTER (WHERE result = 'ok'), COUNT(*) FILTER (WHERE result = 'no'), "
-                      "COUNT(*) FILTER (WHERE NOT COALESCE(decided, FALSE)) FROM app_history WHERE kind = %s AND round = %s", (kind, rnd))
-    total, ok, no, wait = (r or (0, 0, 0, 0))
+    total, ok, no, wait, archived = await rq.summary(kind, rnd)
+    unknown = total - ok - no - wait - archived
     return (f"📊 <b>Итоги: {html.escape(RECRUIT_FORMS[kind]['title'])}</b>\n"
             f"Подано анкет: <b>{total}</b>\n✅ Принято: <b>{ok}</b>\n❌ Отклонено: <b>{no}</b>\n⏳ Ждут решения: <b>{wait}</b>"
+            + (f"\n🗂 Закрыто без уведомления: <b>{archived}</b>" if archived else "")
+            + (f"\nБез отметки результата: <b>{unknown}</b>" if unknown else "")
             + ("\n\nСписок ожидающих: /pending" if wait else ""))
 
 async def post_recruit_summary(kind: str):
@@ -4963,23 +4966,22 @@ async def _recruit_submit_locked(message: Message, state: FSMContext, user):
         return
     log_event("application", role=kind)
     await state.clear()
-    await map_message(sent.message_id, user.id, 0)
-    await app_msg_add(sent.message_id, sent.message_id, user.id, kind, "card")
     try:
         await _db_exec("INSERT INTO app_history (user_id, kind, msg_id, round, username, full_name, roblox_id) VALUES (%s, %s, %s, %s, %s, %s, %s)",
-                       (user.id, kind, sent.message_id, await recruit_round(kind), user.username or "", user.full_name or "",
+                       (user.id, kind, sent.message_id, cur_round, user.username or "", user.full_name or "",
                         int(rb_id) if rb_id else None))
     except Exception:
         log_event("application_history")
+        await app_pending_clear(user.id, kind)
+        await message.answer("Анкета отправлена в чат, но не сохранилась в списке. Свяжитесь с поддержкой.")
+        return
+    await map_message(sent.message_id, user.id, 0)
+    await app_msg_add(sent.message_id, sent.message_id, user.id, kind, "card")
     await message.answer(f"{ICON_CHECK} Ваша анкета успешно отправлена администрации! Ожидайте ответа.{get_night_notice_application()}",
                          reply_markup=await main_keyboard(user.id), parse_mode="HTML")
 
-async def _mark_application_decision(call: CallbackQuery, accepted: bool, kind: str = "", target_uid: int = 0) -> bool:
-    """Дописывает в анкету, кто и когда принял решение. False, если решение уже есть."""
+async def _annotate_original(call, accepted):
     cur_html = call.message.html_text or ""
-    if "<b>Принял:</b>" in cur_html or "<b>Отклонил:</b>" in cur_html:
-        await call.answer("Эта анкета уже обработана.", show_alert=True)
-        return False
     who = get_user_mention(call.from_user)
     uname = f" (@{call.from_user.username})" if call.from_user.username else ""
     when = datetime.now(MSK_TZ).strftime("%d.%m %H:%M")
@@ -4993,15 +4995,7 @@ async def _mark_application_decision(call: CallbackQuery, accepted: bool, kind: 
     else:
         await call.message.edit_text(cur_html + line, parse_mode="HTML",
                                      reply_markup=None)
-    if kind and target_uid:
-        await app_pending_clear(target_uid, kind)
-        try:
-            await _db_exec("UPDATE app_history SET decided = TRUE, result = %s WHERE msg_id = %s",
-                           ("ok" if accepted else "no", call.message.message_id))
-        except Exception:
-            log_event("application_history")
-    await call.answer("Заявка принята!" if accepted else "Заявка отклонена!")
-    return True
+
 
 def team_chat_id(kind: str) -> int:
     raw = os.getenv(f"TEAM_CHAT_ID_{kind.upper()}") or os.getenv("TEAM_CHAT_ID") or ""
@@ -5139,26 +5133,104 @@ async def team_state_short(cid: int, uid: int) -> str:
         return "🚪 вышел" if ev else "🚪 не заходил"
     return "❔ " + st
 
+_QUEUE_SIZE = 8
+_DECISIONS = {"ok": "✅ Принять", "no": "❌ Отклонить", "archived": "🗂 Закрыть без уведомления"}
+_OUTCOME = {"ok": "✅ Принята", "no": "❌ Отклонена", "archived": "🗂 Закрыта без уведомления"}
+
+
+def _queue_label(app):
+    title = RECRUIT_FORMS[app.kind]["title"]
+    who = "@" + app.username if app.username else app.name or str(app.uid)
+    return f"№{app.id} · {title} · {who[:32]}"
+
+
+async def _queue_page(older, page):
+    rounds = {kind: await recruit_round(kind) for kind in RECRUIT_KINDS}
+    rows = await rq.waiting(RECRUIT_KINDS)
+    active = [r for r in rows if r.round == rounds[r.kind]]
+    past = [r for r in rows if r.round != rounds[r.kind]]
+    items, other = (past, active) if older else (active, past)
+    pages = max(1, (len(items) + _QUEUE_SIZE - 1) // _QUEUE_SIZE)
+    page = min(page, pages - 1)
+    title = "Прошлые наборы" if older else "Последние наборы"
+    text = f"⏳ <b>{title} · ждут решения: {len(items)}</b>"
+    if items:
+        counts = [f"{html.escape(RECRUIT_FORMS[k]['title'])} — {n}" for k in rounds
+                  if (n := sum(a.kind == k for a in items))]
+        text += "\n" + "\n".join(counts) + "\n\nВыберите анкету."
+    else:
+        text += "\nАнкет без решения нет."
+    buttons = [[IB(text=_queue_label(a), callback_data=f"rq:view:{a.id}:{older}:{page}")]
+               for a in items[page*_QUEUE_SIZE:(page+1)*_QUEUE_SIZE]]
+    nav = []
+    if page:
+        nav.append(IB(text="←", callback_data=f"rq:list:0:{older}:{page-1}"))
+    nav.append(IB(text=f"↻ Обновить · {page+1}/{pages}", callback_data=f"rq:list:0:{older}:{page}"))
+    if page+1 < pages:
+        nav.append(IB(text="→", callback_data=f"rq:list:0:{older}:{page+1}"))
+    buttons.append(nav)
+    if other or older:
+        label = "Последние наборы" if older else "Прошлые наборы"
+        buttons.append([IB(text=f"{label} · {len(other)}", callback_data=f"rq:list:0:{1-older}:0")])
+    return text, InlineKeyboardMarkup(inline_keyboard=buttons)
+
+
 @router.message(Command("pending"), F.chat.id == ADMIN_CHAT_ID)
 async def cmd_pending(message: Message):
     if not await can_decide_application(message.from_user.id):
         return
-    rows = await _db_all("SELECT p.user_id, p.kind, p.created_at, "
-                         "(SELECT h.msg_id FROM app_history h WHERE h.user_id = p.user_id AND h.kind = p.kind ORDER BY h.id DESC LIMIT 1), "
-                         "(SELECT h.username FROM app_history h WHERE h.user_id = p.user_id AND h.kind = p.kind ORDER BY h.id DESC LIMIT 1), "
-                         "(SELECT h.full_name FROM app_history h WHERE h.user_id = p.user_id AND h.kind = p.kind ORDER BY h.id DESC LIMIT 1) "
-                         "FROM applications_pending p ORDER BY p.created_at") or []
-    if not rows:
-        await message.reply("✅ Анкет без решения нет.")
-        return
-    lines = [f"⏳ <b>Анкеты без решения: {len(rows)}</b>\n"]
-    for uid, kind, ts, mid, un, name in rows:
-        title = RECRUIT_FORMS.get(kind, {}).get("title", kind)
-        who = html.escape(name or str(uid)) + (f" @{html.escape(un)}" if un else "")
-        when = ts.astimezone(MSK_TZ).strftime("%d.%m %H:%M")
-        link = f' · <a href="{staff_msg_link(mid)}">анкета</a>' if mid else " · ссылки на анкету нет"
-        lines.append(f"• <b>{html.escape(title)}</b>: {who} (<code>{uid}</code>), {when}{link}")
-    await _send_chunks(message.chat.id, lines, message.message_id)
+    text, kb = await _queue_page(0, 0)
+    await message.reply(text, parse_mode="HTML", reply_markup=kb)
+
+
+async def _queue_edit(message, text, kb):
+    try:
+        await message.edit_text(text, parse_mode="HTML", reply_markup=kb)
+    except TelegramBadRequest as exc:
+        if "not modified" not in str(exc).lower():
+            raise
+
+
+@router.callback_query(F.data.regexp(r"^rq:(list|view|ok|no|archived|do_ok|do_no|do_archived):[0-9]+:[01]:[0-9]+$"))
+async def queue_action(call: CallbackQuery):
+    if not call.message or call.message.chat.id != ADMIN_CHAT_ID or not await can_decide_application(call.from_user.id):
+        return await call.answer("Доступно ответственным по наборам.", show_alert=True)
+    _, action, raw_id, older, page = call.data.split(":")
+    if action == "list":
+        await call.answer()
+        return await _queue_edit(call.message, *await _queue_page(int(older), int(page)))
+    app = await rq.find(int(raw_id))
+    if not app or app.kind not in RECRUIT_KINDS:
+        await call.answer("Анкета уже закрыта или не найдена.", show_alert=True)
+        return await _queue_edit(call.message, *await _queue_page(int(older), int(page)))
+    back = IB(text="← К списку", callback_data=f"rq:list:0:{older}:{page}")
+    suffix = f"{app.id}:{older}:{page}"
+    when = app.created.astimezone(MSK_TZ).strftime("%d.%m.%Y %H:%M МСК") if app.created else "Дата неизвестна"
+    text = (f"<b>{html.escape(_queue_label(app))}</b>\nID: <code>{app.uid}</code>"
+            f"\nНабор №{app.round} · {when}")
+    if action.startswith("do_"):
+        result = action[3:]
+        if not await _apply_decision(call, app, result, via_queue=True):
+            return
+        return await _queue_edit(call.message, text + "\n\n" + _OUTCOME[result],
+                                 InlineKeyboardMarkup(inline_keyboard=[[back]]))
+    await call.answer()
+    buttons = []
+    if action == "view":
+        if app.mid:
+            buttons.append([IB(text="📄 Открыть оригинал", url=staff_msg_link(app.mid))])
+        else:
+            text += "\n⚠️ Ссылка на исходную анкету отсутствует."
+        buttons.extend([[IB(text=_DECISIONS[k], callback_data=f"rq:{k}:{suffix}") for k in ("ok","no")],
+                        [IB(text=_DECISIONS["archived"], callback_data=f"rq:archived:{suffix}")]])
+    else:
+        text += ("\n\nУбрать из очереди без сообщения кандидату?" if action == "archived"
+                 else "\n\nПодтвердить решение? Кандидату будет отправлено сообщение.")
+        buttons.append([IB(text=_DECISIONS[action], callback_data=f"rq:do_{action}:{suffix}")])
+        buttons.append([IB(text="Отмена", callback_data=f"rq:view:{suffix}")])
+    buttons.append([back])
+    await _queue_edit(call.message, text, InlineKeyboardMarkup(inline_keyboard=buttons))
+
 
 @router.message(Command("team"), F.chat.id == ADMIN_CHAT_ID)
 async def cmd_team(message: Message):
@@ -5428,14 +5500,49 @@ async def recruit_chat_message(message: Message, state: FSMContext):
 
 @router.callback_query(F.data.regexp(r"^recdec_(ok|no)_(actor|operator|host|creative)_\d+$"))
 async def recruit_decision(call: CallbackQuery):
-    if not await can_decide_application(call.from_user.id):
-        await call.answer("❌ Анкеты в наборах решают только ответственные по наборам.", show_alert=True)
-        return
-    _, act, kind, uid_s = call.data.split("_")
-    user_id = int(uid_s)
-    accepted = act == "ok"
-    if not await _mark_application_decision(call, accepted, kind, user_id):
-        return
+    if not call.message or call.message.chat.id != ADMIN_CHAT_ID or not await can_decide_application(call.from_user.id):
+        return await call.answer("Доступно ответственным по наборам.", show_alert=True)
+    _, result, kind, uid_s = call.data.split("_")
+    app = await rq.from_card(call.message.message_id, int(uid_s), kind)
+    if not app:
+        return await call.answer("Запись анкеты не найдена. Проверьте /pending.", show_alert=True)
+    await _apply_decision(call, app, result, via_queue=False)
+
+
+async def _apply_decision(call, app, result, *, via_queue):
+    if not await rq.decide(app, result):
+        await call.answer("Эта анкета уже обработана.", show_alert=True)
+        return False
+    kind = app.kind
+    accepted = result == "ok"
+    try:
+        await call.answer(_OUTCOME[result])
+    except Exception:
+        log_event("results")
+    try:
+        if via_queue and app.mid:
+            status = f"{_OUTCOME[result]} · {call.from_user.full_name[:32]}"
+            kb = InlineKeyboardMarkup(inline_keyboard=[[IB(text=status, callback_data="rq:done")]])
+            await bot.edit_message_reply_markup(chat_id=ADMIN_CHAT_ID, message_id=app.mid, reply_markup=kb)
+        elif not via_queue:
+            await _annotate_original(call, accepted)
+    except Exception:
+        # An old/deleted Telegram card must not prevent delivery of the decision.
+        log_event("results")
+    if result == "archived":
+        await alog(call.from_user.id, f"recruit_{kind}_archive", f"№{app.id}")
+        return True
+    await _notify_decision(call, app, accepted)
+    return True
+
+
+@router.callback_query(F.data == "rq:done")
+async def queue_done(call: CallbackQuery):
+    await call.answer("По этой анкете уже принято решение.")
+
+
+async def _notify_decision(call, app, accepted):
+    kind, user_id = app.kind, app.uid
     await alog(call.from_user.id, f"recruit_{kind}_{'accept' if accepted else 'reject'}", f"ID {user_id}")
     role_in, role_on = _RECRUIT_ROLES[kind]
     link, link_err = (None, "")
@@ -5454,11 +5561,12 @@ async def recruit_decision(call: CallbackQuery):
     except Exception as e:
         delivered, deliver_err = False, type(e).__name__
         log_event("applicant")
-    # Стафф всегда получает итог: что создано и дошло ли до человека
+    # Стафф получает результат даже при недоступной исходной карточке.
     if accepted:
         parts = [f"🔗 Ссылка: {html.escape(link)}" if link else f"⚠️ Ссылку не создал: {html.escape(link_err)}. Добавьте человека вручную."]
     else:
         parts = ["Отказ"]
+    parts.insert(0, f"{html.escape(_queue_label(app))} · {get_user_mention(call.from_user)}")
     parts.append("✅ Человеку отправлено." if delivered else f"❌ Человеку НЕ доставлено ({html.escape(deliver_err)}). Напишите ему сами.")
     try:
         await _send_retry(call.message.chat.id, "\n".join(parts), reply_to_message_id=call.message.message_id, parse_mode="HTML",
