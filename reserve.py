@@ -8,7 +8,12 @@ from pathlib import Path
 from psycopg2.extras import execute_batch, execute_values
 
 
+DRAFT_DDL = """CREATE TABLE IF NOT EXISTS recruit_drafts (
+    user_id BIGINT NOT NULL, kind TEXT NOT NULL, payload TEXT NOT NULL,
+    saved BIGINT NOT NULL, PRIMARY KEY(user_id,kind))"""
+
 KEYS = {
+    "recruit_drafts": "user_id,kind",
     "users": "user_id", "settings": "key", "main_admins": "admin_id",
     "admin_agents": "admin_id", "recruiters": "user_id", "testers": "user_id",
     "banned_users": "user_id", "user_notes": "id", "tickets": "ticket_id",
@@ -60,6 +65,34 @@ class Reserve:
         self.offline = True
         self.db.create_function("offline", 0, lambda: self.offline)
 
+        # First upgrade can occur during an outage on an older snapshot.
+        if self.schema and "recruit_drafts" not in self.schema:
+            with self.db:
+                self.db.execute("BEGIN IMMEDIATE")
+                self.db.execute(DRAFT_DDL)
+                columns = dict(user_id="INTEGER", kind="TEXT", payload="TEXT", saved="INTEGER")
+                self.schema["recruit_drafts"] = columns
+                self._track("recruit_drafts", KEYS["recruit_drafts"], columns)
+                if "decided_at" not in self.schema["app_history"]:
+                    self.db.execute("ALTER TABLE app_history ADD COLUMN decided_at INTEGER")
+                    self.schema["app_history"]["decided_at"] = "INTEGER"
+                    for op in ("INSERT", "UPDATE", "DELETE"):
+                        self.db.execute(f"DROP TRIGGER IF EXISTS track_app_history_{op}")
+                    self._track("app_history", "id", self.schema["app_history"])
+                    self.db.execute("""UPDATE dirty SET original=json_insert(original,'$[#]',NULL)
+                                       WHERE tbl='app_history' AND original IS NOT NULL""")
+                self.db.execute("UPDATE meta SET value=? WHERE name='schema'", (json.dumps(self.schema),))
+
+    def _track(self, table, key, columns):
+        for op in ("INSERT", "UPDATE", "DELETE"):
+            ref = "NEW" if op == "INSERT" else "OLD"
+            keys = ",".join(f"{ref}.{c}" for c in key.split(","))
+            before = "NULL" if op == "INSERT" else "json_array(" + ",".join(f"OLD.{c}" for c in columns) + ")"
+            self.db.execute(f"""CREATE TRIGGER track_{table}_{op} AFTER {op} ON {table}
+                WHEN offline() BEGIN
+                INSERT INTO dirty VALUES ('{table}',json_array({keys}),{before})
+                ON CONFLICT(tbl,k) DO NOTHING; END""")
+
     def seed(self, pg):
         """Atomically replace the snapshot, only after pending edits are synced."""
         if self.db.execute("SELECT 1 FROM dirty LIMIT 1").fetchone():
@@ -96,14 +129,7 @@ class Reserve:
                     self.db.execute("DELETE FROM sqlite_sequence WHERE name=?", (table,))
                     self.db.execute("INSERT INTO sqlite_sequence(name,seq) VALUES (?,?)", (table, pg.fetchone()[0]))
                 # Preserve the first before-image, including across process restarts.
-                for op in ("INSERT", "UPDATE", "DELETE"):
-                    ref = "NEW" if op == "INSERT" else "OLD"
-                    keys = ",".join(f"{ref}.{c}" for c in key.split(","))
-                    before = "NULL" if op == "INSERT" else "json_array(" + ",".join(f"OLD.{c}" for c in columns) + ")"
-                    self.db.execute(f"""CREATE TRIGGER track_{table}_{op} AFTER {op} ON {table}
-                        WHEN offline() BEGIN
-                        INSERT INTO dirty VALUES ('{table}',json_array({keys}),{before})
-                        ON CONFLICT(tbl,k) DO NOTHING; END""")
+                self._track(table, key, columns)
             self.db.execute("CREATE INDEX ticket_owner ON tickets(user_id)")
             self.db.execute("CREATE INDEX by_ticket ON message_map(ticket_id)")
             self.db.execute("CREATE INDEX by_app ON app_history(user_id,kind)")

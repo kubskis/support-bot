@@ -109,6 +109,20 @@ def question(form, idx):
     return text
 
 
+def preview(form, i):
+    steps = form["steps"]
+    q = steps[i]
+    text = question(form, i)
+    choices = q.get("options") or (["Да", "Нет"] if q["type"] == "yesno" else [])
+    if choices:
+        text += "\n\n" + html.escape(" • ".join(choices))
+    if q.get("follow"):
+        text += "\nЕсли да → " + html.escape(q["follow"])
+    if q.get("skip"):
+        text += "\nМожно пропустить."
+    return text
+
+
 async def load(kind, defaults):
     row = await _db_one("SELECT value FROM settings WHERE key=%s", ("recruit_form_" + kind,))
     form = deepcopy(defaults[kind])
@@ -193,15 +207,7 @@ async def screen(message, state, draft, page="list", *, send=False, note=""):
             rows.append(move)
         rows.append([b("👁 Посмотреть", f"preview{i}"), b("🗑 Удалить", "delete")])
     elif page == "preview":
-        q = steps[i]
-        text = question(form, i)
-        choices = q.get("options") or (["Да", "Нет"] if q["type"] == "yesno" else [])
-        if choices:
-            text += "\n\n" + html.escape(" • ".join(choices))
-        if q.get("follow"):
-            text += "\nЕсли да → " + html.escape(q["follow"])
-        if q.get("skip"):
-            text += "\nМожно пропустить."
+        text = preview(form, i)
         nav = []
         if i:
             nav.append(b("← Предыдущий", f"preview{i-1}"))
@@ -295,6 +301,8 @@ async def navigate(call, state, defaults, back):
         d["i"], page = len(steps), "types"
     elif action.startswith("item"):
         d["i"], page = int(action[4:]), "item"
+    elif action.startswith("preview") and not steps:
+        return await call.answer("Сначала добавьте вопрос.", show_alert=True)
     elif action.startswith("preview"):
         d["i"], page = int(action[7:]), "preview"
     elif action in ("up", "down"):

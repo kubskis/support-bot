@@ -47,6 +47,8 @@ from aiogram.methods import GetUpdates
 from aiogram.exceptions import TelegramConflictError, TelegramUnauthorizedError
 import question_editor as editor
 import questionnaire
+import drafts
+import positions as pos
 from tickets import (
     create_ticket, reject_pending, retry_missing_cards,
     touch_ticket,
@@ -985,7 +987,7 @@ async def _save_username(uid: int, uname: str):
 from aiogram.methods import SendMessage as _SendMessage
 from aiogram.fsm.storage.base import StorageKey as _StorageKey
 
-_FLOW_EXCLUDE = ("BlStates:", "QuestionEditor:", "RecruitStates:answering")   # у них свои кнопки отмены или заказ нельзя «отменить» общей кнопкой
+_FLOW_EXCLUDE = ("BlStates:", "QuestionEditor:", "RoleEditor:", "RecruitStates:answering")   # у них свои кнопки отмены или заказ нельзя «отменить» общей кнопкой
 _FLOW_HIST = {}     # uid -> стек предыдущих состояний сценария
 _FLOW_PROMPT = {}   # (uid, состояние) -> последний вопрос (текст, parse_mode), чтобы «Назад» его показал снова
 
@@ -1181,6 +1183,28 @@ async def can_decide_application(user_id: int) -> bool:
         return await is_recruiter(user_id)
     return await is_main_admin(user_id) or await is_support_member(user_id)
 
+async def _current_staff(uid):
+    try:
+        member = await bot.get_chat_member(ADMIN_CHAT_ID, uid)
+        return member.status in ("creator", "administrator", "member") or (
+            member.status == "restricted" and member.is_member)
+    except Exception:
+        log_event("staff_check")
+        return False
+
+
+async def _allowed_kinds(uid):
+    common = await can_decide_application(uid)
+    assigned = any(uid in c.get("staff", []) for c in pos.CONFIG.values())
+    verified = assigned and await _current_staff(uid)
+    allowed = []
+    for k in RECRUIT_KINDS:
+        staff = pos.config(k).get("staff")
+        if (staff and verified and uid in staff) or (not staff and common):
+            allowed.append(k)
+    return allowed
+
+
 async def is_support_member(user_id: int) -> bool:
     if await is_main_admin(user_id):
         return True
@@ -1342,12 +1366,14 @@ async def recruit_sub_count(kind: str) -> int:
         return 0
 
 def _recruit_closed_text(kind: str, subscribed: bool) -> str:
-    base = f"{ICON_WARN} {RECRUIT_KINDS[kind][1]} в данный момент закрыт."
+    base = f"{ICON_WARN} {html.escape(RECRUIT_KINDS[kind][1])} в данный момент закрыт."
     if subscribed:
         base += "\n\n🔔 Я напишу вам, как только набор откроется (один раз)."
     return base
 
 async def _recruit_closed_kb(uid: int, kind: str):
+    if not pos.flag(kind, "notify"):
+        return None
     has = await recruit_sub_has(uid, kind)
     return InlineKeyboardMarkup(inline_keyboard=[[
         IB(text="🔕 Не уведомлять" if has else "🔔 Сообщить, когда откроется",
@@ -1805,15 +1831,24 @@ def pay_kb():
         [IB(text="🔙 Назад", callback_data="back_to_adm")],
     ])
 
-async def recruit_kb():
+async def recruit_kb(page=0):
     def _st(v):
         return ("🟢", "открыт") if v == "true" else ("🔴", "закрыт")
     rows = []
-    for kind, (setting, _title, _go) in RECRUIT_KINDS.items():
+    for kind, (setting, _title, _go) in list(RECRUIT_KINDS.items()):
+        if pos.archived(kind):
+            continue
         ic, word = _st(await get_setting(setting, "false"))
         # кружок стоит первым: в таком случае он становится тгп-иконкой кнопки
-        rows.append([IB(text=f"{ic} {RECRUIT_FORMS[kind]['title']} · {word}", callback_data=f"toggle_recruit_{kind}"),
+        rows.append([IB(text=f"{ic} {RECRUIT_FORMS[kind]['title']} · {word}", callback_data=f"pos:view:{kind}"),
                      IB(text="✏️ Вопросы", callback_data=f"qe:open:{kind}")])
+    if len(rows) > 15:
+        last = (len(rows)-1)//15
+        page = min(page, last)
+        rows = rows[page*15:(page+1)*15]
+        rows.append([IB(text=title, callback_data=f"pos:page:{target}") for title,target in
+                     (("←",page-1),("→",page+1)) if 0 <= target <= last])
+    rows.append([IB(text="➕ Создать набор", callback_data="pos:new:x"), IB(text="📦 Архив", callback_data="pos:bin:x")])
     rows.append([IB(text="🔙 Назад", callback_data="adm_access")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
@@ -2295,15 +2330,200 @@ async def back_to_admin_panel(call: CallbackQuery):
     await call.answer()
 
 @router.callback_query(F.data == "adm_recruit")
-async def adm_recruit_screen(call: CallbackQuery):
-    if not await is_main_admin(call.from_user.id): return
-    await call.message.edit_text(
-        "📝 <b>Наборы</b>\n\nСлева — открыть или закрыть набор. Справа — изменить вопросы.\n"
-        f"🔔 Ждут открытия: актёры {await recruit_sub_count('actor')}, операторы {await recruit_sub_count('operator')}, ведущие {await recruit_sub_count('host')}, творческие {await recruit_sub_count('creative')}. "
-        "Когда включите набор, им уйдёт разовое уведомление.",
-        reply_markup=await recruit_kb(), parse_mode="HTML"
-    )
+async def adm_recruit_screen(call: CallbackQuery, state: FSMContext = None):
+    if not await is_main_admin(call.from_user.id):
+        return
+    if state:
+        await state.clear()
+    await call.message.edit_text("📝 <b>Наборы</b>\n\nВыберите должность для управления или откройте редактор вопросов.",
+                                 reply_markup=await recruit_kb(), parse_mode="HTML")
     await call.answer()
+
+
+async def _position_card(message, k, *, send=False, note=""):
+    form, _ = await editor.load(k, RECRUIT_FORMS)
+    opened = await get_setting(RECRUIT_KINDS[k][0], "false") == "true"
+    status = "В архиве" if pos.archived(k) else "Открыт" if opened else "Закрыт"
+    text = (note + "\n\n" if note else "") + await recruit_summary(k)
+    text += f"\n\n{status} · Вопросов: {len(form['steps'])} · Подписчиков: {await recruit_sub_count(k)}"
+    rows = []
+    if pos.archived(k):
+        rows.append([("Восстановить закрытым", f"pos:restore:{k}")])
+    else:
+        rows.extend([[("🔴 Закрыть" if opened else "🟢 Открыть", f"pos:toggle:{k}")],
+                     [("✏️ Вопросы", f"qe:open:{k}"), ("⚙️ Настройки", f"pos:settings:{k}")],
+                     [("👁 Предпросмотр", f"pos:preview:{k}:0"), ("Ответственные", f"pos:staff:{k}")],
+                     [("📦 Архивировать", f"pos:archive:{k}")]])
+    rows.extend([[("Дублировать набор", f"pos:copy:{k}")], [("← К наборам", "adm_recruit")]])
+    method = message.answer if send else message.edit_text
+    await method(text, parse_mode="HTML", reply_markup=editor.markup(rows))
+
+
+async def _position_prompt(message, state, data):
+    await state.set_state(pos.RoleEditor.input)
+    await state.set_data({"position": data})
+    field = data["field"]
+    back = "pos:view:" + data["kind"] if data.get("kind") else "adm_recruit"
+    await message.answer(pos.prompt(field, data.get("create", False)),
+                         reply_markup=editor.markup([[("Отмена", back)]]))
+
+
+def _position_sources(nonce):
+    rows = [[("С нуля", f"pos:source:blank:{nonce}")]]
+    rows.extend([("Вопросы · " + RECRUIT_FORMS[k]["title"], f"pos:source:{k}:{nonce}")]
+                for k in RECRUIT_KINDS if not pos.archived(k))
+    rows.append([("Отмена", "adm_recruit")])
+    return editor.markup(rows)
+
+
+async def _create_position(message, state, data, source, send=False):
+    cfg = data["cfg"]
+    if any(f["title"].casefold() == cfg["title"].casefold() for f in RECRUIT_FORMS.values()):
+        await state.clear()
+        return await message.answer("Такая должность уже есть. Начните заново с другим названием.",
+                                    reply_markup=editor.markup([[("К наборам", "adm_recruit")]]))
+    k = "r" + uuid.uuid4().hex[:12]
+    form = None
+    if source != "blank":
+        if source not in RECRUIT_KINDS:
+            return
+        form, _ = await editor.load(source, RECRUIT_FORMS)
+        if not form["steps"]:
+            return await message.answer("Сначала опубликуйте вопросы исходного набора.")
+        if data.get("create") and cfg.get("intro"):
+            form["intro"] = html.escape(cfg["intro"])
+    await pos.store(k, cfg, RECRUIT_KINDS, RECRUIT_FORMS, form)
+    await state.clear()
+    await _position_card(message, k, send=send, note="✅ Набор создан и закрыт." +
+                         (" Проверьте вопросы." if form else " Добавьте вопросы и опубликуйте анкету."))
+
+
+@router.callback_query(F.data.startswith("pos:"))
+async def position_action(call: CallbackQuery, state: FSMContext):
+    if not call.message or call.message.chat.type != "private" or not await is_main_admin(call.from_user.id):
+        return await call.answer("Только для главных администраторов.", show_alert=True)
+    async with pos.LOCK:
+        return await _position_action(call, state)
+
+
+async def _position_action(call, state):
+    msg = call.message
+    _, act, k, *args = call.data.split(":")
+    if act == "source":
+        data = (await state.get_data()).get("position", {})
+        if not data.get("ready") or args != [data["ready"]] or data.get("author") != call.from_user.id:
+            return await call.answer("Создание уже завершено или отменено.")
+        await call.answer()
+        return await _create_position(msg, state, data, k)
+    await state.clear()
+    if act == "page":
+        await call.answer()
+        return await msg.edit_reply_markup(reply_markup=await recruit_kb(int(k)))
+    if act == "new":
+        await call.answer()
+        return await _position_prompt(msg, state, dict(field="title", create=True, cfg={}, author=call.from_user.id))
+    if act == "bin":
+        rows = [[(RECRUIT_FORMS[i]["title"], "pos:view:" + i)] for i in RECRUIT_KINDS if pos.archived(i)]
+        await call.answer()
+        return await msg.edit_text("📦 Архив наборов" if rows else "Архив пуст.",
+                                   reply_markup=editor.markup(rows + [[("← Назад", "adm_recruit")]]))
+    if k not in RECRUIT_KINDS:
+        return await call.answer("Набор не найден.")
+    cfg = pos.base(k, RECRUIT_KINDS, RECRUIT_FORMS)
+    if pos.archived(k) and act not in ("restore", "view", "copy"):
+        return await call.answer("Набор в архиве.")
+    if act == "toggle":
+        return await _toggle_position(call, k, True)
+    if act == "archive":
+        await call.answer()
+        return await msg.edit_text("Закрыть и убрать набор в архив? История и поданные анкеты сохранятся.",
+            reply_markup=editor.markup([[("Архивировать", "pos:confirm:" + k)], [("Отмена", "pos:view:" + k)]]))
+    if act in ("confirm", "restore"):
+        if act == "restore" and not pos.archived(k):
+            return await call.answer("Набор уже восстановлен.")
+        await set_setting(RECRUIT_KINDS[k][0], "false")
+        cfg["archived"] = act == "confirm"
+        await pos.store(k, cfg, RECRUIT_KINDS, RECRUIT_FORMS)
+    if act in pos.FIELDS or act == "copy":
+        await call.answer()
+        return await _position_prompt(msg, state, dict(kind=k, field="title" if act=="copy" else act,
+                                                       copy=act=="copy"))
+    if act in pos.FLAGS:
+        cfg[act] = not pos.flag(k, act)
+        await pos.store(k, cfg, RECRUIT_KINDS, RECRUIT_FORMS)
+        await _check_limit(k)
+        act = "settings"
+    if act == "preview":
+        f, _ = await editor.load(k, RECRUIT_FORMS)
+        if not f["steps"]:
+            return await call.answer("Добавьте вопросы.", show_alert=True)
+        i = min(int(args[0]), len(f["steps"])-1)
+        nav = [(label, f"pos:preview:{k}:{j}") for label,j in (("←", i-1), ("→", i+1)) if 0 <= j < len(f["steps"])]
+        await call.answer()
+        return await msg.edit_text(editor.preview(f, i), parse_mode="HTML", reply_markup=editor.markup(
+            ([nav] if nav else []) + [[("Назад", "pos:view:" + k)]]))
+    await call.answer()
+    if act == "settings":
+        text, kb = pos.settings(k, cfg)
+        return await msg.edit_text(text, parse_mode="HTML", reply_markup=kb)
+    await _position_card(msg, k)
+
+
+@router.message(pos.RoleEditor.input, F.chat.type == "private")
+async def position_input(message: Message, state: FSMContext):
+    if not await is_main_admin(message.from_user.id):
+        return await state.clear()
+    if await state.get_state() != pos.RoleEditor.input.state:
+        raise SkipHandler()
+    async with pos.LOCK:
+        d = (await state.get_data()).get("position")
+        if not d:
+            return
+        if d.get("ready"):
+            return await message.answer("Выберите источник вопросов.", reply_markup=_position_sources(d["ready"]))
+        field = d["field"]
+        raw = (message.text or "").strip()
+        try:
+            val = None if raw == "-" and field != "title" else pos.value(field, raw)
+        except ValueError as exc:
+            return await message.answer(str(exc))
+        k = d.get("kind")
+        if field == "title" and any(f["title"].casefold() == val.casefold() and
+                                     (i != k or d.get("copy")) for i,f in RECRUIT_FORMS.items()):
+            return await message.answer("Название уже занято. Пришлите другое.")
+        if field == "chat" and val:
+            try:
+                member = await bot.get_chat_member(val, bot.id)
+                if member.status != "administrator" or not member.can_invite_users:
+                    raise ValueError()
+            except Exception:
+                return await message.answer("Проверьте ID группы и право бота приглашать участников. Или отправьте «-».")
+        if field == "staff" and val:
+            for uid in val:
+                if not await _current_staff(uid):
+                    return await message.answer(f"Не удалось подтвердить участие {uid} в чате сотрудников. Проверьте список.")
+        if d.get("copy"):
+            return await _create_position(message, state, {"cfg": pos.copy_config(k, val)}, k, True)
+        cfg = d["cfg"] if d.get("create") else pos.base(k, RECRUIT_KINDS, RECRUIT_FORMS)
+        if val is not None:
+            cfg[field] = val
+        elif field == "button":
+            cfg[field] = "Набор · " + cfg["title"]
+        else:
+            cfg.pop(field, None)
+        if d.get("create"):
+            i = pos.WIZARD.index(field) + 1
+            if i < len(pos.WIZARD):
+                d["field"] = pos.WIZARD[i]
+                return await _position_prompt(message, state, d)
+            d["ready"] = editor.token()
+            await state.set_data({"position": d})
+            return await message.answer("Создать вопросы с нуля или скопировать опубликованные?", reply_markup=_position_sources(d["ready"]))
+        await pos.store(k, cfg, RECRUIT_KINDS, RECRUIT_FORMS)
+        await _check_limit(k)
+        await state.clear()
+        await _position_card(message, k, send=True, note="✅ Настройки сохранены.")
+
 
 @router.callback_query(F.data == "adm_system")
 async def adm_system_screen(call: CallbackQuery):
@@ -4557,9 +4777,11 @@ async def shopa_history(call: CallbackQuery):
 # СИСТЕМА НАБОРА В ХЕЛПЕРЫ И ИСКАТЕЛИ СЕКРЕТОВ
 # ----------------------------------------------------------------------
 
-@router.callback_query(F.data.regexp(r"^rsub_(on|off)_(actor|operator|host|creative)$"))
+@router.callback_query(F.data.regexp(r"^rsub_(on|off)_(actor|operator|host|creative|r[0-9a-f]{12})$"))
 async def recruit_sub_callback(call: CallbackQuery):
     _, act, kind = call.data.split("_")
+    if kind not in RECRUIT_KINDS or pos.archived(kind) or not pos.flag(kind, "notify"):
+        return await call.answer("Подписка недоступна.")
     uid = call.from_user.id
     if await is_banned(uid):
         await call.answer("Недоступно.", show_alert=True)
@@ -4599,7 +4821,7 @@ async def notify_recruit_open(kind: str, admin_id: int = 0):
             "<i>Это разовое уведомление. Чтобы получить следующее, подпишитесь снова в боте.</i>")
     sent = failed = 0
     for i, (uid,) in enumerate(rows):
-        if i % 20 == 0 and await get_setting(setting, "false") != "true":
+        if i % 20 == 0 and (not pos.flag(kind, "notify") or await get_setting(setting, "false") != "true"):
             break                      # набор закрыли обратно: оставшихся не трогаем
         try:
             if await is_banned(uid):
@@ -4807,26 +5029,91 @@ async def app_history_rows(uid: int, kind: str):
     return await _db_all("SELECT msg_id, round, username, full_name, created_at FROM app_history "
                          "WHERE user_id = %s AND kind = %s ORDER BY id", (uid, kind)) or []
 
-async def _recruit_start(kind: str, message: Message, state: FSMContext, user=None):
-    uid = (user or message.from_user).id
+async def _availability(kind, user, rnd):
+    if kind not in RECRUIT_KINDS or pos.archived(kind):
+        return "Набор больше недоступен."
+    if await get_setting(RECRUIT_KINDS[kind][0], "false") != "true":
+        return "Набор закрыт. Отправка анкеты недоступна."
+    if rnd != await recruit_round(kind):
+        return "Начался новый раунд. Откройте «Наборы» и начните новую анкету."
+    if pos.flag(kind, "username") and not user.username:
+        return "Для этого набора нужен @username. Установите его в Telegram и вернитесь к анкете."
+    if await app_pending_exists(user.id, kind):
+        return _APP_PENDING_TEXT
+    return await pos.restriction(kind, user.id, rnd)
+
+
+async def _recruit_start(kind: str, message: Message, state: FSMContext, user=None, fresh=False):
+    user = user or message.from_user
+    uid = user.id
     await register_user(uid)
     if await is_banned(uid):
         return
-    setting, title, _go = RECRUIT_KINDS[kind]
-    if await get_setting(setting, "false") != "true":
+    if kind not in RECRUIT_KINDS:
+        return await message.answer("Набор не найден.")
+    rnd = await recruit_round(kind)
+    await state.clear()
+    if not fresh:
+        saved, stamp = await drafts.read(uid, kind)
+        if saved:
+            allowed = (not pos.archived(kind) and saved["round"] == rnd
+                       and await get_setting(RECRUIT_KINDS[kind][0], "false") == "true")
+            text, kb = drafts.menu(saved, stamp, MSK_TZ, allowed)
+            return await message.answer(text, reply_markup=kb, parse_mode="HTML")
+    if pos.archived(kind):
+        return await message.answer("Набор в архиве.")
+    if await get_setting(RECRUIT_KINDS[kind][0], "false") != "true":
         has = await recruit_sub_has(uid, kind)
-        await message.answer(_recruit_closed_text(kind, has), reply_markup=await _recruit_closed_kb(uid, kind), parse_mode="HTML")
-        return
-    if await app_pending_exists(uid, kind):
-        await message.answer(_APP_PENDING_TEXT, parse_mode="HTML")
-        return
+        return await message.answer(_recruit_closed_text(kind, has), reply_markup=await _recruit_closed_kb(uid, kind), parse_mode="HTML")
+    reason = await _availability(kind, user, rnd)
+    if reason:
+        return await message.answer(reason, parse_mode="HTML")
     form, _ = await editor.load(kind, RECRUIT_FORMS)
     if not form["steps"] or form.get("hidden"):
-        await message.answer(f"{ICON_WARN} Анкета для набора «{html.escape(form['title'])}» пока не готова. Загляните позже.", parse_mode="HTML")
-        return
-    await state.clear()
+        return await message.answer("Анкета пока не готова. Загляните позже.")
     await state.set_state(RecruitStates.answering)
-    await questionnaire.ask(message, state, dict(rk=kind, rform=form, responses={}), 0)
+    await questionnaire.ask(message, state, dict(rk=kind, owner=uid, round=rnd, rform=form, responses={}), 0)
+
+
+@router.callback_query(F.data.startswith("rd:"), F.message.chat.type == "private")
+async def draft_action(call: CallbackQuery, state: FSMContext):
+    _, act, kind, rev = call.data.split(":")
+    uid = call.from_user.id
+    async with _REC_LOCKS.setdefault(uid, asyncio.Lock()):
+        data, _ = await drafts.read(uid, kind)
+        if not data or data["revision"] != rev:
+            return await call.answer("Черновик изменился. Откройте «Наборы» заново.", show_alert=True)
+        if act in ("new", "delete"):
+            await call.answer()
+            label = "Начать заново" if act == "new" else "Удалить"
+            return await call.message.answer("Удалить сохранённые ответы?", reply_markup=editor.markup(
+                [[(label, f"rd:confirm{act}:{kind}:{rev}")], [("Отмена", f"rd:back:{kind}:{rev}")]]))
+        if act == "confirmdelete":
+            await drafts.remove(uid, kind)
+            if (await state.get_data()).get("rk") == kind:
+                await state.clear()
+            await call.answer("Черновик удалён.")
+            return await call.message.edit_text("Черновик удалён.")
+        if await is_banned(uid):
+            return await call.answer("Недоступно.")
+        await call.answer()
+        if act in ("back", "confirmnew"):
+            return await _recruit_start(kind, call.message, state, call.from_user, fresh=act=="confirmnew")
+        if act == "resume":
+            reason = await _availability(kind, call.from_user, data["round"])
+            if reason:
+                return await call.message.answer(reason, parse_mode="HTML")
+            await state.clear()
+            await state.set_state(RecruitStates.answering)
+            await drafts.resume(call.message, state, data)
+
+
+async def _pause_form(call, state):
+    await state.clear()
+    await call.answer()
+    await call.message.answer("💾 Черновик сохранён. Чтобы продолжить, откройте «Наборы».",
+                              reply_markup=await main_keyboard(call.from_user.id))
+
 
 async def start_actor_apply(message: Message, state: FSMContext):
     await _recruit_start("actor", message, state)
@@ -4842,25 +5129,31 @@ async def start_creative_apply(message: Message, state: FSMContext):
 
 @router.message(F.text.in_(btn_texts(BTN_RECRUIT)), F.chat.type == "private")
 async def recruit_menu(message: Message, state: FSMContext):
-    """Кнопка «Наборы»: показывает только открытые наборы (все закрыты: сообщение об этом)."""
+    """Открытые направления, видимые закрытые наборы и свои черновики."""
     uid = message.from_user.id
     await register_user(uid)
     if await is_banned(uid):
         return
     await state.clear()
-    opened = []
-    for k, v in RECRUIT_KINDS.items():
-        if await get_setting(v[0], "false") == "true":
-            form, _ = await editor.load(k, RECRUIT_FORMS)
-            if form["steps"] and not form.get("hidden"):
-                opened.append((k, v[1]))
-    if not opened:
-        await message.answer(f"{ICON_LOCK} Сейчас все наборы закрыты. Следите за новостями.", parse_mode="HTML")
-        return
-    kb = InlineKeyboardMarkup(inline_keyboard=[[IB(text=t, callback_data=f"recopen_{k}")] for k, t in opened])
-    await message.answer("📝 <b>Открытые наборы</b>\n\nВыберите набор:", reply_markup=kb, parse_mode="HTML")
+    saved = {k for (k,) in await _db_all("SELECT kind FROM recruit_drafts WHERE user_id=%s AND saved>%s",
+                                          (uid, int(time.time()) - drafts.TTL))}
+    rows = []
+    for k, v in list(RECRUIT_KINDS.items()):
+        if k in saved:
+            rows.append([IB(text="💾 " + v[1], callback_data=f"recopen_{k}")])
+        elif not pos.archived(k):
+            opened = await get_setting(v[0], "false") == "true"
+            if opened or pos.flag(k, "visible"):
+                form, _ = await editor.load(k, RECRUIT_FORMS)
+                if form["steps"] and not form.get("hidden"):
+                    rows.append([IB(text=("" if opened else "🔒 ") + v[1], callback_data=f"recopen_{k}")])
+    if not rows:
+        return await message.answer(f"{ICON_LOCK} Сейчас все наборы закрыты. Следите за новостями.", parse_mode="HTML")
+    await message.answer("📝 <b>Наборы</b>\n\nВыберите направление. 💾 — сохранённая анкета.",
+                         reply_markup=InlineKeyboardMarkup(inline_keyboard=rows), parse_mode="HTML")
 
-@router.callback_query(F.data.regexp(r"^recopen_(actor|operator|host|creative)$"))
+
+@router.callback_query(F.data.regexp(r"^recopen_(actor|operator|host|creative|r[0-9a-f]{12})$"))
 async def recruit_menu_pick(call: CallbackQuery, state: FSMContext):
     await call.answer()
     async with _REC_LOCKS.setdefault(call.from_user.id, asyncio.Lock()):
@@ -4871,7 +5164,7 @@ _RECRUIT_STARTERS = {"actor": start_actor_apply, "operator": start_operator_appl
 @router.callback_query(F.data.startswith("qa:"))
 async def recruit_button(call: CallbackQuery, state: FSMContext):
     async with _REC_LOCKS.setdefault(call.from_user.id, asyncio.Lock()):
-        await questionnaire.button(call, state, await state.get_data(), _recruit_submit_locked, flow_cancel)
+        await questionnaire.button(call, state, await state.get_data(), _recruit_submit_locked, _pause_form)
 
 
 @router.message(RecruitStates.answering, F.chat.type == "private")
@@ -4880,9 +5173,13 @@ async def recruit_answer(message: Message, state: FSMContext):
         await questionnaire.respond(message, state, await state.get_data(), roblox_lookup, _recruit_submit_locked, spawn)
 
 
+def _applicant_tag(user):
+    return "@" + html.escape(user.username) if user.username else f"ID {user.id}"
+
+
 async def _recruit_post_card(kind, user, top, lines, attachments):
     for label, typ, answer in attachments:
-        caption = f"{label} · @{html.escape(user.username)}"
+        caption = f"{label} · {_applicant_tag(user)}"
         if typ in ("voice", "document"):
             send = bot.send_voice if typ == "voice" else bot.send_document
             await send(ADMIN_CHAT_ID, answer["file"], caption=caption, parse_mode="HTML")
@@ -4906,31 +5203,29 @@ async def _recruit_post_card(kind, user, top, lines, attachments):
     pages = questionnaire.pages(top, lines)
     for i, text in enumerate(pages):
         if len(pages) > 1:
-            text = f"<b>{html.escape(RECRUIT_FORMS[kind]['title'])} · @{html.escape(user.username)} · {i+1}/{len(pages)}</b>\n" + text
+            text = f"<b>{html.escape(RECRUIT_FORMS[kind]['title'])} · {_applicant_tag(user)} · {i+1}/{len(pages)}</b>\n" + text
         kb = recruit_decision_kb(kind, user.id) if i == len(pages)-1 else None
         sent = await bot.send_message(ADMIN_CHAT_ID, text, reply_markup=kb, parse_mode="HTML")
     return sent
 
 
 async def _recruit_submit_locked(message: Message, state: FSMContext, user):
+    async with pos.LOCK:
+        await _submit_current(message, state, user)
+
+
+async def _submit_current(message, state, user):
     data = await state.get_data()
     kind = data["rk"]
     form = data["rform"]
-    if not user.username:
-        await message.answer(
-            f"{ICON_WARN} <b>У вас не установлен @username в профиле Telegram!</b>\n\n"
-            "Для связи с администрацией нужен юзернейм. Установите его в настройках Telegram и отправьте анкету заново.",
-            reply_markup=await main_keyboard(user.id), parse_mode="HTML")
+    reason = await _availability(kind, user, data["round"])
+    if reason or await is_banned(user.id):
         await state.clear()
-        return
-    if await app_pending_exists(user.id, kind):
-        await state.clear()
-        await message.answer(_APP_PENDING_TEXT, reply_markup=await main_keyboard(user.id), parse_mode="HTML")
-        return
+        return await message.answer(reason or "Подача недоступна.", reply_markup=await main_keyboard(user.id), parse_mode="HTML")
     lines, attachments, rb_id = questionnaire.results(data)
     top = (
         f"📝 <b>Новая заявка: {html.escape(form['title'])}</b>\n\n"
-        f"👤 От: {get_user_mention(user)}\n🆔 ID: <code>{user.id}</code>\n👤 Username: @{html.escape(user.username)}"
+        f"👤 От: {get_user_mention(user)}\n🆔 ID: <code>{user.id}</code>\n👤 Профиль: {_applicant_tag(user)}"
     )
     cur_round = await recruit_round(kind)
     prev = [r for r in await app_history_rows(user.id, kind) if int(r[1] or 0) == cur_round]   # только этот набор: после нового открытия счёт с нуля
@@ -4964,19 +5259,15 @@ async def _recruit_submit_locked(message: Message, state: FSMContext, user):
         await message.answer("Отправить анкету не удалось. Повторите ответ на последний вопрос.",
                              reply_markup=questionnaire.keyboard(data))
         return
-    log_event("application", role=kind)
     await state.clear()
     try:
-        await _db_exec("INSERT INTO app_history (user_id, kind, msg_id, round, username, full_name, roblox_id) VALUES (%s, %s, %s, %s, %s, %s, %s)",
-                       (user.id, kind, sent.message_id, cur_round, user.username or "", user.full_name or "",
-                        int(rb_id) if rb_id else None))
+        await drafts.finish(user, kind, sent.message_id, cur_round, rb_id)
+        log_event("application", role=kind)
     except Exception:
         log_event("application_history")
         await app_pending_clear(user.id, kind)
         await message.answer("Анкета отправлена в чат, но не сохранилась в списке. Свяжитесь с поддержкой.")
         return
-    await map_message(sent.message_id, user.id, 0)
-    await app_msg_add(sent.message_id, sent.message_id, user.id, kind, "card")
     await message.answer(f"{ICON_CHECK} Ваша анкета успешно отправлена администрации! Ожидайте ответа.{get_night_notice_application()}",
                          reply_markup=await main_keyboard(user.id), parse_mode="HTML")
 
@@ -4998,6 +5289,8 @@ async def _annotate_original(call, accepted):
 
 
 def team_chat_id(kind: str) -> int:
+    if pos.config(kind).get("chat"):
+        return pos.config(kind)["chat"]
     raw = os.getenv(f"TEAM_CHAT_ID_{kind.upper()}") or os.getenv("TEAM_CHAT_ID") or ""
     try:
         return int(raw.strip())
@@ -5042,7 +5335,7 @@ async def cmd_clearkb(message: Message):
     await message.answer("Клавиатура убрана.", reply_markup=ReplyKeyboardRemove())
 
 def team_chat_ids() -> set:
-    ids = set()
+    ids = {c["chat"] for c in pos.CONFIG.values() if c.get("chat")}
     for k, v in os.environ.items():
         if k == "TEAM_CHAT_ID" or k.startswith("TEAM_CHAT_ID_"):
             try:
@@ -5151,9 +5444,10 @@ def _queue_label(app):
     return f"№{app.id} · {title} · {who[:32]}"
 
 
-async def _queue_page(older, page):
-    rounds = {kind: await recruit_round(kind) for kind in RECRUIT_KINDS}
-    rows = await rq.waiting(RECRUIT_KINDS)
+async def _queue_page(older, page, kinds=None):
+    kinds = tuple(RECRUIT_KINDS) if kinds is None else kinds
+    rounds = {kind: await recruit_round(kind) for kind in kinds}
+    rows = await rq.waiting(kinds)
     active = [r for r in rows if r.round == rounds[r.kind]]
     past = [r for r in rows if r.round != rounds[r.kind]]
     items, other = (past, active) if older else (active, past)
@@ -5184,9 +5478,10 @@ async def _queue_page(older, page):
 
 @router.message(Command("pending"), F.chat.id == ADMIN_CHAT_ID)
 async def cmd_pending(message: Message):
-    if not await can_decide_application(message.from_user.id):
+    allowed = await _allowed_kinds(message.from_user.id)
+    if not allowed:
         return
-    text, kb = await _queue_page(0, 0)
+    text, kb = await _queue_page(0, 0, allowed)
     await message.reply(text, parse_mode="HTML", reply_markup=kb)
 
 
@@ -5200,16 +5495,19 @@ async def _queue_edit(message, text, kb):
 
 @router.callback_query(F.data.regexp(r"^rq:(list|view|ok|no|archived|do_ok|do_no|do_archived):[0-9]+:[01]:[0-9]+$"))
 async def queue_action(call: CallbackQuery):
-    if not call.message or call.message.chat.id != ADMIN_CHAT_ID or not await can_decide_application(call.from_user.id):
+    allowed = await _allowed_kinds(call.from_user.id)
+    if not call.message or call.message.chat.id != ADMIN_CHAT_ID or not allowed:
         return await call.answer("Доступно ответственным по наборам.", show_alert=True)
     _, action, raw_id, older, page = call.data.split(":")
     if action == "list":
         await call.answer()
-        return await _queue_edit(call.message, *await _queue_page(int(older), int(page)))
+        return await _queue_edit(call.message, *await _queue_page(int(older), int(page), allowed))
     app = await rq.find(int(raw_id))
-    if not app or app.kind not in RECRUIT_KINDS:
+    if app and app.kind not in allowed:
+        return await call.answer("Вы не отвечаете за этот набор.", show_alert=True)
+    if not app:
         await call.answer("Анкета уже закрыта или не найдена.", show_alert=True)
-        return await _queue_edit(call.message, *await _queue_page(int(older), int(page)))
+        return await _queue_edit(call.message, *await _queue_page(int(older), int(page), allowed))
     back = IB(text="← К списку", callback_data=f"rq:list:0:{older}:{page}")
     suffix = f"{app.id}:{older}:{page}"
     when = app.created.astimezone(MSK_TZ).strftime("%d.%m.%Y %H:%M МСК") if app.created else "Дата неизвестна"
@@ -5242,16 +5540,21 @@ async def queue_action(call: CallbackQuery):
 @router.message(Command("team"), F.chat.id == ADMIN_CHAT_ID)
 async def cmd_team(message: Message):
     """Принятые по наборам (последние 2 набора каждого вида) и отметка, кто сейчас в командной группе."""
-    if not await can_decide_application(message.from_user.id):
+    allowed = await _allowed_kinds(message.from_user.id)
+    if not allowed:
         return
     note = "" if any(team_chat_id(k) for k in RECRUIT_KINDS) else "\n⚠️ Не задана TEAM_CHAT_ID: членство в группе проверить нельзя."
     await bot.send_message(message.chat.id, "👥 <b>Принятые по наборам</b> (последние 2 набора каждого вида)" + note, parse_mode="HTML", reply_to_message_id=message.message_id)
     out = []
     shown = 0   # сколько настоящих таблиц уже отправлено
-    for kind in RECRUIT_KINDS:
+    for kind in allowed:
         acc = await _db_all("SELECT target, details, ts FROM admin_log WHERE action = %s ORDER BY ts DESC LIMIT 200",
                             (f"recruit_{kind}_accept",)) or []
+        accepted = await _db_all("""SELECT user_id,created_at,round,msg_id,username,full_name
+            FROM app_history WHERE kind=%s AND result='ok' ORDER BY id DESC LIMIT 200""", (kind,))
         people = {}
+        for uid, ts, rnd, mid, un, name in accepted:
+            people.setdefault(uid, (ts, int(rnd or 0), mid, un, name))
         for tgt, details, ts in acc:
             m = re.search(r"\d+", tgt or "") or re.search(r"\d+", details or "")   # ID пишется в поле target ("ID 123")
             if not m:
@@ -5434,10 +5737,10 @@ async def team_join_request(req: ChatJoinRequest):
 
 _RECRUIT_ROLES = {"actor": ("актёром", "актёра"), "operator": ("оператором", "оператора"), "host": ("ведущим", "ведущего"), "creative": ("творческой личностью", "творческую личность")}
 
-@router.callback_query(F.data.regexp(r"^recq_(actor|operator|host|creative)_\d+$"))
+@router.callback_query(F.data.regexp(r"^recq_(actor|operator|host|creative|r[0-9a-f]{12})_\d+$"))
 async def recruit_ask_button(call: CallbackQuery):
     """Стафф нажал «Задать вопрос» на анкете: просим ответить Reply, вопрос уйдёт человеку от бота."""
-    if not await can_decide_application(call.from_user.id):
+    if call.data.split("_")[1] not in await _allowed_kinds(call.from_user.id):
         await call.answer("❌ Вопросы по анкетам задают только ответственные по наборам.", show_alert=True)
         return
     _, kind, uid_s = call.data.split("_")
@@ -5505,9 +5808,9 @@ async def recruit_chat_message(message: Message, state: FSMContext):
     await state.clear()
     await message.answer(f"{ICON_CHECK} Ответ передан поддержке.", reply_markup=await main_keyboard(user.id), parse_mode="HTML")
 
-@router.callback_query(F.data.regexp(r"^recdec_(ok|no)_(actor|operator|host|creative)_\d+$"))
+@router.callback_query(F.data.regexp(r"^recdec_(ok|no)_(actor|operator|host|creative|r[0-9a-f]{12})_\d+$"))
 async def recruit_decision(call: CallbackQuery):
-    if not call.message or call.message.chat.id != ADMIN_CHAT_ID or not await can_decide_application(call.from_user.id):
+    if not call.message or call.message.chat.id != ADMIN_CHAT_ID or call.data.split("_")[2] not in await _allowed_kinds(call.from_user.id):
         return await call.answer("Доступно ответственным по наборам.", show_alert=True)
     _, result, kind, uid_s = call.data.split("_")
     app = await rq.from_card(call.message.message_id, int(uid_s), kind)
@@ -5517,7 +5820,15 @@ async def recruit_decision(call: CallbackQuery):
 
 
 async def _apply_decision(call, app, result, *, via_queue):
-    if not await rq.decide(app, result):
+    async with pos.LOCK:
+        limit = pos.config(app.kind).get("limit", 0)
+        if result == "ok" and limit and (await rq.summary(app.kind, app.round))[1] >= limit:
+            await call.answer("Все места заняты. Увеличьте лимит в настройках набора.", show_alert=True)
+            return False
+        changed = await rq.decide(app, result)
+        if changed and result == "ok" and limit:
+            await _check_limit(app.kind)
+    if not changed:
         await call.answer("Эта анкета уже обработана.", show_alert=True)
         return False
     kind = app.kind
@@ -5551,7 +5862,9 @@ async def queue_done(call: CallbackQuery):
 async def _notify_decision(call, app, accepted):
     kind, user_id = app.kind, app.uid
     await alog(call.from_user.id, f"recruit_{kind}_{'accept' if accepted else 'reject'}", f"ID {user_id}")
-    role_in, role_on = _RECRUIT_ROLES[kind]
+    cfg = pos.config(kind)
+    label = "«" + html.escape(RECRUIT_FORMS[kind]["title"]) + "»"
+    role_in, role_on = _RECRUIT_ROLES.get(kind, (label, label))
     already_in = False
     link, link_err = None, ""
     if accepted:
@@ -5571,6 +5884,10 @@ async def _notify_decision(call, app, accepted):
         else:
             link_err = "не задана переменная TEAM_CHAT_ID"
         text_u = f"🎉 <b>Вы приняты в команду {role_in}!</b>\n\nПоздравляем!"
+        if cfg.get("yes"):
+            text_u = html.escape(cfg["yes"])
+        elif cfg.get("title"):
+            text_u = f"🎉 Ваша анкета на должность {label} одобрена! Поздравляем!"
         if already_in:
             text_u += "\n\nУ команды общая группа. Вы уже в ней, поэтому новая ссылка вам не нужна."
         elif link:
@@ -5580,6 +5897,10 @@ async def _notify_decision(call, app, accepted):
             text_u += "\n\nЕсли вы ещё не в группе команды, свяжитесь с администрацией для входа."
     else:
         text_u = f"Вам отказано по анкете на {role_on}.\n\nНе расстраивайтесь: вы можете подать анкету снова, когда набор откроется."
+    if not accepted and cfg.get("no"):
+        text_u = html.escape(cfg["no"])
+    elif not accepted and cfg.get("title"):
+        text_u = f"Ваша анкета на должность {label} отклонена."
     delivered, deliver_err = True, ""
     try:
         await _send_retry(user_id, text_u, parse_mode="HTML", link_preview_options=LinkPreviewOptions(is_disabled=True))
@@ -5621,21 +5942,39 @@ async def toggle_recruit_callback(call: CallbackQuery):
     if kind not in RECRUIT_KINDS:
         await call.answer()
         return
+    async with pos.LOCK:
+        await _toggle_position(call, kind, False)
+
+
+async def _check_limit(kind):
+    limit = pos.config(kind).get("limit", 0)
+    key = RECRUIT_KINDS[kind][0]
+    if limit and pos.flag(kind, "auto") and await get_setting(key, "false") == "true":
+        if (await rq.summary(kind, await recruit_round(kind)))[1] >= limit:
+            await set_setting(key, "false")
+            spawn(post_recruit_summary(kind))
+
+
+async def _toggle_position(call, kind, detail):
+    if pos.archived(kind):
+        return await call.answer("Набор в архиве.")
     setting, title, _go = RECRUIT_KINDS[kind]
     now_open = (await get_setting(setting, "false")) == "true"
     if not now_open:
         form, _ = await editor.load(kind, RECRUIT_FORMS)
-        if form.get("hidden"):
+        if not form["steps"] or form.get("hidden"):
             return await call.answer("Сначала опубликуйте анкету через «Вопросы».", show_alert=True)
-    await set_setting(setting, "false" if now_open else "true")
-    if not now_open:
         await recruit_round_bump(kind)
+    await set_setting(setting, "false" if now_open else "true")
     await alog(call.from_user.id, "recruit_toggle", kind, "закрыт" if now_open else "открыт")
     if not now_open:
-        spawn(notify_recruit_open(kind, call.from_user.id))
+        if pos.flag(kind, "notify"):
+            spawn(notify_recruit_open(kind, call.from_user.id))
     else:
         spawn(post_recruit_summary(kind))
     await call.answer(f"{title}: {'закрыт' if now_open else 'открыт'}")
+    if detail:
+        return await _position_card(call.message, kind)
     try:
         await call.message.edit_reply_markup(reply_markup=await recruit_kb())
     except Exception:
@@ -6602,7 +6941,7 @@ async def handle_admin_group_messages(message: Message):
     if app_row:
         # Человеку уходит только Reply на подсказку «Задать вопрос» или на его ответ. Reply на саму анкету это обычное обсуждение стаффа.
         is_card = app_row[3] == "card" or int(app_row[0]) == replied_msg_id
-        if not is_card and app_row[3] in ("prompt", "answer", None) and await can_decide_application(message.from_user.id):
+        if not is_card and app_row[3] in ("prompt", "answer", None) and app_row[2] in await _allowed_kinds(message.from_user.id):
             sent_ok = await relay_app_question(message, int(app_row[0]), int(app_row[1]), app_row[2] or "")
             if sent_ok and app_row[3] == "prompt":
                 try:
@@ -7634,6 +7973,8 @@ async def main():
     # по умолчанию у asyncio всего cpu+4 потока (на 2 ядрах их 6): запросы к БД стояли в очереди друг за другом.
     # Пул соединений на 20, поэтому потоков столько же.
     asyncio.get_running_loop().set_default_executor(ThreadPoolExecutor(max_workers=20, thread_name_prefix="bot"))
+    await pos.load(RECRUIT_KINDS, RECRUIT_FORMS)
+    spawn(_supervised(drafts.prune))
     MAINTENANCE_ON = (await get_setting("maintenance_mode", "false")) == "true"
     await _ref_cfg_load()
     if MAINTENANCE_ON:

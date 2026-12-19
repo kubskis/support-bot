@@ -1,5 +1,6 @@
 """Candidate flow. Each application owns a snapshot of its published questions."""
 import asyncio
+from drafts import save
 import html
 from safe_logging import event
 import re
@@ -28,13 +29,14 @@ def keyboard(d):
     if step.get("skip"):
         rows.append([b("Пропустить", "skip")])
     nav = [b("🔙 Назад", "back")] if d["ri"] or d.get("follow") else []
-    rows.append(nav + [b("Отмена", "cancel")])
+    rows.append(nav + [b("Сохранить и выйти", "cancel")])
     return markup(rows)
 
 
 async def ask(message, state, d, index):
+    d.pop("complete", None)
     d.update(ri=index, nonce=token(), picked=[], items=[], follow=False, comment="")
-    await state.set_data(d)
+    await save(state, d)
     await message.answer(question(d["rform"], index), parse_mode="HTML", reply_markup=keyboard(d))
 
 
@@ -45,7 +47,8 @@ async def accept(message, state, d, answer, submit, user):
     if i + 1 < len(d["rform"]["steps"]):
         await ask(message, state, d, i+1)
     else:
-        await state.set_data(d)
+        d["complete"] = True
+        await save(state, d)
         await submit(message, state, user)
 
 
@@ -59,6 +62,10 @@ async def button(call, state, d, submit, cancel):
     msg = call.message
     if act == "cancel":
         return await cancel(call, state)
+    if act == "send" and d.get("complete"):
+        await call.answer()
+        return await submit(msg, state, call.from_user)
+    d.pop("complete", None)
     if act == "back" and (d["follow"] or i):
         await call.answer()
         return await ask(msg, state, d, i if d["follow"] else i-1)
@@ -67,7 +74,7 @@ async def button(call, state, d, submit, cancel):
     elif typ == "yesno" and act in ("yes", "no") and not d["follow"]:
         if act == "yes" and step.get("follow"):
             d.update(follow=True, nonce=token())
-            await state.set_data(d)
+            await save(state, d)
             await call.answer()
             return await msg.answer(html.escape(step["follow"]), parse_mode="HTML", reply_markup=keyboard(d))
         answer = {"value": "Да" if act == "yes" else "Нет"}
@@ -75,7 +82,7 @@ async def button(call, state, d, submit, cancel):
         ix = int(act)
         if typ == "multi":
             d["picked"] = sorted(set(d["picked"]) ^ {ix})
-            await state.set_data(d)
+            await save(state, d)
             await call.answer()
             return await msg.edit_reply_markup(reply_markup=keyboard(d))
         answer = {"value": step["options"][ix]}
@@ -128,7 +135,7 @@ async def respond(message, state, d, lookup, submit, spawn):
         if value and step.get("optional"):
             if d["items"]:
                 d["comment"] = value
-                await state.set_data(d)
+                await save(state, d)
                 return await message.answer("Комментарий сохранён. Нажмите «Готово».", reply_markup=keyboard(d))
         else:
             photo = typ == "photos"
@@ -145,7 +152,7 @@ async def respond(message, state, d, lookup, submit, spawn):
             else:
                 return await message.answer("Пришлите фото." if photo else "Пришлите видео, не документ.")
             d["items"] = [*d["items"], item]
-            await state.set_data(d)
+            await save(state, d)
             spawn(media_receipt(message, state, d))
             return
     elif typ in ("voice", "document"):

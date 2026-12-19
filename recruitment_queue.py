@@ -1,5 +1,6 @@
 """One queue per recruitment round, keyed by the application, not its author."""
 import asyncio
+import time
 from typing import NamedTuple
 
 from database import _db_all, _db_one, get_db
@@ -30,6 +31,8 @@ async def summary(kind, rnd):
 
 
 async def waiting(kinds):
+    if not kinds:
+        return []
     marks = ','.join('%s' for _ in kinds)
     rows = await _db_all(f"""SELECT {FIELDS} FROM app_history
         WHERE kind IN ({marks}) AND {OPEN} ORDER BY created_at,id""", tuple(kinds))
@@ -51,9 +54,9 @@ def _decide(app, result):
     if result not in ("ok", "no", "archived"):
         raise ValueError("unknown application decision")
     with get_db() as conn, conn.cursor() as cur:
-        cur.execute(f"""UPDATE app_history SET decided=TRUE,result=%s
+        cur.execute(f"""UPDATE app_history SET decided=TRUE,result=%s,decided_at=%s
             WHERE id=%s AND kind=%s AND user_id=%s AND {OPEN} RETURNING id""",
-                    (result, app.id, app.kind, app.uid))
+                    (result, int(time.time()), app.id, app.kind, app.uid))
         if not cur.fetchone():
             return False
         # The seven-day submission lock may already belong to a newer card.
