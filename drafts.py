@@ -13,14 +13,21 @@ from question_editor import token, markup, question
 TTL = 30 * 86400
 
 
+def has_progress(data):
+    return any(data.get(key) for key in ("responses", "items", "picked", "follow", "comment"))
+
+
 def _save(data, now):
     index = data["ri"]
     review = data.get("complete")
     with get_db() as conn, conn.cursor() as cur:
-        cur.execute("""INSERT INTO recruit_drafts(user_id,kind,payload,saved)
-            VALUES (%s,%s,%s,%s) ON CONFLICT(user_id,kind)
-            DO UPDATE SET payload=EXCLUDED.payload,saved=EXCLUDED.saved""",
-            (data["owner"], data["rk"], json.dumps(data, ensure_ascii=False), now))
+        if has_progress(data):
+            cur.execute("""INSERT INTO recruit_drafts(user_id,kind,payload,saved)
+                VALUES (%s,%s,%s,%s) ON CONFLICT(user_id,kind)
+                DO UPDATE SET payload=EXCLUDED.payload,saved=EXCLUDED.saved""",
+                (data["owner"], data["rk"], json.dumps(data, ensure_ascii=False), now))
+        else:
+            cur.execute("DELETE FROM recruit_drafts WHERE user_id=%s AND kind=%s", (data["owner"], data["rk"]))
         cur.execute("""INSERT INTO recruit_records(ref,kind,round_no,started,updated,question_no,label,submitted)
             VALUES (%s,%s,%s,%s,%s,%s,%s,0) ON CONFLICT(ref) DO UPDATE SET
             updated=EXCLUDED.updated,question_no=EXCLUDED.question_no,label=EXCLUDED.label
@@ -72,7 +79,7 @@ async def read(uid, kind):
                         (uid, kind, int(time.time()) - TTL))
     if row:
         data = json.loads(row[0])
-        if data.get("owner") == uid and data.get("rk") == kind:
+        if data.get("owner") == uid and data.get("rk") == kind and has_progress(data):
             return data, row[1]
     return None, None
 
@@ -87,13 +94,13 @@ async def prune():
         await asyncio.sleep(3600)
 
 
-def menu(data, stamp, tz, allowed):
+def menu(data, stamp, tz, allowed, via_link=False):
     form = data["rform"]
     when = datetime.fromtimestamp(stamp, tz).strftime("%d.%m.%Y %H:%M МСК")
     text = (f"💾 <b>Черновик · {html.escape(form['title'])}</b>\n"
             f"Заполнено: {len(data['responses'])} из {len(form['steps'])}\n"
             f"Сохранено: {when}\nХранится 30 дней с последнего изменения.")
-    suffix = f"{data['rk']}:{data['revision']}"
+    suffix = f"{data['rk']}:{data['revision']}" + (":link" if via_link else "")
     rows = []
     if allowed:
         rows.append([("▶️ Продолжить", "rd:resume:" + suffix)])

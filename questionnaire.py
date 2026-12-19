@@ -1,12 +1,21 @@
 """Candidate flow. Each application owns a snapshot of its published questions."""
 import asyncio
-from drafts import save
+from drafts import save, has_progress
 import html
 from safe_logging import event
 import re
 from urllib.parse import urlsplit
 
 from question_editor import markup, question, token, type_of
+
+
+def exits(d):
+    prefix = f"qa:{d['nonce']}:"
+    if d.get("sandbox"):
+        return [[("Выйти из теста", prefix+"cancel")]]
+    if not has_progress(d):
+        return [[("❌ Отменить", prefix+"discard")]]
+    return [[("Сохранить и выйти", prefix+"cancel")], [("❌ Отменить без сохранения", prefix+"discard")]]
 
 
 def keyboard(d):
@@ -31,8 +40,9 @@ def keyboard(d):
     nav = [b("🔙 Назад", "back")] if d["ri"] or d.get("follow") else []
     if d.get("editing") and not d.get("follow"):
         nav = [b("К проверке", "back")]
-    rows.append(nav + [b("Выйти из теста" if d.get("sandbox") else "Сохранить и выйти", "cancel")])
-    return markup(rows)
+    if nav:
+        rows.append(nav)
+    return markup(rows + exits(d))
 
 
 async def ask(message, state, d, index):
@@ -70,9 +80,8 @@ def review_keyboard(d, page):
            if 0 <= j*7 < len(steps)]
     if nav:
         rows.append(nav)
-    rows += [[("Показать результат теста" if d.get("sandbox") else "✅ Отправить анкету", prefix+"send")],
-             [("Выйти из теста" if d.get("sandbox") else "Сохранить и выйти", prefix+"cancel")]]
-    return markup(rows)
+    rows.append([("Показать результат теста" if d.get("sandbox") else "✅ Отправить анкету", prefix+"send")])
+    return markup(rows + exits(d))
 
 
 async def button(call, state, d, submit, cancel):
@@ -83,8 +92,19 @@ async def button(call, state, d, submit, cancel):
     step = d["rform"]["steps"][i]
     typ = step["type"]
     msg = call.message
-    if act == "cancel":
-        return await cancel(call, state)
+    if act == "keep":
+        await call.answer()
+        return await msg.edit_text("Заполнение продолжается. Используйте кнопки под анкетой.")
+    if act == "discard" and has_progress(d) and not d.get("sandbox"):
+        await call.answer()
+        prefix = f"qa:{nonce}:"
+        return await msg.answer("Отменить заполнение? Все ответы и черновик этой анкеты будут удалены.",
+            reply_markup=markup([[("Удалить и выйти", prefix+"erase:"+d["revision"])],
+                                 [("Продолжить заполнение", prefix+"keep")]]))
+    if act.startswith("erase:") and act[6:] != d.get("revision"):
+        return await call.answer("Ответы изменились. Нажмите отмену заново.")
+    if act in ("cancel", "discard") or act.startswith("erase:"):
+        return await cancel(call, state, discard=act != "cancel" or not has_progress(d))
     if d.get("complete"):
         await call.answer()
         if re.fullmatch(r"page[0-9]", act) and int(act[4:])*7 < len(d["rform"]["steps"]):

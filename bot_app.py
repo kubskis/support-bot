@@ -2022,7 +2022,7 @@ async def start_cmd(message: Message, state: FSMContext, command: CommandObject)
     if payload in RECRUIT_KINDS:
         if await _gate_for_start(message, payload):
             async with _REC_LOCKS.setdefault(message.from_user.id, asyncio.Lock()):
-                await _recruit_start(payload, message, state)
+                await _recruit_start(payload, message, state, via_link=True)
         return
     await _start_welcome(message, state)
     # ссылка-приглашение с промокодом: t.me/бот?start=promo_КОД
@@ -3042,7 +3042,7 @@ async def sub_check_cb(call: CallbackQuery, state: FSMContext):
     kind = call.data.partition(":")[2]
     if kind in RECRUIT_KINDS:
         async with _REC_LOCKS.setdefault(uid, asyncio.Lock()):
-            return await _recruit_start(kind, call.message, state, user=call.from_user)
+            return await _recruit_start(kind, call.message, state, user=call.from_user, via_link=True)
     try:
         await bot.send_message(uid, "Выберите нужный раздел на клавиатуре ниже.", reply_markup=await main_keyboard(uid))
     except Exception:
@@ -5073,7 +5073,15 @@ async def _availability(kind, user, rnd):
     return await pos.restriction(kind, user.id, rnd)
 
 
-async def _recruit_start(kind: str, message: Message, state: FSMContext, user=None, fresh=False):
+async def _announce_form(message, kind, form, *, resume=False):
+    role = _RECRUIT_ROLES.get(kind)
+    title = form["title"]
+    target = role[1] if role and not pos.config(kind).get("title") else f"должность «{title}»"
+    verb = "продолжили" if resume else "начали"
+    await message.answer(f"📝 Вы {verb} заполнение анкеты на {target}.", parse_mode=None)
+
+
+async def _recruit_start(kind: str, message: Message, state: FSMContext, user=None, fresh=False, via_link=False):
     user = user or message.from_user
     uid = user.id
     await register_user(uid)
@@ -5088,7 +5096,7 @@ async def _recruit_start(kind: str, message: Message, state: FSMContext, user=No
         if saved:
             allowed = (not pos.archived(kind) and saved["round"] == rnd
                        and await get_setting(RECRUIT_KINDS[kind][0], "false") == "true")
-            text, kb = drafts.menu(saved, stamp, MSK_TZ, allowed)
+            text, kb = drafts.menu(saved, stamp, MSK_TZ, allowed, via_link)
             return await message.answer(text, reply_markup=kb, parse_mode="HTML")
     if pos.archived(kind):
         return await message.answer("Набор в архиве.")
@@ -5101,13 +5109,16 @@ async def _recruit_start(kind: str, message: Message, state: FSMContext, user=No
     form, _ = await editor.load(kind, RECRUIT_FORMS)
     if not form["steps"] or form.get("hidden"):
         return await message.answer("Анкета пока не готова. Загляните позже.")
+    if via_link:
+        await _announce_form(message, kind, form)
     await state.set_state(RecruitStates.answering)
     await questionnaire.ask(message, state, dict(rk=kind, owner=uid, round=rnd, rform=form, responses={}), 0)
 
 
 @router.callback_query(F.data.startswith("rd:"), F.message.chat.type == "private")
 async def draft_action(call: CallbackQuery, state: FSMContext):
-    _, act, kind, rev = call.data.split(":")
+    _, act, kind, rev, *origin = call.data.split(":")
+    via_link = origin == ["link"]
     uid = call.from_user.id
     async with _REC_LOCKS.setdefault(uid, asyncio.Lock()):
         data, _ = await drafts.read(uid, kind)
@@ -5115,6 +5126,8 @@ async def draft_action(call: CallbackQuery, state: FSMContext):
             return await call.answer("Черновик изменился. Откройте «Наборы» заново.", show_alert=True)
         if act in ("new", "delete"):
             await call.answer()
+            if via_link:
+                rev += ":link"
             label = "Начать заново" if act == "new" else "Удалить"
             return await call.message.answer("Удалить сохранённые ответы?", reply_markup=editor.markup(
                 [[(label, f"rd:confirm{act}:{kind}:{rev}")], [("Отмена", f"rd:back:{kind}:{rev}")]]))
@@ -5128,24 +5141,30 @@ async def draft_action(call: CallbackQuery, state: FSMContext):
             return await call.answer("Недоступно.")
         await call.answer()
         if act in ("back", "confirmnew"):
-            return await _recruit_start(kind, call.message, state, call.from_user, fresh=act=="confirmnew")
+            return await _recruit_start(kind, call.message, state, call.from_user, fresh=act=="confirmnew", via_link=via_link)
         if act == "resume":
             reason = await _availability(kind, call.from_user, data["round"])
             if reason:
                 return await call.message.answer(reason, parse_mode="HTML")
             await state.clear()
             await state.set_state(RecruitStates.answering)
+            if via_link:
+                await _announce_form(call.message, kind, data["rform"], resume=True)
             await drafts.resume(call.message, state, data)
 
 
-async def _pause_form(call, state):
-    sandbox = (await state.get_data()).get("sandbox")
+async def _pause_form(call, state, *, discard=False):
+    data = await state.get_data()
+    sandbox = data.get("sandbox")
+    if discard and not sandbox:
+        await drafts.remove(call.from_user.id, data["rk"])
     await state.clear()
     await call.answer()
     if sandbox:
         return await call.message.answer("Тест завершён без сохранения.")
-    await call.message.answer("💾 Черновик сохранён. Чтобы продолжить, откройте «Наборы».",
-                              reply_markup=await main_keyboard(call.from_user.id))
+    text = ("Заполнение отменено. Черновик не сохранён." if discard else
+            "💾 Черновик сохранён. Чтобы продолжить, откройте «Наборы».")
+    await call.message.answer(text, reply_markup=await main_keyboard(call.from_user.id))
 
 
 async def start_actor_apply(message: Message, state: FSMContext):
@@ -5168,8 +5187,9 @@ async def recruit_menu(message: Message, state: FSMContext):
     if await is_banned(uid):
         return
     await state.clear()
-    saved = {k for (k,) in await _db_all("SELECT kind FROM recruit_drafts WHERE user_id=%s AND saved>%s",
-                                          (uid, int(time.time()) - drafts.TTL))}
+    saved = {k for k, payload in await _db_all("SELECT kind,payload FROM recruit_drafts WHERE user_id=%s AND saved>%s",
+                                               (uid, int(time.time()) - drafts.TTL))
+             if drafts.has_progress(json.loads(payload))}
     rows = []
     for k, v in list(RECRUIT_KINDS.items()):
         if k in saved:

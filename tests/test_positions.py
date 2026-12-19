@@ -109,6 +109,7 @@ class Positions(unittest.IsolatedAsyncioTestCase):
         k = await self.create("Аниматор", "actor")
         await a.set_setting(k + "_recruitment", "true")
         await a._recruit_start(k, self.message, self.state)
+        await a.recruit_answer(msg("Имя"), self.state)
         data, _ = await drafts.read(11, k)
         self.assertEqual(await drafts.read(12, k), (None,None))
         await a.set_setting(k + "_recruitment", "false")
@@ -168,8 +169,10 @@ class Positions(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(saved["responses"]["v"]["file"], "voice1")
         self.cb.data = f"rd:confirmnew:{k}:{saved['revision']}"
         await a.draft_action(self.cb, self.state)
+        self.assertEqual(await drafts.read(11,k), (None,None))
+        await a.recruit_answer(msg(photo=[NS(file_id="photo2")]), self.state)
         fresh, _ = await drafts.read(11,k)
-        self.assertEqual(fresh["responses"], {})
+        self.assertEqual(fresh["items"], ["photo2"])
         self.cb.data = f"rd:confirmdelete:{k}:{saved['revision']}"
         await a.draft_action(self.cb,self.state)
         self.assertEqual((await drafts.read(11,k))[0],fresh)
@@ -300,3 +303,50 @@ class Positions(unittest.IsolatedAsyncioTestCase):
         self.assertIn("вышел сам",text)
         self.assertIn("заблокирован",text)
         db.reconnect()
+
+    async def test_empty_cancel_and_link_only_announcement(self):
+        a = self.app
+        await a.set_setting(a.RECRUIT_KINDS["operator"][0], "true")
+        await a.start_cmd(self.message, self.state, NS(args="operator"))
+        self.assertEqual(self.message.answer.await_args_list[0].args[0],
+                         "📝 Вы начали заполнение анкеты на оператора.")
+        keyboard = self.message.answer.call_args.kwargs["reply_markup"].inline_keyboard
+        self.assertEqual([b.text for row in keyboard for b in row], ["❌ Отменить"])
+        self.assertEqual(await drafts.read(11,"operator"), (None,None))
+        await self.click("discard")
+        self.assertIsNone(await self.state.get_state())
+        self.message.answer.reset_mock()
+        self.cb.data = "recopen_operator"
+        await a.recruit_menu_pick(self.cb, self.state)
+        self.message.answer.assert_awaited_once()
+        self.assertIn("Вопрос 1", self.message.answer.call_args.args[0])
+
+    async def test_cancel_resumed_draft_offline(self):
+        a = self.app
+        k = await self.create("Автор текста")
+        await a.editor.publish(k, dict(steps=[step("text"),step("text","b")]),None)
+        await a.set_setting(k+"_recruitment","true")
+        await a._recruit_start(k, self.message, self.state)
+        await a.recruit_answer(msg("Ответ"), self.state)
+        await self.click("discard")
+        stale = self.message.answer.call_args.kwargs["reply_markup"].inline_keyboard[0][0].callback_data
+        await self.click("keep")
+        await self.click("cancel")
+        await a.start_cmd(self.message, self.state, NS(args=k))
+        self.cb.data = self.message.answer.call_args.kwargs["reply_markup"].inline_keyboard[0][0].callback_data
+        await a.draft_action(self.cb, self.state)
+        self.assertIn("продолжили заполнение анкеты на должность «Автор текста»",
+                      self.message.answer.await_args_list[-2].args[0])
+        await a.recruit_answer(msg("Далее"), self.state)
+        self.cb.data = stale
+        await a.recruit_button(self.cb, self.state)
+        self.assertTrue((await self.state.get_data())["complete"])
+        db._fall_back()
+        await self.click("discard")
+        self.cb.data = self.message.answer.call_args.kwargs["reply_markup"].inline_keyboard[0][0].callback_data
+        await a.recruit_button(self.cb, self.state)
+        self.assertIsNone(await self.state.get_state())
+        self.assertEqual(await drafts.read(11,k), (None,None))
+        db.reconnect()
+        self.assertEqual(await drafts.read(11,k), (None,None))
+        a.bot.send_message.assert_not_awaited()
