@@ -8,10 +8,6 @@ from pathlib import Path
 from psycopg2.extras import execute_batch, execute_values
 
 
-DRAFT_DDL = """CREATE TABLE IF NOT EXISTS recruit_drafts (
-    user_id BIGINT NOT NULL, kind TEXT NOT NULL, payload TEXT NOT NULL,
-    saved BIGINT NOT NULL, PRIMARY KEY(user_id,kind))"""
-
 RECORD_DDL = """CREATE TABLE IF NOT EXISTS recruit_records (
     ref TEXT PRIMARY KEY, kind TEXT NOT NULL, round_no INTEGER NOT NULL,
     started BIGINT NOT NULL, updated BIGINT NOT NULL, question_no INTEGER NOT NULL,
@@ -19,7 +15,6 @@ RECORD_DDL = """CREATE TABLE IF NOT EXISTS recruit_records (
 
 KEYS = {
     "recruit_records": "ref",
-    "recruit_drafts": "user_id,kind",
     "users": "user_id", "settings": "key", "main_admins": "admin_id",
     "admin_agents": "admin_id", "recruiters": "user_id", "testers": "user_id",
     "banned_users": "user_id", "user_notes": "id", "tickets": "ticket_id",
@@ -72,13 +67,13 @@ class Reserve:
         self.db.create_function("offline", 0, lambda: self.offline)
 
         # First upgrade can occur during an outage on an older snapshot.
-        if self.schema and "recruit_drafts" not in self.schema:
+        if self.schema and ("recruit_drafts" in self.schema or "decided_at" not in self.schema["app_history"]):
             with self.db:
                 self.db.execute("BEGIN IMMEDIATE")
-                self.db.execute(DRAFT_DDL)
-                columns = dict(user_id="INTEGER", kind="TEXT", payload="TEXT", saved="INTEGER")
-                self.schema["recruit_drafts"] = columns
-                self._track("recruit_drafts", KEYS["recruit_drafts"], columns)
+                if "recruit_drafts" in self.schema:
+                    self.db.execute("DROP TABLE IF EXISTS recruit_drafts")
+                    self.db.execute("DELETE FROM dirty WHERE tbl='recruit_drafts'")
+                    del self.schema["recruit_drafts"]
                 if "decided_at" not in self.schema["app_history"]:
                     self.db.execute("ALTER TABLE app_history ADD COLUMN decided_at INTEGER")
                     self.schema["app_history"]["decided_at"] = "INTEGER"

@@ -48,7 +48,7 @@ from aiogram.methods import GetUpdates
 from aiogram.exceptions import TelegramConflictError, TelegramUnauthorizedError
 import question_editor as editor
 import questionnaire
-import drafts
+import application_records
 import positions as pos
 from tickets import (
     create_ticket, reject_pending, retry_missing_cards,
@@ -2456,7 +2456,7 @@ async def _position_action(call, state):
             name = await _bot_username()
             text = f"https://t.me/{name}?start={k}" if name else "Не удалось получить имя бота. Попробуйте позже."
         else:
-            text = await drafts.analytics(k, await recruit_round(k))
+            text = await application_records.analytics(k, await recruit_round(k))
         return await msg.edit_text(text, parse_mode=None, reply_markup=editor.markup([[("К набору", "pos:view:"+k)]]))
     if act == "toggle":
         return await _toggle_position(call, k, True)
@@ -5073,15 +5073,7 @@ async def _availability(kind, user, rnd):
     return await pos.restriction(kind, user.id, rnd)
 
 
-async def _announce_form(message, kind, form, *, resume=False):
-    role = _RECRUIT_ROLES.get(kind)
-    title = form["title"]
-    target = role[1] if role and not pos.config(kind).get("title") else f"должность «{title}»"
-    verb = "продолжили" if resume else "начали"
-    await message.answer(f"📝 Вы {verb} заполнение анкеты на {target}.", parse_mode=None)
-
-
-async def _recruit_start(kind: str, message: Message, state: FSMContext, user=None, fresh=False, via_link=False):
+async def _recruit_start(kind: str, message: Message, state: FSMContext, user=None, via_link=False):
     user = user or message.from_user
     uid = user.id
     await register_user(uid)
@@ -5091,13 +5083,6 @@ async def _recruit_start(kind: str, message: Message, state: FSMContext, user=No
         return await message.answer("Набор не найден.")
     rnd = await recruit_round(kind)
     await state.clear()
-    if not fresh:
-        saved, stamp = await drafts.read(uid, kind)
-        if saved:
-            allowed = (not pos.archived(kind) and saved["round"] == rnd
-                       and await get_setting(RECRUIT_KINDS[kind][0], "false") == "true")
-            text, kb = drafts.menu(saved, stamp, MSK_TZ, allowed, via_link)
-            return await message.answer(text, reply_markup=kb, parse_mode="HTML")
     if pos.archived(kind):
         return await message.answer("Набор в архиве.")
     if await get_setting(RECRUIT_KINDS[kind][0], "false") != "true":
@@ -5110,61 +5095,25 @@ async def _recruit_start(kind: str, message: Message, state: FSMContext, user=No
     if not form["steps"] or form.get("hidden"):
         return await message.answer("Анкета пока не готова. Загляните позже.")
     if via_link:
-        await _announce_form(message, kind, form)
+        role = _RECRUIT_ROLES.get(kind)
+        target = role[1] if role and not pos.config(kind).get("title") else f"должность «{form['title']}»"
+        await message.answer(f"📝 Вы начали заполнение анкеты на {target}.", parse_mode=None)
     await state.set_state(RecruitStates.answering)
     await questionnaire.ask(message, state, dict(rk=kind, owner=uid, round=rnd, rform=form, responses={}), 0)
 
 
 @router.callback_query(F.data.startswith("rd:"), F.message.chat.type == "private")
-async def draft_action(call: CallbackQuery, state: FSMContext):
-    _, act, kind, rev, *origin = call.data.split(":")
-    via_link = origin == ["link"]
-    uid = call.from_user.id
-    async with _REC_LOCKS.setdefault(uid, asyncio.Lock()):
-        data, _ = await drafts.read(uid, kind)
-        if not data or data["revision"] != rev:
-            return await call.answer("Черновик изменился. Откройте «Наборы» заново.", show_alert=True)
-        if act in ("new", "delete"):
-            await call.answer()
-            if via_link:
-                rev += ":link"
-            label = "Начать заново" if act == "new" else "Удалить"
-            return await call.message.answer("Удалить сохранённые ответы?", reply_markup=editor.markup(
-                [[(label, f"rd:confirm{act}:{kind}:{rev}")], [("Отмена", f"rd:back:{kind}:{rev}")]]))
-        if act == "confirmdelete":
-            await drafts.remove(uid, kind)
-            if (await state.get_data()).get("rk") == kind:
-                await state.clear()
-            await call.answer("Черновик удалён.")
-            return await call.message.edit_text("Черновик удалён.")
-        if await is_banned(uid):
-            return await call.answer("Недоступно.")
-        await call.answer()
-        if act in ("back", "confirmnew"):
-            return await _recruit_start(kind, call.message, state, call.from_user, fresh=act=="confirmnew", via_link=via_link)
-        if act == "resume":
-            reason = await _availability(kind, call.from_user, data["round"])
-            if reason:
-                return await call.message.answer(reason, parse_mode="HTML")
-            await state.clear()
-            await state.set_state(RecruitStates.answering)
-            if via_link:
-                await _announce_form(call.message, kind, data["rform"], resume=True)
-            await drafts.resume(call.message, state, data)
+async def expired_recruit_menu(call: CallbackQuery):
+    await call.answer("Это меню устарело. Откройте «Наборы» заново.", show_alert=True)
 
 
-async def _pause_form(call, state, *, discard=False):
-    data = await state.get_data()
-    sandbox = data.get("sandbox")
-    if discard and not sandbox:
-        await drafts.remove(call.from_user.id, data["rk"])
+async def _cancel_form(call, state):
+    sandbox = (await state.get_data()).get("sandbox")
     await state.clear()
     await call.answer()
     if sandbox:
-        return await call.message.answer("Тест завершён без сохранения.")
-    text = ("Заполнение отменено. Черновик не сохранён." if discard else
-            "💾 Черновик сохранён. Чтобы продолжить, откройте «Наборы».")
-    await call.message.answer(text, reply_markup=await main_keyboard(call.from_user.id))
+        return await call.message.answer("Тест завершён.")
+    await call.message.answer("Заполнение анкеты отменено.", reply_markup=await main_keyboard(call.from_user.id))
 
 
 async def start_actor_apply(message: Message, state: FSMContext):
@@ -5181,20 +5130,15 @@ async def start_creative_apply(message: Message, state: FSMContext):
 
 @router.message(F.text.in_(btn_texts(BTN_RECRUIT)), F.chat.type == "private")
 async def recruit_menu(message: Message, state: FSMContext):
-    """Открытые направления, видимые закрытые наборы и свои черновики."""
+    """Открытые направления и видимые закрытые наборы."""
     uid = message.from_user.id
     await register_user(uid)
     if await is_banned(uid):
         return
     await state.clear()
-    saved = {k for k, payload in await _db_all("SELECT kind,payload FROM recruit_drafts WHERE user_id=%s AND saved>%s",
-                                               (uid, int(time.time()) - drafts.TTL))
-             if drafts.has_progress(json.loads(payload))}
     rows = []
     for k, v in list(RECRUIT_KINDS.items()):
-        if k in saved:
-            rows.append([IB(text="💾 " + v[1], callback_data=f"recopen_{k}")])
-        elif not pos.archived(k):
+        if not pos.archived(k):
             opened = await get_setting(v[0], "false") == "true"
             if opened or pos.flag(k, "visible"):
                 form, _ = await editor.load(k, RECRUIT_FORMS)
@@ -5202,7 +5146,7 @@ async def recruit_menu(message: Message, state: FSMContext):
                     rows.append([IB(text=("" if opened else "🔒 ") + v[1], callback_data=f"recopen_{k}")])
     if not rows:
         return await message.answer(f"{ICON_LOCK} Сейчас все наборы закрыты. Следите за новостями.", parse_mode="HTML")
-    await message.answer("📝 <b>Наборы</b>\n\nВыберите направление. 💾 — сохранённая анкета.",
+    await message.answer("📝 <b>Наборы</b>\n\nВыберите направление.",
                          reply_markup=InlineKeyboardMarkup(inline_keyboard=rows), parse_mode="HTML")
 
 
@@ -5217,7 +5161,7 @@ _RECRUIT_STARTERS = {"actor": start_actor_apply, "operator": start_operator_appl
 @router.callback_query(F.data.startswith("qa:"))
 async def recruit_button(call: CallbackQuery, state: FSMContext):
     async with _REC_LOCKS.setdefault(call.from_user.id, asyncio.Lock()):
-        await questionnaire.button(call, state, await state.get_data(), _recruit_submit_locked, _pause_form)
+        await questionnaire.button(call, state, await state.get_data(), _recruit_submit_locked, _cancel_form)
 
 
 @router.message(RecruitStates.answering, F.chat.type == "private")
@@ -5341,7 +5285,7 @@ async def _submit_current(message, state, user):
         return await questionnaire.review(message, state, data)
     await state.clear()
     try:
-        await drafts.finish(user, kind, sent.message_id, cur_round, rb_id, data)
+        await application_records.finish(user, kind, sent.message_id, cur_round, rb_id, data)
         log_event("application", role=kind)
     except Exception:
         log_event("application_history")
@@ -5587,7 +5531,7 @@ async def _queue_page(older, page, kinds=None):
 async def _show_copy(message, app_id, allowed, recipient):
     row = await _db_one(f"SELECT {rq.FIELDS} FROM app_history WHERE id=%s", (app_id,))
     app = rq.Application(*row) if row else None
-    data = await drafts.stored(app.id, app.kind) if app and app.kind in allowed else None
+    data = await application_records.stored(app.id, app.kind) if app and app.kind in allowed else None
     if not data:
         return await message.reply("Копия недоступна. Срок хранения новых анкет — 30 дней.")
     user = SimpleNamespace(id=app.uid, username=app.username)
@@ -8118,7 +8062,7 @@ async def main():
     # Пул соединений на 20, поэтому потоков столько же.
     asyncio.get_running_loop().set_default_executor(ThreadPoolExecutor(max_workers=20, thread_name_prefix="bot"))
     await pos.load(RECRUIT_KINDS, RECRUIT_FORMS)
-    spawn(_supervised(drafts.prune))
+    spawn(_supervised(application_records.prune))
     MAINTENANCE_ON = (await get_setting("maintenance_mode", "false")) == "true"
     await _ref_cfg_load()
     if MAINTENANCE_ON:

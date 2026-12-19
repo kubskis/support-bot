@@ -1,4 +1,4 @@
-"""Recruitment questionnaire drafts and versioned PostgreSQL publication."""
+"""Recruitment question editor and versioned PostgreSQL publication."""
 import html
 import json
 import re
@@ -167,10 +167,10 @@ def markup(rows):
     ])
 
 
-async def screen(message, state, draft, page="list", *, send=False, note=""):
+async def screen(message, state, editing, page="list", *, send=False, note=""):
     nonce = token()
-    draft.update(nonce=nonce, page=page)
-    form, i = draft["form"], draft["i"]
+    editing.update(nonce=nonce, page=page)
+    form, i = editing["form"], editing["i"]
     steps = form["steps"]
     rows = []
 
@@ -180,7 +180,7 @@ async def screen(message, state, draft, page="list", *, send=False, note=""):
     title = f"<b>{html.escape(form['title'])} · Вопросы</b>"
     if page == "list":
         text = "Выберите вопрос, чтобы изменить его. Публикация обновит только новые анкеты."
-        if draft["dirty"]:
+        if editing["dirty"]:
             text += "\n\n🟠 Есть неопубликованные изменения. Они сохраняются до выхода или перезапуска."
         if form.get("hidden"):
             text += "\nПосле публикации анкету можно будет открыть для кандидатов."
@@ -226,7 +226,7 @@ async def screen(message, state, draft, page="list", *, send=False, note=""):
         rows.append([b("Изменить", f"item{i}")])
     elif page in ("delete", "discard", "save"):
         text, label, act = {
-            "delete": ("Удалить вопрос из черновика?", "Удалить", "remove"),
+            "delete": ("Удалить этот вопрос?", "Удалить", "remove"),
             "discard": ("Выйти без публикации? Изменения будут потеряны.", "Выйти", "leave"),
             "save": ("Опубликовать анкету? Список открытых наборов не изменится.", "Опубликовать", "publish"),
         }[page]
@@ -235,16 +235,16 @@ async def screen(message, state, draft, page="list", *, send=False, note=""):
         text = {"prompt": "Отправьте текст вопроса (до 500 символов).",
                 "label": "Как подписать ответ в карточке? До 50 символов.",
                 "intro": "Отправьте вступление к анкете (до 800 символов) или знак − для удаления."}.get(page)
-        if page in ("prompt", "label") and page in draft["work"]:
-            text += "\n\nСейчас — " + html.escape(draft["work"][page])
+        if page in ("prompt", "label") and page in editing["work"]:
+            text += "\n\nСейчас — " + html.escape(editing["work"][page])
         if page == "intro" and form.get("intro"):
             text += "\n\n" + form["intro"]
         if page == "config":
-            text = CONFIG[type_of(draft["work"])]
+            text = CONFIG[type_of(editing["work"])]
     if page != "list":
         rows.append([b("← К вопросам", "list")])
     await state.set_state(QuestionEditor.editing)
-    await state.set_data({"editor": draft})
+    await state.set_data({"editor": editing})
     method = message.answer if send else message.edit_text
     await method(title + "\n\n" + (note + "\n\n" if note else "") + text, reply_markup=markup(rows), parse_mode="HTML")
 
@@ -372,7 +372,7 @@ async def versions(call, kind, defaults, action, args, tz):
     if action == "version":
         labels = "\n".join(f"{n}. {q['label'][:45]}" for n,q in enumerate(old["steps"],1))
         await call.answer()
-        return await call.message.edit_text(labels + "\n\nВосстановить для новых анкет? Черновики сохранят свои вопросы.",
+        return await call.message.edit_text(labels + "\n\nВосстановить для новых анкет? Уже начатые анкеты останутся без изменений.",
             parse_mode=None, reply_markup=markup([[("Восстановить", f"pos:rollback:{kind}:{args[0]}:{args[1]}")],
                                                  [("Отмена", "pos:versions:"+kind)]]))
     ok = await publish(kind, old, raw)

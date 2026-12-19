@@ -5,7 +5,7 @@ from types import SimpleNamespace as NS
 from unittest.mock import AsyncMock, patch
 
 import database as db
-import drafts
+import application_records as records
 import positions as pos
 import test_reserve
 from test_questions import context, msg, step
@@ -76,18 +76,12 @@ class Positions(unittest.IsolatedAsyncioTestCase):
         await a._recruit_start(k, self.message, self.state)
         db._fall_back()
         await a.recruit_answer(msg("важный ответ"), self.state)
-        saved, _ = await drafts.read(11, k)
-        self.assertEqual(saved["ri"], 1)
+        self.assertEqual((await self.state.get_data())["ri"], 1)
         self.restart_offline()
         await pos.load(a.RECRUIT_KINDS, a.RECRUIT_FORMS)
         _, rev = await a.editor.load(k, a.RECRUIT_FORMS)
         await a.editor.publish(k, dict(steps=[step("number")]), rev)
-        self.state = context()
-        await a._recruit_start(k, self.message, self.state)
-        self.cb.data = f"rd:resume:{k}:{saved['revision']}"
-        await a.draft_action(self.cb, self.state)
         resumed = await self.state.get_data()
-        self.assertNotEqual(resumed["nonce"], saved["nonce"])
         self.assertEqual(resumed["rform"]["steps"][1]["options"], ["X","Y"])
         self.cb.data = "qa:" + resumed["nonce"] + ":1"
         a.bot.send_message.return_value = NS(message_id=880023)
@@ -96,13 +90,13 @@ class Positions(unittest.IsolatedAsyncioTestCase):
         self.cb.data = "qa:" + (await self.state.get_data())["nonce"] + ":send"
         await a.recruit_button(self.cb, self.state)
         self.assertIn("важный ответ", a.bot.send_message.call_args.args[1])
-        self.assertEqual(await drafts.read(11, k), (None,None))
+        self.assertIsNone(await self.state.get_state())
         db.reconnect()
         self.assertFalse(db.offline())
         self.assertTrue(await a.app_pending_exists(11,k))
         self.assertEqual(await a.rq.summary(k,0), (1,0,0,1,0))
         app = await a.rq.from_card(880023,11,k)
-        self.assertEqual((await drafts.stored(app.id,k))["responses"]["a"]["value"],"важный ответ")
+        self.assertEqual((await records.stored(app.id,k))["responses"]["a"]["value"],"важный ответ")
 
     async def test_round_guard_and_isolation(self):
         a = self.app
@@ -110,18 +104,17 @@ class Positions(unittest.IsolatedAsyncioTestCase):
         await a.set_setting(k + "_recruitment", "true")
         await a._recruit_start(k, self.message, self.state)
         await a.recruit_answer(msg("Имя"), self.state)
-        data, _ = await drafts.read(11, k)
-        self.assertEqual(await drafts.read(12, k), (None,None))
+        await a._recruit_submit_locked(self.message, self.state, NS(id=12))
+        self.assertEqual((await self.state.get_data())["owner"],11)
         await a.set_setting(k + "_recruitment", "false")
         await a._recruit_submit_locked(self.message, self.state, self.message.from_user)
         a.bot.send_message.assert_not_awaited()
         await a.set_setting(k + "_recruitment", "true")
+        await a._recruit_start(k, self.message, self.state)
         await a.recruit_round_bump(k)
-        self.cb.data = f"rd:resume:{k}:{data['revision']}"
-        await a.draft_action(self.cb, self.state)
+        await a._recruit_submit_locked(self.message, self.state, self.message.from_user)
         self.assertIsNone(await self.state.get_state())
-        await db._db_exec("UPDATE recruit_drafts SET saved=0 WHERE user_id=%s AND kind=%s", (11,k))
-        self.assertEqual(await drafts.read(11,k), (None,None))
+        a.bot.send_message.assert_not_awaited()
 
     async def test_limit_cooldown_and_permissions(self):
         a = self.app
@@ -147,7 +140,7 @@ class Positions(unittest.IsolatedAsyncioTestCase):
         db.reconnect()
         self.assertFalse(db.offline())
 
-    async def test_files_restart_delete_and_new(self):
+    async def test_media_in_memory_and_new_attempt(self):
         a = self.app
         k = await self.create("Фото")
         form = dict(steps=[step("photos", min=1), step("voice", "v"), step("text","x")])
@@ -156,31 +149,17 @@ class Positions(unittest.IsolatedAsyncioTestCase):
         await a._recruit_start(k, self.message, self.state)
         self.enterContext(patch.object(a, "spawn", lambda coro: coro.close()))
         await a.recruit_answer(msg(photo=[NS(file_id="photo1")]), self.state)
-        self.restart_offline()
-        data, _ = await drafts.read(11,k)
-        self.assertEqual(data["items"], ["photo1"])
-        self.state = context()
-        self.cb.data = f"rd:resume:{k}:{data['revision']}"
-        await a.draft_action(self.cb,self.state)
-        self.cb.data = "qa:" + (await self.state.get_data())["nonce"] + ":done"
-        await a.recruit_button(self.cb, self.state)
+        self.assertEqual((await self.state.get_data())["items"], ["photo1"])
+        await self.click("done")
         await a.recruit_answer(msg(voice=NS(file_id="voice1")), self.state)
-        saved, _ = await drafts.read(11,k)
-        self.assertEqual(saved["responses"]["v"]["file"], "voice1")
-        self.cb.data = f"rd:confirmnew:{k}:{saved['revision']}"
-        await a.draft_action(self.cb, self.state)
-        self.assertEqual(await drafts.read(11,k), (None,None))
-        await a.recruit_answer(msg(photo=[NS(file_id="photo2")]), self.state)
-        fresh, _ = await drafts.read(11,k)
-        self.assertEqual(fresh["items"], ["photo2"])
-        self.cb.data = f"rd:confirmdelete:{k}:{saved['revision']}"
-        await a.draft_action(self.cb,self.state)
-        self.assertEqual((await drafts.read(11,k))[0],fresh)
-        self.cb.data = f"rd:confirmdelete:{k}:{fresh['revision']}"
-        await a.draft_action(self.cb,self.state)
-        db.reconnect()
-        self.assertFalse(db.offline())
-        self.assertEqual(await drafts.read(11,k), (None,None))
+        data = await self.state.get_data()
+        self.assertEqual(data["responses"]["v"]["file"], "voice1")
+        self.assertEqual(await db._db_one("SELECT payload FROM recruit_records WHERE ref=%s", (data["attempt"],)), (None,))
+        await a._recruit_start(k, self.message, self.state)
+        current = await self.state.get_data()
+        self.assertEqual(current["responses"], {})
+        self.assertEqual(current["ri"], 0)
+        self.assertNotEqual(data["attempt"], current["attempt"])
 
     async def test_username_optional_attempts_and_messages(self):
         a = self.app
@@ -212,7 +191,7 @@ class Positions(unittest.IsolatedAsyncioTestCase):
         self.cb.data = "qa:" + (await self.state.get_data())["nonce"] + ":" + action
         await self.app.recruit_button(self.cb, self.state)
 
-    async def test_link_review_edit_resume_archive_retention(self):
+    async def test_link_review_edit_archive_retention(self):
         a = self.app
         k = await self.create("Автор")
         await a.editor.publish(k, dict(steps=[step("text"), step("voice", "b")]), None)
@@ -222,25 +201,21 @@ class Positions(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.message.edit_text.call_args.args[0], "https://t.me/TestBot?start="+k)
         await a.start_cmd(self.message, self.state, NS(args=k))
         await a.recruit_answer(msg("Первый ответ"), self.state)
-        self.assertIn("2. b — 1", await drafts.analytics(k,0))
+        self.assertIn("2. b — 1", await records.analytics(k,0))
         await a.recruit_answer(msg(voice=NS(file_id="audio")), self.state)
         old = (await self.state.get_data())["nonce"]
         await self.click("edit0")
         await a.recruit_answer(msg("Правка"), self.state)
         self.cb.data = f"qa:{old}:send"
         await a.recruit_button(self.cb, self.state)
-        await self.click("cancel")
-        saved, _ = await drafts.read(11,k)
-        self.assertTrue(saved["complete"])
-        self.assertIn("Проверка ответов — 1", await drafts.analytics(k,0))
-        self.cb.data = f"rd:resume:{k}:{saved['revision']}"
-        await a.draft_action(self.cb, self.state)
+        self.assertTrue((await self.state.get_data())["complete"])
+        self.assertIn("Проверка ответов — 1", await records.analytics(k,0))
         a.bot.send_message.assert_not_awaited()
         a.bot.send_message.return_value = NS(message_id=880030)
         await self.click("send")
         app = await a.rq.from_card(880030,11,k)
-        self.assertIn("Начато: 1 · Отправлено: 1", await drafts.analytics(k,0))
-        self.assertIn("Начато: 0", await drafts.analytics(k,1))
+        self.assertIn("Начато: 1 · Отправлено: 1", await records.analytics(k,0))
+        self.assertIn("Начато: 0", await records.analytics(k,1))
         await a.rq.decide(app, "no")
         self.message.reply = AsyncMock()
         a.bot.reset_mock()
@@ -251,8 +226,8 @@ class Positions(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Правка", a.bot.send_message.call_args.args[1])
         self.assertIsNone(a.bot.send_message.call_args.kwargs["reply_markup"])
         await db._db_exec("UPDATE recruit_records SET updated=0 WHERE kind=%s", (k,))
-        self.assertIsNone(await drafts.stored(app.id,k))
-        await drafts.cleanup()
+        self.assertIsNone(await records.stored(app.id,k))
+        await records.cleanup()
         self.assertEqual(await db._db_one("SELECT payload,application_id FROM recruit_records WHERE kind=%s",(k,)),(None,None))
 
     async def test_private_sandbox(self):
@@ -267,8 +242,7 @@ class Positions(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(a.bot.send_message.call_args.args[0], 11)
         self.assertIn("В другой раз", self.message.answer.call_args.args[0])
         a._make_team_link.assert_not_awaited()
-        self.assertEqual(await drafts.read(11,k), (None,None))
-        self.assertIn("Начато: 0", await drafts.analytics(k,0))
+        self.assertIn("Начато: 0", await records.analytics(k,0))
         self.assertFalse(await a.app_pending_exists(11,k))
         self.assertFalse(await a.app_history_rows(11,k))
 
@@ -312,8 +286,7 @@ class Positions(unittest.IsolatedAsyncioTestCase):
                          "📝 Вы начали заполнение анкеты на оператора.")
         keyboard = self.message.answer.call_args.kwargs["reply_markup"].inline_keyboard
         self.assertEqual([b.text for row in keyboard for b in row], ["❌ Отменить"])
-        self.assertEqual(await drafts.read(11,"operator"), (None,None))
-        await self.click("discard")
+        await self.click("cancel")
         self.assertIsNone(await self.state.get_state())
         self.message.answer.reset_mock()
         self.cb.data = "recopen_operator"
@@ -321,32 +294,28 @@ class Positions(unittest.IsolatedAsyncioTestCase):
         self.message.answer.assert_awaited_once()
         self.assertIn("Вопрос 1", self.message.answer.call_args.args[0])
 
-    async def test_cancel_resumed_draft_offline(self):
+    async def test_cancel_review_offline(self):
         a = self.app
         k = await self.create("Автор текста")
         await a.editor.publish(k, dict(steps=[step("text"),step("text","b")]),None)
         await a.set_setting(k+"_recruitment","true")
         await a._recruit_start(k, self.message, self.state)
-        await a.recruit_answer(msg("Ответ"), self.state)
-        await self.click("discard")
-        stale = self.message.answer.call_args.kwargs["reply_markup"].inline_keyboard[0][0].callback_data
-        await self.click("keep")
-        await self.click("cancel")
-        await a.start_cmd(self.message, self.state, NS(args=k))
-        self.cb.data = self.message.answer.call_args.kwargs["reply_markup"].inline_keyboard[0][0].callback_data
-        await a.draft_action(self.cb, self.state)
-        self.assertIn("продолжили заполнение анкеты на должность «Автор текста»",
-                      self.message.answer.await_args_list[-2].args[0])
-        await a.recruit_answer(msg("Далее"), self.state)
-        self.cb.data = stale
-        await a.recruit_button(self.cb, self.state)
-        self.assertTrue((await self.state.get_data())["complete"])
         db._fall_back()
-        await self.click("discard")
-        self.cb.data = self.message.answer.call_args.kwargs["reply_markup"].inline_keyboard[0][0].callback_data
+        for value in ("Ответ", "Далее"):
+            await a.recruit_answer(msg(value), self.state)
+            rows = self.message.answer.call_args.kwargs["reply_markup"].inline_keyboard
+            labels = [button.text for row in rows for button in row]
+            self.assertIn("❌ Отменить", labels)
+            self.assertFalse(any("сохран" in label.lower() for label in labels))
+        nonce = (await self.state.get_data())["nonce"]
+        await self.click("cancel")
+        self.assertEqual(await self.state.get_data(), {})
+        self.cb.data = f"qa:{nonce}:send"
         await a.recruit_button(self.cb, self.state)
-        self.assertIsNone(await self.state.get_state())
-        self.assertEqual(await drafts.read(11,k), (None,None))
+        self.restart_offline()
+        await a._recruit_start(k, self.message, self.state)
+        self.assertEqual((await self.state.get_data())["responses"], {})
         db.reconnect()
-        self.assertEqual(await drafts.read(11,k), (None,None))
+        self.assertFalse(db.offline())
         a.bot.send_message.assert_not_awaited()
+        self.assertEqual(await db._db_one("SELECT COUNT(payload) FROM recruit_records WHERE kind=%s", (k,)),(0,))

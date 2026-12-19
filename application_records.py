@@ -1,34 +1,23 @@
-"""Private recruitment drafts. Only Telegram file IDs are persisted for media."""
+"""Anonymous progress counts and time-limited copies of submitted applications."""
 import asyncio
-import html
 import json
 import time
-from datetime import datetime
 from uuid import uuid4
 
 from database import _db_one, _db_exec, _db_all, get_db
-from question_editor import token, markup, question
 
 
 TTL = 30 * 86400
 
 
-def has_progress(data):
-    return any(data.get(key) for key in ("responses", "items", "picked", "follow", "comment"))
-
-
-def _save(data, now):
+async def track(data):
+    if "owner" not in data:
+        return
+    data.setdefault("attempt", uuid4().hex)
+    now = int(time.time())
     index = data["ri"]
     review = data.get("complete")
-    with get_db() as conn, conn.cursor() as cur:
-        if has_progress(data):
-            cur.execute("""INSERT INTO recruit_drafts(user_id,kind,payload,saved)
-                VALUES (%s,%s,%s,%s) ON CONFLICT(user_id,kind)
-                DO UPDATE SET payload=EXCLUDED.payload,saved=EXCLUDED.saved""",
-                (data["owner"], data["rk"], json.dumps(data, ensure_ascii=False), now))
-        else:
-            cur.execute("DELETE FROM recruit_drafts WHERE user_id=%s AND kind=%s", (data["owner"], data["rk"]))
-        cur.execute("""INSERT INTO recruit_records(ref,kind,round_no,started,updated,question_no,label,submitted)
+    await _db_exec("""INSERT INTO recruit_records(ref,kind,round_no,started,updated,question_no,label,submitted)
             VALUES (%s,%s,%s,%s,%s,%s,%s,0) ON CONFLICT(ref) DO UPDATE SET
             updated=EXCLUDED.updated,question_no=EXCLUDED.question_no,label=EXCLUDED.label
             WHERE recruit_records.submitted=0""",
@@ -36,17 +25,8 @@ def _save(data, now):
              "Проверка ответов" if review else data["rform"]["steps"][index]["label"]))
 
 
-async def save(state, data):
-    if "owner" in data:
-        data["revision"] = token()
-        data.setdefault("attempt", uuid4().hex)
-        await asyncio.to_thread(_save, data, int(time.time()))
-    await state.set_data(data)
-
-
 async def cleanup():
     cutoff = int(time.time()) - TTL
-    await _db_exec("DELETE FROM recruit_drafts WHERE saved<=%s", (cutoff,))
     await _db_exec("""UPDATE recruit_records SET payload=NULL,application_id=NULL
                       WHERE updated<=%s AND payload IS NOT NULL""", (cutoff,))
 
@@ -74,57 +54,14 @@ async def analytics(kind, rnd):
     return text
 
 
-async def read(uid, kind):
-    row = await _db_one("SELECT payload,saved FROM recruit_drafts WHERE user_id=%s AND kind=%s AND saved>%s",
-                        (uid, kind, int(time.time()) - TTL))
-    if row:
-        data = json.loads(row[0])
-        if data.get("owner") == uid and data.get("rk") == kind and has_progress(data):
-            return data, row[1]
-    return None, None
-
-
-async def remove(uid, kind):
-    await _db_exec("DELETE FROM recruit_drafts WHERE user_id=%s AND kind=%s", (uid, kind))
-
-
 async def prune():
     while True:
         await cleanup()
         await asyncio.sleep(3600)
 
 
-def menu(data, stamp, tz, allowed, via_link=False):
-    form = data["rform"]
-    when = datetime.fromtimestamp(stamp, tz).strftime("%d.%m.%Y %H:%M МСК")
-    text = (f"💾 <b>Черновик · {html.escape(form['title'])}</b>\n"
-            f"Заполнено: {len(data['responses'])} из {len(form['steps'])}\n"
-            f"Сохранено: {when}\nХранится 30 дней с последнего изменения.")
-    suffix = f"{data['rk']}:{data['revision']}" + (":link" if via_link else "")
-    rows = []
-    if allowed:
-        rows.append([("▶️ Продолжить", "rd:resume:" + suffix)])
-    else:
-        text += "\nЭтот набор закрыт или начался новый раунд. Отправка старой анкеты недоступна."
-    rows += [[("Начать заново", "rd:new:" + suffix)], [("Удалить черновик", "rd:delete:" + suffix)]]
-    return text, markup(rows)
-
-
-async def resume(message, state, data):
-    from questionnaire import keyboard, review
-    if data.get("complete"):
-        return await review(message, state, data)
-    data["nonce"] = token()
-    await save(state, data)
-    step = data["rform"]["steps"][data["ri"]]
-    prompt = html.escape(step["follow"]) if data.get("follow") else question(data["rform"], data["ri"])
-    if data["items"]:
-        prompt += f"\nВложений сохранено: {len(data['items'])}."
-    await message.answer(prompt, parse_mode="HTML", reply_markup=keyboard(data))
-
-
 def _finish(uid, kind, mid, rnd, username, name, roblox_id, data):
-    """Persist history, reply routing and draft deletion together after Telegram delivery."""
+    """Persist history, reply routing and the submitted copy together after Telegram delivery."""
     with get_db() as conn, conn.cursor() as cur:
         cur.execute("""INSERT INTO app_history(user_id,kind,msg_id,round,username,full_name,roblox_id)
                        VALUES (%s,%s,%s,%s,%s,%s,%s) RETURNING id""", (uid,kind,mid,rnd,username,name,roblox_id))
@@ -136,7 +73,6 @@ def _finish(uid, kind, mid, rnd, username, name, roblox_id, data):
                        ON CONFLICT(group_message_id) DO UPDATE SET user_id=EXCLUDED.user_id,ticket_id=0""", (mid,uid))
         cur.execute("""INSERT INTO app_msgs(msg_id,card_id,user_id,kind,role) VALUES (%s,%s,%s,%s,'card')
                        ON CONFLICT(msg_id) DO NOTHING""", (mid,mid,uid,kind))
-        cur.execute("DELETE FROM recruit_drafts WHERE user_id=%s AND kind=%s", (uid, kind))
 
 
 async def finish(user, kind, mid, rnd, roblox_id, data):

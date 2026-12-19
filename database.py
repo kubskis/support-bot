@@ -5,7 +5,7 @@ import os
 import threading
 import sqlite3
 from pathlib import Path
-from reserve import DRAFT_DDL, RECORD_DDL, Conflict, Reserve, projected
+from reserve import RECORD_DDL, Conflict, Reserve, projected
 import time
 from contextlib import contextmanager
 
@@ -57,7 +57,7 @@ def _restore(pool, startup):
     with _postgres(pool) as conn, conn.cursor() as pg:
         pg.execute("SELECT 1")
         if not startup:
-            pg.execute(DRAFT_DDL)
+            pg.execute("DROP TABLE IF EXISTS recruit_drafts")
             pg.execute(RECORD_DDL)
             pg.execute("ALTER TABLE app_history ADD COLUMN IF NOT EXISTS decided_at BIGINT")
         _store.flush(pg)
@@ -252,7 +252,7 @@ def get_db():
 def _init_db_sync(pool=None):
     with _postgres(pool or db_pool) as conn:
         with conn.cursor() as cursor:
-            cursor.execute(DRAFT_DDL)
+            cursor.execute("DROP TABLE IF EXISTS recruit_drafts")
             cursor.execute(RECORD_DDL)
             cursor.execute("""
                 CREATE TABLE IF NOT EXISTS user_notes (

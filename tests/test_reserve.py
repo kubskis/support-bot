@@ -34,6 +34,20 @@ class TestReserve(unittest.IsolatedAsyncioTestCase):
             db.initialize()
         self.assertTrue(db.offline())
 
+    async def test_retire_drafts_after_offline_upgrade(self):
+        await db._db_exec("CREATE TABLE recruit_drafts (payload TEXT)")
+        with db._store.db as local:
+            local.execute("CREATE TABLE recruit_drafts (payload TEXT)")
+            local.execute("INSERT INTO dirty VALUES ('recruit_drafts','[1]',NULL)")
+            local.execute("""UPDATE meta SET value=json_set(value,'$.recruit_drafts',json('{}'))
+                             WHERE name='schema'""")
+        self.restart_offline()
+        self.assertNotIn("recruit_drafts", db._store.schema)
+        self.assertIsNone(db._store.db.execute("SELECT 1 FROM dirty WHERE tbl='recruit_drafts'").fetchone())
+        db.reconnect()
+        self.assertFalse(db.offline())
+        self.assertEqual(await db._db_one("SELECT to_regclass('recruit_drafts')"), (None,))
+
     async def test_disconnect_restart_and_return(self):
         tid = await tickets.create_ticket(721, card_text="before")
         await tickets.map_message(4881, 721, tid)
