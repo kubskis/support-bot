@@ -92,12 +92,17 @@ class Positions(unittest.IsolatedAsyncioTestCase):
         self.cb.data = "qa:" + resumed["nonce"] + ":1"
         a.bot.send_message.return_value = NS(message_id=880023)
         await a.recruit_button(self.cb, self.state)
+        a.bot.send_message.assert_not_awaited()
+        self.cb.data = "qa:" + (await self.state.get_data())["nonce"] + ":send"
+        await a.recruit_button(self.cb, self.state)
         self.assertIn("важный ответ", a.bot.send_message.call_args.args[1])
         self.assertEqual(await drafts.read(11, k), (None,None))
         db.reconnect()
         self.assertFalse(db.offline())
         self.assertTrue(await a.app_pending_exists(11,k))
         self.assertEqual(await a.rq.summary(k,0), (1,0,0,1,0))
+        app = await a.rq.from_card(880023,11,k)
+        self.assertEqual((await drafts.stored(app.id,k))["responses"]["a"]["value"],"важный ответ")
 
     async def test_round_guard_and_isolation(self):
         a = self.app
@@ -187,6 +192,10 @@ class Positions(unittest.IsolatedAsyncioTestCase):
         a.bot.send_message.return_value = NS(message_id=880024)
         await a._recruit_start(k, m, self.state)
         await a.recruit_answer(m, self.state)
+        self.cb.from_user = m.from_user
+        a.bot.send_message.assert_not_awaited()
+        self.cb.data = "qa:" + (await self.state.get_data())["nonce"] + ":send"
+        await a.recruit_button(self.cb, self.state)
         self.assertIn("ID 11", a.bot.send_message.call_args.args[1])
         self.assertIn("попытки", await pos.restriction(k,11,0))
         app = await a.rq.from_card(880024,11,k)
@@ -195,3 +204,99 @@ class Positions(unittest.IsolatedAsyncioTestCase):
         self.cb.message.message_id = 880024
         await a._notify_decision(self.cb, app, False)
         self.assertEqual(send.await_args_list[0].args[1], "В другой раз")
+
+    async def click(self, action):
+        self.cb.data = "qa:" + (await self.state.get_data())["nonce"] + ":" + action
+        await self.app.recruit_button(self.cb, self.state)
+
+    async def test_link_review_edit_resume_archive_retention(self):
+        a = self.app
+        k = await self.create("Автор")
+        await a.editor.publish(k, dict(steps=[step("text"), step("voice", "b")]), None)
+        await a.set_setting(k + "_recruitment", "true")
+        self.enterContext(patch.object(a, "_bot_username", AsyncMock(return_value="TestBot")))
+        await self.press("link:" + k)
+        self.assertEqual(self.message.edit_text.call_args.args[0], "https://t.me/TestBot?start="+k)
+        await a.start_cmd(self.message, self.state, NS(args=k))
+        await a.recruit_answer(msg("Первый ответ"), self.state)
+        self.assertIn("2. b — 1", await drafts.analytics(k,0))
+        await a.recruit_answer(msg(voice=NS(file_id="audio")), self.state)
+        old = (await self.state.get_data())["nonce"]
+        await self.click("edit0")
+        await a.recruit_answer(msg("Правка"), self.state)
+        self.cb.data = f"qa:{old}:send"
+        await a.recruit_button(self.cb, self.state)
+        await self.click("cancel")
+        saved, _ = await drafts.read(11,k)
+        self.assertTrue(saved["complete"])
+        self.assertIn("Проверка ответов — 1", await drafts.analytics(k,0))
+        self.cb.data = f"rd:resume:{k}:{saved['revision']}"
+        await a.draft_action(self.cb, self.state)
+        a.bot.send_message.assert_not_awaited()
+        a.bot.send_message.return_value = NS(message_id=880030)
+        await self.click("send")
+        app = await a.rq.from_card(880030,11,k)
+        self.assertIn("Начато: 1 · Отправлено: 1", await drafts.analytics(k,0))
+        self.assertIn("Начато: 0", await drafts.analytics(k,1))
+        await a.rq.decide(app, "no")
+        self.message.reply = AsyncMock()
+        a.bot.reset_mock()
+        await a._show_copy(self.message, app.id, [], 42)
+        a.bot.send_message.assert_not_awaited()
+        await a._show_copy(self.message, app.id, [k], 42)
+        self.assertEqual(a.bot.send_voice.call_args.args, (42,"audio"))
+        self.assertIn("Правка", a.bot.send_message.call_args.args[1])
+        self.assertIsNone(a.bot.send_message.call_args.kwargs["reply_markup"])
+        await db._db_exec("UPDATE recruit_records SET updated=0 WHERE kind=%s", (k,))
+        self.assertIsNone(await drafts.stored(app.id,k))
+        await drafts.cleanup()
+        self.assertEqual(await db._db_one("SELECT payload,application_id FROM recruit_records WHERE kind=%s",(k,)),(None,None))
+
+    async def test_private_sandbox(self):
+        a = self.app
+        k = await self.create("Тест")
+        await a.editor.publish(k, dict(steps=[step("voice")]), None)
+        self.enterContext(patch.object(a, "_make_team_link", AsyncMock()))
+        await self.press("test:"+k)
+        await a.recruit_answer(msg(voice=NS(file_id="v")), self.state)
+        await self.click("send")
+        self.assertEqual(a.bot.send_voice.call_args.args, (11,"v"))
+        self.assertEqual(a.bot.send_message.call_args.args[0], 11)
+        self.assertIn("В другой раз", self.message.answer.call_args.args[0])
+        a._make_team_link.assert_not_awaited()
+        self.assertEqual(await drafts.read(11,k), (None,None))
+        self.assertIn("Начато: 0", await drafts.analytics(k,0))
+        self.assertFalse(await a.app_pending_exists(11,k))
+        self.assertFalse(await a.app_history_rows(11,k))
+
+    async def test_versions_limit_restore_and_stale(self):
+        a = self.app
+        k = await self.create("История")
+        raw = None
+        for i in range(13):
+            await a.editor.publish(k,dict(steps=[step("text",str(i))]),raw)
+            form, raw = await a.editor.load(k,a.RECRUIT_FORMS)
+        self.assertNotIn("history",form)
+        await self.press("versions:"+k)
+        buttons = self.message.edit_text.call_args.kwargs["reply_markup"].inline_keyboard
+        self.assertEqual(len(buttons),11)
+        await self.press(buttons[0][0].callback_data[4:])
+        rollback = self.message.edit_text.call_args.kwargs["reply_markup"].inline_keyboard[0][0].callback_data[4:]
+        await self.press(rollback)
+        restored, rev = await a.editor.load(k,a.RECRUIT_FORMS)
+        self.assertEqual(restored["steps"][0]["key"],"11")
+        await self.press(rollback)
+        self.assertEqual((await a.editor.load(k,a.RECRUIT_FORMS))[1],rev)
+
+    async def test_membership_history_offline(self):
+        a = self.app
+        self.enterContext(patch.object(a, "team_chat_id", return_value=-8872))
+        self.enterContext(patch.object(a, "_team_status", AsyncMock(return_value="left")))
+        for status, actor in (("left", 11),("kicked", 99)):
+            await db._db_exec("""INSERT INTO team_events(chat_id,user_id,old_status,new_status,actor_id)
+                                VALUES (-8872,11,'member',%s,%s)""", (status,actor))
+        db._fall_back()
+        text = await a._team_history("actor",11)
+        self.assertIn("вышел сам",text)
+        self.assertIn("заблокирован",text)
+        db.reconnect()

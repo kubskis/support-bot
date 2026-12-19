@@ -74,6 +74,9 @@ async def editor_and_candidate(self):
     nonce = (await s.get_data())["nonce"]
     cb = NS(message=m, from_user=m.from_user, data=f"qa:{nonce}:0", answer=AsyncMock())
     await a.recruit_button(cb, s)
+    a.bot.send_message.assert_not_awaited()
+    cb.data = "qa:" + (await s.get_data())["nonce"] + ":send"
+    await a.recruit_button(cb, s)
     args = a.bot.send_message.call_args
     self.assertIn("Опыт &lt;&amp;&gt;", args.args[1])
     self.assertIn("Есть", args.args[1])
@@ -117,6 +120,8 @@ class TestQuestions(unittest.IsolatedAsyncioTestCase):
         await self.click("yes")
         self.sent.assert_not_called()
         await self.answer("Here")
+        self.sent.assert_not_awaited()
+        await self.click("send")
         self.sent.assert_awaited_once()
         self.assertIn("Here", (await self.state.get_data())["responses"]["b"]["value"])
 
@@ -130,6 +135,8 @@ class TestQuestions(unittest.IsolatedAsyncioTestCase):
         await self.click("no")
         await self.click("yes")
         self.assertEqual((await self.state.get_data())["responses"]["a"]["value"], "Нет")
+        self.sent.assert_not_awaited()
+        await self.click("send")
         self.sent.assert_awaited_once()
 
     async def test_choice_multi_skip(self):
@@ -160,6 +167,8 @@ class TestQuestions(unittest.IsolatedAsyncioTestCase):
         await self.click("done")
         _, files, _ = qa.results(await self.state.get_data())
         self.assertEqual([len(r["items"]) for _, _, r in files], [2, 1, 1])
+        self.sent.assert_not_awaited()
+        await self.click("send")
         self.sent.assert_awaited_once()
 
     async def test_files_links_and_roblox(self):

@@ -29,7 +29,9 @@ def keyboard(d):
     if step.get("skip"):
         rows.append([b("Пропустить", "skip")])
     nav = [b("🔙 Назад", "back")] if d["ri"] or d.get("follow") else []
-    rows.append(nav + [b("Сохранить и выйти", "cancel")])
+    if d.get("editing") and not d.get("follow"):
+        nav = [b("К проверке", "back")]
+    rows.append(nav + [b("Выйти из теста" if d.get("sandbox") else "Сохранить и выйти", "cancel")])
     return markup(rows)
 
 
@@ -40,16 +42,37 @@ async def ask(message, state, d, index):
     await message.answer(question(d["rform"], index), parse_mode="HTML", reply_markup=keyboard(d))
 
 
-async def accept(message, state, d, answer, submit, user):
+async def accept(message, state, d, answer):
     i = d["ri"]
     step = d["rform"]["steps"][i]
     d["responses"] = {**d["responses"], step["key"]: answer}
-    if i + 1 < len(d["rform"]["steps"]):
-        await ask(message, state, d, i+1)
-    else:
-        d["complete"] = True
-        await save(state, d)
-        await submit(message, state, user)
+    if d.get("editing") or i + 1 == len(d["rform"]["steps"]):
+        return await review(message, state, d)
+    await ask(message, state, d, i+1)
+
+
+async def review(message, state, d):
+    d.pop("editing", None)
+    d.update(complete=True, nonce=token(), items=[], picked=[], follow=False, comment="")
+    await save(state, d)
+    lines, _, _ = results(d)
+    for page in pages("<b>Проверьте ответы перед отправкой</b>", lines):
+        await message.answer(page, parse_mode="HTML")
+    await message.answer("Выберите ответ для исправления или подтвердите анкету.", reply_markup=review_keyboard(d, 0))
+
+
+def review_keyboard(d, page):
+    prefix = f"qa:{d['nonce']}:"
+    steps = d["rform"]["steps"]
+    rows = [[(f"✏️ {i+1}. " + step["label"][:40], prefix + f"edit{i}")]
+            for i, step in enumerate(steps) if i//7 == page]
+    nav = [(label, prefix + f"page{j}") for label,j in (("←",page-1),("→",page+1))
+           if 0 <= j*7 < len(steps)]
+    if nav:
+        rows.append(nav)
+    rows += [[("Показать результат теста" if d.get("sandbox") else "✅ Отправить анкету", prefix+"send")],
+             [("Выйти из теста" if d.get("sandbox") else "Сохранить и выйти", prefix+"cancel")]]
+    return markup(rows)
 
 
 async def button(call, state, d, submit, cancel):
@@ -62,10 +85,19 @@ async def button(call, state, d, submit, cancel):
     msg = call.message
     if act == "cancel":
         return await cancel(call, state)
-    if act == "send" and d.get("complete"):
+    if d.get("complete"):
         await call.answer()
-        return await submit(msg, state, call.from_user)
-    d.pop("complete", None)
+        if re.fullmatch(r"page[0-9]", act) and int(act[4:])*7 < len(d["rform"]["steps"]):
+            return await msg.edit_reply_markup(reply_markup=review_keyboard(d, int(act[4:])))
+        if act == "send":
+            return await submit(msg, state, call.from_user)
+        if re.fullmatch(r"edit[0-9]{1,2}", act) and int(act[4:]) < len(d["rform"]["steps"]):
+            d["editing"] = True
+            return await ask(msg, state, d, int(act[4:]))
+        return
+    if act == "back" and d.get("editing") and not d["follow"]:
+        await call.answer()
+        return await review(msg, state, d)
     if act == "back" and (d["follow"] or i):
         await call.answer()
         return await ask(msg, state, d, i if d["follow"] else i-1)
@@ -98,7 +130,7 @@ async def button(call, state, d, submit, cancel):
     else:
         return await call.answer("Используйте кнопки текущего вопроса.")
     await call.answer()
-    await accept(msg, state, d, answer, submit, call.from_user)
+    await accept(msg, state, d, answer)
 
 
 def valid_link(value):
@@ -125,6 +157,8 @@ async def media_receipt(message, state, d):
 async def respond(message, state, d, lookup, submit, spawn):
     if not d.get("rform"):
         return
+    if d.get("complete"):
+        return await review(message, state, d)
     step = d["rform"]["steps"][d["ri"]]
     typ = type_of(step)
     value = (message.text or "").strip()
@@ -183,7 +217,7 @@ async def respond(message, state, d, lookup, submit, spawn):
             if not found:
                 return await message.answer("Аккаунт не найден. Проверьте основной ник Roblox.")
             answer.update(value=found[1], roblox_id=found[0])
-    await accept(message, state, d, answer, submit, message.from_user)
+    await accept(message, state, d, answer)
 
 
 def results(d):

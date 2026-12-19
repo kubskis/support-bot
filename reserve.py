@@ -12,7 +12,13 @@ DRAFT_DDL = """CREATE TABLE IF NOT EXISTS recruit_drafts (
     user_id BIGINT NOT NULL, kind TEXT NOT NULL, payload TEXT NOT NULL,
     saved BIGINT NOT NULL, PRIMARY KEY(user_id,kind))"""
 
+RECORD_DDL = """CREATE TABLE IF NOT EXISTS recruit_records (
+    ref TEXT PRIMARY KEY, kind TEXT NOT NULL, round_no INTEGER NOT NULL,
+    started BIGINT NOT NULL, updated BIGINT NOT NULL, question_no INTEGER NOT NULL,
+    label TEXT NOT NULL, submitted INTEGER NOT NULL, application_id BIGINT, payload TEXT)"""
+
 KEYS = {
+    "recruit_records": "ref",
     "recruit_drafts": "user_id,kind",
     "users": "user_id", "settings": "key", "main_admins": "admin_id",
     "admin_agents": "admin_id", "recruiters": "user_id", "testers": "user_id",
@@ -23,7 +29,7 @@ KEYS = {
     "team_links": "link", "team_joins": "id", "team_events": "id", "admin_log": "id",
 }
 SERIAL = {t for t, key in KEYS.items() if key in ("id", "ticket_id")}
-APPEND_ONLY = {"ticket_messages", "admin_log", "team_joins", "team_events"}
+APPEND_ONLY = {"ticket_messages", "admin_log", "team_joins"}
 FILTER = {
     "tickets": "status IN ('pending','active')",
     "message_map": "ticket_id IN (SELECT ticket_id FROM tickets WHERE status IN ('pending','active'))",
@@ -81,6 +87,16 @@ class Reserve:
                     self._track("app_history", "id", self.schema["app_history"])
                     self.db.execute("""UPDATE dirty SET original=json_insert(original,'$[#]',NULL)
                                        WHERE tbl='app_history' AND original IS NOT NULL""")
+                self.db.execute("UPDATE meta SET value=? WHERE name='schema'", (json.dumps(self.schema),))
+
+        if self.schema and "recruit_records" not in self.schema:
+            with self.db:
+                self.db.execute("BEGIN IMMEDIATE")
+                self.db.execute(RECORD_DDL)
+                columns = {row[1]: ("TEXT" if row[2] == "TEXT" else "INTEGER")
+                           for row in self.db.execute("PRAGMA table_info(recruit_records)")}
+                self.schema["recruit_records"] = columns
+                self._track("recruit_records", "ref", columns)
                 self.db.execute("UPDATE meta SET value=? WHERE name='schema'", (json.dumps(self.schema),))
 
     def _track(self, table, key, columns):
