@@ -3,7 +3,8 @@ import asyncio
 import os
 import tempfile
 import unittest
-from unittest.mock import patch
+from types import SimpleNamespace as NS
+from unittest.mock import AsyncMock, patch
 
 import psycopg2
 import database as db
@@ -33,6 +34,46 @@ class TestReserve(unittest.IsolatedAsyncioTestCase):
         with patch.object(db, "_make_db_pool", side_effect=psycopg2.OperationalError()):
             db.initialize()
         self.assertTrue(db.offline())
+
+    def rejection(self, tid):
+        a = self.app
+        self.enterContext(patch.multiple(a, bot=AsyncMock(), main_keyboard=AsyncMock(return_value=None)))
+        return NS(data=f"reject_{tid}", answer=AsyncMock(),
+                  from_user=NS(id=405, mention_html=lambda: "Агент"),
+                  message=NS(chat=NS(id=a.ADMIN_CHAT_ID), message_id=417, photo=None, video=None))
+
+    async def test_instant_rejection_only_once(self):
+        a = self.app
+        tid = await tickets.create_ticket(99001, card_text="Вопрос")
+        call = self.rejection(tid)
+        await asyncio.gather(a.reject_ticket_handler(call), a.reject_ticket_handler(call))
+        self.assertEqual((await tickets.get_ticket_info(tid))[1:3], (405, "rejected"))
+        a.bot.send_message.assert_awaited_once()
+        uid, text = a.bot.send_message.await_args.args
+        self.assertEqual(uid, 99001)
+        self.assertIn(f"№{tid}", text)
+        self.assertIn("не раскрываем", text)
+        card = a.bot.edit_message_text.await_args.kwargs
+        self.assertIn("отклонён", card["text"])
+        self.assertIsNone(card["reply_markup"])
+        self.assertFalse(await db._db_one("SELECT 1 FROM pending_rejections WHERE ticket_id=%s", (tid,)))
+
+    async def test_offline_rejection_expired_button_and_blocked_user(self):
+        a = self.app
+        tid = await tickets.create_ticket(99002, card_text="Х"*1200)
+        call = self.rejection(tid)
+        await db._db_exec("UPDATE tickets SET card_msg_id=417,card_kind='photo' WHERE ticket_id=%s", (tid,))
+        db._fall_back()
+        call.answer.side_effect = RuntimeError("expired")
+        a.bot.send_message.side_effect = a.TelegramForbiddenError(method=None, message="blocked")
+        await a.reject_ticket_handler(call)
+        card = a.bot.edit_message_caption.await_args.kwargs
+        self.assertIn("отклонён", card["caption"])
+        self.assertIn("Не удалось отправить", card["caption"])
+        self.assertIsNone(card["reply_markup"])
+        db.reconnect()
+        self.assertFalse(db.offline())
+        self.assertEqual((await tickets.get_ticket_info(tid))[2], "rejected")
 
     async def test_retire_drafts_after_offline_upgrade(self):
         await db._db_exec("CREATE TABLE recruit_drafts (payload TEXT)")

@@ -1539,7 +1539,7 @@ def ticket_num_html(ticket_id: int, url: str) -> str:
     """«№123» со встроенной ссылкой на тикет (или просто жирный номер, если ссылки нет)."""
     return f'<a href="{url}"><b>№{ticket_id}</b></a>' if url else f"<b>№{ticket_id}</b>"
 
-async def mark_ticket_card_closed(ticket_id: int, status_line: str):
+async def mark_ticket_card_closed(ticket_id: int, status_line: str, *, source=None):
     """Правит карточку тикета в админ-чате: добавляет статус и убирает кнопки."""
     def _q():
         with get_db() as conn:
@@ -1558,18 +1558,22 @@ async def mark_ticket_card_closed(ticket_id: int, status_line: str):
     if not row:
         return
     msg_id, kind, card_text, first_mapped = row
+    if not msg_id and source and source.chat.id == ADMIN_CHAT_ID:
+        msg_id = source.message_id
+        kind = "photo" if source.photo or source.video else "text"
     if not msg_id:
         msg_id, kind = first_mapped, None   # старый тикет: пробуем самое раннее сообщение
     if not msg_id:
         return
     base = card_text or ""
+    body = status_line + "\n\n" + base if source else base + "\n\n" + status_line
     try:
         if kind == "ctrl":
             await bot.edit_message_text(chat_id=ADMIN_CHAT_ID, message_id=msg_id, text=status_line, reply_markup=None, parse_mode="HTML")
         elif kind == "photo":
-            await bot.edit_message_caption(chat_id=ADMIN_CHAT_ID, message_id=msg_id, caption=html_cut(base + "\n\n" + status_line, 1024), reply_markup=None, parse_mode="HTML")
+            await bot.edit_message_caption(chat_id=ADMIN_CHAT_ID, message_id=msg_id, caption=html_cut(body, 1024), reply_markup=None, parse_mode="HTML")
         elif kind == "text":
-            await bot.edit_message_text(chat_id=ADMIN_CHAT_ID, message_id=msg_id, text=html_cut(base + "\n\n" + status_line, 4096), reply_markup=None, parse_mode="HTML")
+            await bot.edit_message_text(chat_id=ADMIN_CHAT_ID, message_id=msg_id, text=html_cut(body, 4096), reply_markup=None, parse_mode="HTML")
         else:
             await bot.edit_message_reply_markup(chat_id=ADMIN_CHAT_ID, message_id=msg_id, reply_markup=None)
     except Exception:
@@ -1633,36 +1637,6 @@ async def save_rating_db(ticket_id: int, user_id: int, admin_id: int, score: int
                     (ticket_id, user_id, admin_id, score, review)
                 )
     await asyncio.to_thread(_query)
-
-async def add_pending_rejection(prompt_message_id: int, ticket_id: int, card_message_id: int, card_text: str = None):
-    def _query():
-        with get_db() as conn:
-            with conn.cursor() as cur:
-                cur.execute(
-                    "INSERT INTO pending_rejections (prompt_message_id, ticket_id, card_message_id, card_text) VALUES (%s, %s, %s, %s) "
-                    "ON CONFLICT (prompt_message_id) DO UPDATE SET ticket_id = EXCLUDED.ticket_id, card_message_id = EXCLUDED.card_message_id, card_text = EXCLUDED.card_text",
-                    (prompt_message_id, ticket_id, card_message_id, card_text)
-                )
-    await asyncio.to_thread(_query)
-
-async def get_pending_rejection(prompt_message_id: int):
-    def _query():
-        with get_db() as conn:
-            with conn.cursor() as cur:
-                cur.execute(
-                    "SELECT ticket_id, card_message_id, card_text FROM pending_rejections WHERE prompt_message_id = %s",
-                    (prompt_message_id,)
-                )
-                return cur.fetchone()
-    return await asyncio.to_thread(_query)
-
-async def delete_pending_rejection(prompt_message_id: int):
-    def _query():
-        with get_db() as conn:
-            with conn.cursor() as cur:
-                cur.execute("DELETE FROM pending_rejections WHERE prompt_message_id = %s", (prompt_message_id,))
-    await asyncio.to_thread(_query)
-
 
 # ----------------------------------------------------------------------
 # УСТОЙЧИВЫЕ ЗАПРОСЫ ЮЗЕРБОТА: таймаут, переподключение, повтор, защита от дублей
@@ -6312,16 +6286,33 @@ async def reject_ticket_handler(call: CallbackQuery):
         await call.answer("❌ Заявка уже обработана!", show_alert=True)
         return
 
-    await call.answer()
-    base_text = ticket_info[3] if ticket_info[3] else (call.message.caption or call.message.text or f"Заявка №{ticket_id}")
+    if not await reject_pending(ticket_id, call.from_user.id):
+        return await call.answer("Заявка уже занята или обработана.", show_alert=True)
+    try:
+        await call.answer("Тикет отклонён.")
+    except Exception:
+        log_event("old_button", number=ticket_id)
 
-    prompt_msg = await bot.send_message(
-        ADMIN_CHAT_ID,
-        f"❓ <b>Укажите причину отказа для заявки №{ticket_id}:</b>\n<i>(Ответьте Reply на это сообщение)</i>",
-        parse_mode="HTML"
-    )
-    await add_pending_rejection(prompt_msg.message_id, ticket_id, call.message.message_id, base_text)
-    await map_message(prompt_msg.message_id, 0, ticket_id)
+    await alog(call.from_user.id, "ticket_reject", f"№{ticket_id}")
+    notice = (f"{ICON_CROSS} Ваш вопрос <b>№{ticket_id}</b> отклонён.\n"
+              "Причины отказа мы не раскрываем.")
+    try:
+        await _send_retry(ticket_info[0], notice, parse_mode="HTML",
+                          reply_markup=await main_keyboard(ticket_info[0]))
+    except Exception:
+        log_event("ticket_notify", number=ticket_id)
+        delivery = "\n⚠️ Не удалось отправить уведомление автору."
+    else:
+        delivery = ""
+
+    agent = call.from_user.mention_html()
+    try:
+        agent += f" (Агент #{await get_or_create_agent_number(call.from_user.id)})"
+    except Exception:
+        log_event("audit")
+    status = f"🔴 <b>Тикет №{ticket_id} отклонён</b>\nОтклонил: {agent}{delivery}"
+    await mark_ticket_card_closed(ticket_id, status, source=call.message)
+
 
 @router.callback_query(F.data.startswith("close_"))
 async def close_ticket_handler(call: CallbackQuery):
@@ -6959,72 +6950,7 @@ async def handle_admin_group_messages(message: Message):
 
     # В. Ответ хелпера по тикету
     replied_msg_id = message.reply_to_message.message_id
-    pending_data = await get_pending_rejection(replied_msg_id)
-
-    # 1) Ответ на запрос причины отказа
-    if pending_data:
-        pending_ticket_id, card_message_id, saved_card_text = pending_data
-        ticket_info = await get_ticket_info(pending_ticket_id)
-        if ticket_info:
-            reason = html.escape(text or "Без причины")
-            agent_no = await get_or_create_agent_number(message.from_user.id)
-            if not await reject_pending(pending_ticket_id, message.from_user.id):
-                await message.answer("Заявка уже взята или закрыта.")
-                return
-            await alog(message.from_user.id, "ticket_reject", f"№{pending_ticket_id}", text or "Без причины")
-            await tlog(pending_ticket_id, "admin", message.from_user.id, f"Причина отказа: {text or 'Без причины'}")
-
-            try:
-                user_kb = await main_keyboard(ticket_info[0])
-                await bot.send_message(
-                    ticket_info[0],
-                    f"{ICON_CROSS} Заявка <b>№{pending_ticket_id}</b> отклонена.\n<b>Причина:</b> {reason}",
-                    parse_mode="HTML",
-                    reply_markup=user_kb
-                )
-            except Exception:
-                pass
-
-            if card_message_id:
-                base = saved_card_text or ticket_info[3] or f"Заявка <b>№{pending_ticket_id}</b>"
-                new_text = (
-                    f"{base}\n\n"
-                    f"🔴 <b>Заявка №{pending_ticket_id} отклонена</b> "
-                    f"администратором {message.from_user.mention_html()} (Агент #{agent_no}).\n"
-                    f"<b>Причина:</b> {reason}"
-                )
-                try:
-                    await bot.edit_message_text(
-                        chat_id=ADMIN_CHAT_ID,
-                        message_id=card_message_id,
-                        text=new_text,
-                        reply_markup=None,
-                        parse_mode="HTML"
-                    )
-                except TelegramBadRequest:
-                    try:
-                        await bot.edit_message_caption(
-                            chat_id=ADMIN_CHAT_ID,
-                            message_id=card_message_id,
-                            caption=new_text,
-                            reply_markup=None,
-                            parse_mode="HTML"
-                        )
-                    except Exception:
-                        log_event("edit_card")
-                except Exception:
-                    log_event("edit_card")
-
-        try:
-            await bot.delete_message(chat_id=ADMIN_CHAT_ID, message_id=replied_msg_id)
-        except Exception:
-            pass
-
-        await delete_pending_rejection(replied_msg_id)
-        await message.answer(f"✅ Отказ по заявке №{pending_ticket_id} отправлен.")
-        return
-
-    # 1б) Вопрос по анкете набора (ответ Reply на анкету, на подсказку «Задать вопрос» или на ответ человека)
+    # 1) Вопрос по анкете набора (ответ Reply на анкету, на подсказку «Задать вопрос» или на ответ человека)
     app_row = await app_msg_get(replied_msg_id)
     if app_row:
         # Человеку уходит только Reply на подсказку «Задать вопрос» или на его ответ. Reply на саму анкету это обычное обсуждение стаффа.
@@ -7040,7 +6966,7 @@ async def handle_admin_group_messages(message: Message):
 
     # 2) Пересылка ответа клиенту в ЛС
     mapping = await get_user_by_group_msg(replied_msg_id)
-    if mapping:
+    if mapping and mapping[0]:
         user_id, ticket_id = mapping[0], mapping[1]
         ticket_info = await get_ticket_info(ticket_id)
 
