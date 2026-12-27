@@ -2024,9 +2024,10 @@ async def get_welcome_html() -> str:
         return ""
 
 # ----------------------------------------------------------------------
-# НОЧНОЙ ЧАТ: чат комментариев закрывается на ночь и открывается утром сам
+# НОЧНОЙ ЧАТ: общее расписание, отдельные права для каждой группы
 # ----------------------------------------------------------------------
 class NightStates(StatesGroup):
+    chat_id = State()
     close_time = State()
     open_time = State()
 
@@ -2052,55 +2053,107 @@ def night_should_be_closed(now_hhmm: str, close: str, open_: str) -> bool:
         return close <= now_hhmm < open_
     return now_hhmm >= close or now_hhmm < open_    # окно через полночь, например 22:00-08:00
 
-async def night_apply(closed: bool) -> str:
-    """Закрывает или открывает чат. Возвращает пустую строку или текст ошибки."""
-    cid = night_chat_id()
-    if not cid:
-        return "не задана переменная CHANNEL_CHAT_ID"
+NIGHT_LOCK = asyncio.Lock()
+NIGHT_DEFAULT = -1005620113136
+
+
+async def night_groups():
+    """Only call under NIGHT_LOCK. Seed once so removed groups stay removed."""
+    raw = await _db_one("SELECT value FROM settings WHERE key='night_groups'")
+    if raw:
+        return json.loads(raw[0])
+    groups = {}
+    original = night_chat_id()
+    if original:
+        info = {"title": "Чат комментариев"}
+        if await get_setting("night_state", "open") == "closed":
+            saved = json.loads(await get_setting("night_saved_perms", "") or "{}")
+            # Older versions sometimes closed the chat without a permissions snapshot.
+            saved["can_send_messages"] = True
+            info.update(saved=saved, closed=True)
+        groups[str(original)] = info
+    groups.setdefault(str(NIGHT_DEFAULT), {})
+    await save_night_groups(groups)
+    return groups
+
+
+async def save_night_groups(groups):
+    await set_setting("night_groups", json.dumps(groups, ensure_ascii=False))
+
+
+async def night_check_group(cid):
+    chat = await bot.get_chat(cid)
+    member = await bot.get_chat_member(cid, bot.id)
+    if (chat.type not in ("group", "supergroup") or chat.permissions is None
+            or member.status != "administrator" or not member.can_restrict_members):
+        raise ValueError("Missing chat permissions")
+    return chat
+
+
+async def night_apply(groups, key, closed):
+    """Persist the original permissions before changing Telegram, including on retries."""
+    cid, info = int(key), groups[key]
+    if closed and info.get("closed"):
+        return
+    if not closed and "saved" not in info:
+        return
+    if closed:
+        if "saved" not in info:
+            chat = await night_check_group(cid)
+            info["saved"] = chat.permissions.model_dump(exclude_none=True)
+            info["title"] = chat.title or key
+            await save_night_groups(groups)
+        permissions = dict(info["saved"])
+        for field in ChatPermissions.model_fields:
+            if field.startswith("can_send_") or field == "can_add_web_page_previews":
+                permissions[field] = False
+    else:
+        permissions = info["saved"]
+    try:
+        await bot.set_chat_permissions(cid, ChatPermissions(**permissions),
+                                       use_independent_chat_permissions=True)
+    except TelegramBadRequest as exc:
+        if "not modified" not in str(exc).lower() and "not_modified" not in str(exc).lower():
+            raise
+    if closed:
+        info["closed"] = True
+    else:
+        info.pop("closed", None)
+        info.pop("saved")
+    await save_night_groups(groups)
     try:
         if closed:
-            chat = await bot.get_chat(cid)
-            perms = chat.permissions
-            if perms is not None and perms.can_send_messages is not False:
-                await set_setting("night_saved_perms", json.dumps(perms.model_dump(exclude_none=True)))
-            await bot.set_chat_permissions(cid, ChatPermissions(can_send_messages=False))
-            open_ = await get_setting("night_open", "08:00")
-            await bot.send_message(cid, f"🌙 <b>Ночной режим.</b> Чат закрыт до {open_} по МСК. Доброй ночи!", parse_mode="HTML")
+            opening = await get_setting("night_open", "08:00")
+            notice = f"🌙 <b>Ночной режим.</b> Чат закрыт до {opening} по МСК. Доброй ночи!"
+        elif permissions.get("can_send_messages"):
+            notice = "☀️ <b>Чат открыт.</b> Доброе утро!"
         else:
-            try:
-                saved = json.loads(await get_setting("night_saved_perms", "") or "{}")
-            except Exception:
-                saved = {}
-            if not saved:
-                saved = dict(can_send_messages=True, can_send_audios=True, can_send_documents=True, can_send_photos=True, can_send_videos=True,
-                             can_send_video_notes=True, can_send_voice_notes=True, can_send_polls=True, can_send_other_messages=True,
-                             can_add_web_page_previews=True, can_invite_users=True)
-            saved["can_send_messages"] = True
-            await bot.set_chat_permissions(cid, ChatPermissions(**saved))
-            await bot.send_message(cid, "☀️ <b>Чат открыт.</b> Доброе утро!", parse_mode="HTML")
-    except Exception as e:
-        return type(e).__name__
-    return ""
+            notice = "☀️ Ночной режим завершён. Прежние права восстановлены."
+        await bot.send_message(cid, notice, parse_mode="HTML")
+    except Exception:
+        log_event("night")
+
 
 async def night_tick():
-    on = (await get_setting("night_on", "false")) == "true"
-    state = await get_setting("night_state", "open")
-    if on:
-        close, open_ = await get_setting("night_close", "00:00"), await get_setting("night_open", "08:00")
-        want_closed = night_should_be_closed(datetime.now(MSK_TZ).strftime("%H:%M"), close, open_)
-    else:
-        want_closed = False   # ночной режим выключили: если чат был закрыт нами, открываем
-    if want_closed == (state == "closed"):
-        return
-    err = await night_apply(want_closed)
-    if err:
-        key = f"night_err_{want_closed}"
-        if time.time() - _WORKER_ALERT.get(key, 0) > 3600:
-            _WORKER_ALERT[key] = time.time()
-            await _notify_ops(f"⚠️ Ночной чат: не удалось {'закрыть' if want_closed else 'открыть'} чат: {html.escape(err)}. "
-                              "Бот должен быть админом чата с правом ограничивать участников.")
-        return
-    await set_setting("night_state", "closed" if want_closed else "open")
+    problems = []
+    async with NIGHT_LOCK:
+        groups = await night_groups()
+        on = await get_setting("night_on", "false") == "true"
+        close = await get_setting("night_close", "00:00")
+        opening = await get_setting("night_open", "08:00")
+        closed = on and night_should_be_closed(datetime.now(MSK_TZ).strftime("%H:%M"), close, opening)
+        for key in groups:
+            try:
+                await night_apply(groups, key, closed)
+            except Exception as exc:
+                alert = f"night_err_{key}_{closed}"
+                if time.time() - _WORKER_ALERT.get(alert, 0) > 3600:
+                    _WORKER_ALERT[alert] = time.time()
+                    problems.append(f"⚠️ Не удалось {'закрыть' if closed else 'открыть'} чат "
+                                    f"<code>{key}</code> ({type(exc).__name__}). Проверьте права бота.")
+    if problems:
+        await _notify_ops("\n".join(problems))
+
 
 async def night_worker():
     while True:
@@ -2117,15 +2170,112 @@ async def night_kb():
     c, o = await get_setting("night_close", "00:00"), await get_setting("night_open", "08:00")
     return InlineKeyboardMarkup(inline_keyboard=[
         [IB(text=f"{'🟢' if on else '🔴'} Ночной чат: {'вкл' if on else 'выкл'}", callback_data="night_toggle")],
+        [IB(text="💬 Управление чатами", callback_data="night_list:0")],
         [IB(text=f"🌙 Закрывать в {c}", callback_data="night_set_close")],
         [IB(text=f"☀️ Открывать в {o}", callback_data="night_set_open")],
         [IB(text="🔙 Назад", callback_data="adm_system")],
     ])
 
-def night_text() -> str:
-    warn = "" if night_chat_id() else "\n\n⚠️ Не задана переменная <code>CHANNEL_CHAT_ID</code> (ID чата, например -100...). Без неё режим не работает."
-    return ("🌙 <b>Ночной чат</b>\n\nВ заданное время бот закрывает чат (участники не могут писать), пишет об этом в чат и утром открывает. "
-            "Время по МСК. Бот должен быть админом чата с правом ограничивать участников." + warn)
+def night_text():
+    return ("🌙 <b>Ночной чат</b>\n\nРасписание общее для всех групп. Время московское. "
+            "Бот закрывает чаты на ночь и утром возвращает каждой группе её прежние права. "
+            "Для этого боту нужны права администратора на ограничение участников.")
+
+
+async def night_list(message, *, page=0, send=False):
+    async with NIGHT_LOCK:
+        groups = await night_groups()
+    keys = list(groups)
+    page = max(0, min(page, (len(keys)-1)//8))
+    rows = []
+    for key in keys[page*8:page*8+8]:
+        info = groups[key]
+        title = info.get("title", "")[:30]
+        icon = "🌙" if info.get("closed") else "💬"
+        rows.append([(f"{icon} {title} {key}", f"night_remove:{key}")])
+    nav = [(label, f"night_list:{i}") for label,i in (("←",page-1),("→",page+1)) if 0 <= i*8 < len(keys)]
+    if nav:
+        rows.append(nav)
+    rows += [[("➕ Добавить чат", "night_add")], [("⬅️ Назад", "adm_night")]]
+    text = "Выберите чат, чтобы исключить его из расписания." if keys else "В расписании пока нет чатов."
+    method = message.answer if send else message.edit_text
+    await method(text, reply_markup=editor.markup(rows))
+
+
+@router.callback_query(F.data.regexp(r"^night_list:[0-9]+$"), F.message.chat.type == "private")
+async def night_manage(call: CallbackQuery, state: FSMContext):
+    if not await is_main_admin(call.from_user.id):
+        return await call.answer("Нет доступа.")
+    await state.clear()
+    await call.answer()
+    await night_list(call.message, page=int(call.data.split(":")[1]))
+
+
+@router.callback_query(F.data == "night_add", F.message.chat.type == "private")
+async def night_add(call: CallbackQuery, state: FSMContext):
+    if not await is_main_admin(call.from_user.id):
+        return await call.answer("Нет доступа.")
+    await state.clear()
+    await state.set_state(NightStates.chat_id)
+    await call.answer()
+    await call.message.edit_text("Добавьте бота в группу администратором с правом ограничивать участников. "
+                                 "Затем пришлите числовой ID группы со знаком минус.",
+                                 reply_markup=editor.markup([[("Отмена", "night_list:0")]]))
+
+
+@router.message(NightStates.chat_id, F.chat.type == "private")
+async def night_add_id(message: Message, state: FSMContext):
+    if not await is_main_admin(message.from_user.id):
+        return await state.clear()
+    key = (message.text or "").strip()
+    if not re.fullmatch(r"-[1-9][0-9]{0,15}", key):
+        return await message.answer("Нужен отрицательный числовой ID группы. Попробуйте ещё раз.")
+    async with NIGHT_LOCK:
+        exists = key in await night_groups()
+    if not exists:
+        try:
+            chat = await night_check_group(int(key))
+        except Exception:
+            return await message.answer("Не удалось проверить группу. Проверьте ID и право бота ограничивать участников.")
+        async with NIGHT_LOCK:
+            groups = await night_groups()
+            exists = key in groups
+            if not exists:
+                groups[key] = {"title": chat.title or ""}
+                await save_night_groups(groups)
+    await state.clear()
+    if not exists:
+        spawn(night_tick())
+    on = await get_setting("night_on", "false") == "true"
+    text = "Этот чат уже есть в списке." if exists else "Чат добавлен."
+    if not on:
+        text += " Ночной режим выключен. Включите его в меню «Ночной чат»."
+    await message.answer(text)
+    await night_list(message, send=True)
+
+
+@router.callback_query(F.data.regexp(r"^night_(remove|confirm):-[0-9]+$"), F.message.chat.type == "private")
+async def night_remove(call: CallbackQuery):
+    if not await is_main_admin(call.from_user.id):
+        return await call.answer("Нет доступа.")
+    action, key = call.data.split(":")
+    if action == "night_remove":
+        await call.answer()
+        return await call.message.edit_text(
+            f"Исключить чат {key} из расписания? Если бот закрыл его на ночь, он сразу вернёт прежние права.",
+            reply_markup=editor.markup([[("Исключить", "night_confirm:"+key)], [("Отмена", "night_list:0")]]))
+    async with NIGHT_LOCK:
+        groups = await night_groups()
+        if key in groups:
+            try:
+                await night_apply(groups, key, False)
+            except Exception:
+                return await call.answer("Не удалось вернуть права. Проверьте доступ бота. Чат остался в списке.", show_alert=True)
+            del groups[key]
+            await save_night_groups(groups)
+    await call.answer("Чат исключён из расписания.")
+    await night_list(call.message)
+
 
 @router.callback_query(F.data == "adm_night")
 async def adm_night(call: CallbackQuery, state: FSMContext):
