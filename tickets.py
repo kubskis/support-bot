@@ -63,7 +63,7 @@ async def expire_ticket(ticket_id: int, admin_id: int) -> bool:
     return bool(closed)
 
 
-async def map_message(group_msg_id: int, user_id: int, ticket_id: int):
+async def map_message(group_msg_id: int, user_id: int, ticket_id: int, *, player=False):
     def _query():
         with get_db() as conn:
             with conn.cursor() as cur:
@@ -72,6 +72,11 @@ async def map_message(group_msg_id: int, user_id: int, ticket_id: int):
                     "ON CONFLICT (group_message_id) DO UPDATE SET user_id = EXCLUDED.user_id, ticket_id = EXCLUDED.ticket_id",
                     (group_msg_id, user_id, ticket_id)
                 )
+                if player:
+                    cur.execute("""UPDATE tickets SET last_player_msg_id=%s
+                        WHERE ticket_id=%s AND user_id=%s AND status='active'
+                        AND COALESCE(last_player_msg_id,0)<%s""",
+                        (group_msg_id, ticket_id, user_id, group_msg_id))
     await asyncio.to_thread(_query)
 
 async def get_user_by_group_msg(group_msg_id: int):
@@ -137,6 +142,16 @@ async def close_ticket_db(ticket_id: int, status: str = 'closed', admin_id: int 
     await asyncio.to_thread(_query)
     event("rejected" if status == "rejected" else "closed", number=ticket_id)
     await tlog(ticket_id, "system", admin_id, "closed" if status == "closed" else status)
+
+async def close_assigned(ticket_id, assigned_id, actor_id):
+    changed = await _db_one("""UPDATE tickets SET status='closed', admin_id=%s, updated_at=CURRENT_TIMESTAMP
+        WHERE ticket_id=%s AND status='active' AND admin_id=%s RETURNING ticket_id""",
+        (actor_id, ticket_id, assigned_id))
+    if changed:
+        event("closed", number=ticket_id)
+        await tlog(ticket_id, "system", actor_id, "closed")
+    return bool(changed)
+
 
 async def reject_pending(ticket_id, admin_id):
     changed = await _db_one("""

@@ -51,7 +51,7 @@ import questionnaire
 import application_records
 import positions as pos
 from tickets import (
-    create_ticket, reject_pending, retry_missing_cards,
+    create_ticket, close_assigned, reject_pending, retry_missing_cards,
     touch_ticket,
     activate_ticket, due_claims,
     expire_ticket,
@@ -1566,7 +1566,7 @@ async def mark_ticket_card_closed(ticket_id: int, status_line: str, *, source=No
     if not msg_id:
         return
     base = card_text or ""
-    body = status_line + "\n\n" + base if source else base + "\n\n" + status_line
+    body = status_line + "\n\n" + base
     try:
         if kind == "ctrl":
             await bot.edit_message_text(chat_id=ADMIN_CHAT_ID, message_id=msg_id, text=status_line, reply_markup=None, parse_mode="HTML")
@@ -1849,6 +1849,15 @@ def take_ticket_kb(ticket_id: int):
 def close_ticket_kb(ticket_id: int, admin_id: int, **_ignored):
     rows = [[IB(text="🔒 Закрыть тикет", callback_data=f"close_{ticket_id}_{admin_id}")]]
     return InlineKeyboardMarkup(inline_keyboard=rows)
+
+def helper_reminder_kb(ticket_id, admin_id, last_player_msg_id):
+    rows = []
+    url = _ticket_url(last_player_msg_id)
+    if url:
+        rows.append([IB(text="💬 Последнее сообщение игрока", url=url)])
+    rows.append([IB(text="🔒 Закрыть тикет", callback_data=f"close_{ticket_id}_{admin_id}_reminder")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
 
 def solved_kb(ticket_id: int):
     return InlineKeyboardMarkup(inline_keyboard=[[
@@ -6472,8 +6481,8 @@ async def close_ticket_handler(call: CallbackQuery):
 
     ticket_info = await get_ticket_info(ticket_id)
 
-    if not ticket_info or ticket_info[2] == 'closed':
-        await call.answer("⚠️ Заявка уже закрыта!", show_alert=False)
+    if not ticket_info or ticket_info[2] != "active" or ticket_info[1] != assigned_admin_id:
+        await call.answer("Заявка уже закрыта или передана другому хелперу.", show_alert=False)
         try:
             await call.message.edit_reply_markup(reply_markup=None)
         except Exception:
@@ -6487,10 +6496,13 @@ async def close_ticket_handler(call: CallbackQuery):
         await call.answer("❌ Закрыть тикет может только тот админ, который взял его в работу!", show_alert=True)
         return
 
-    await call.answer("Заявка закрыта!")
-    agent_no = await get_or_create_agent_number(call.from_user.id)
+    if not await close_assigned(ticket_id, assigned_admin_id, call.from_user.id):
+        return await call.answer("Заявка уже закрыта или передана другому хелперу.")
+    try:
+        await call.answer("Заявка закрыта!")
+    except Exception:
+        log_event("old_button", number=ticket_id)
 
-    await close_ticket_db(ticket_id, status='closed', admin_id=call.from_user.id)
     await alog(call.from_user.id, "ticket_close", f"№{ticket_id}",
                "" if call.from_user.id == assigned_admin_id else "закрыл чужое обращение")
 
@@ -6503,21 +6515,24 @@ async def close_ticket_handler(call: CallbackQuery):
     except Exception:
         pass
 
-    base_text = ticket_info[3] or (call.message.caption or call.message.text or f"Заявка <b>№{ticket_id}</b>")
-    status_text = f"\n\n🔒 <b>Заявка №{ticket_id} закрыта</b> администратором {call.from_user.mention_html()} (Агент #{agent_no})."
-    new_content = base_text + status_text
-
+    agent = call.from_user.mention_html()
     try:
-        if call.message.photo or call.message.video:
-            await call.message.edit_caption(caption=new_content, reply_markup=None, parse_mode="HTML")
-        else:
-            await call.message.edit_text(text=new_content, reply_markup=None, parse_mode="HTML")
+        agent += f" (Агент #{await get_or_create_agent_number(call.from_user.id)})"
     except Exception:
-        log_event("edit_card")
+        log_event("audit")
+    status = f"🔒 <b>Заявка №{ticket_id} закрыта</b> администратором {agent}."
+    from_reminder = parts[3:] == ["reminder"]
+    await mark_ticket_card_closed(ticket_id, status, source=None if from_reminder else call.message)
+    if from_reminder:
         try:
-            await call.message.edit_reply_markup(reply_markup=None)
+            await call.message.edit_text(status, reply_markup=None, parse_mode="HTML")
         except Exception:
-            pass
+            log_event("edit_card")
+            try:
+                await call.message.edit_reply_markup(reply_markup=None)
+            except Exception:
+                pass
+
 
 @router.callback_query(F.data.startswith("user_cancel_"))
 async def user_cancel_ticket(call: CallbackQuery):
@@ -6625,13 +6640,13 @@ async def user_private_message(message: Message, state: FSMContext):
         except Exception:
             log_event("relay")
             try:
-                await bot.send_message(ADMIN_CHAT_ID, header + f"\n\n⚠️ Вложение ({_ctype(message)}) переслать не удалось. Игрок его отправил, напишите ему в личку, если нужно.\n"
+                fallback = await bot.send_message(ADMIN_CHAT_ID, header + f"\n\n⚠️ Вложение ({_ctype(message)}) переслать не удалось. Игрок его отправил, напишите ему в личку, если нужно.\n"
                                        + html.escape(message.text or message.caption or ""), parse_mode="HTML")
+                ids = [fallback.message_id]
             except Exception:
-                pass
-            return
+                return
         for mid in ids:
-            await map_message(mid, message.from_user.id, active_ticket[0])
+            await map_message(mid, message.from_user.id, active_ticket[0], player=True)
         return
 
     kb = await main_keyboard(message.from_user.id)
@@ -7905,7 +7920,7 @@ async def reminder_worker():
                         cur.execute("""
                             SELECT t.ticket_id, t.admin_id, t.user_id,
                                    EXTRACT(EPOCH FROM (CURRENT_TIMESTAMP - t.updated_at))/60 as mins_passed,
-                                   a.agent_number, t.last_actor, t.reminded_idle
+                                   a.agent_number, t.last_actor, t.reminded_idle, t.last_player_msg_id
                             FROM tickets t
                             LEFT JOIN admin_agents a ON t.admin_id = a.admin_id
                             WHERE t.status = 'active'
@@ -7982,7 +7997,7 @@ async def reminder_worker():
                 except Exception:
                     log_event("reminder")
 
-            for t_id, adm_id, u_id, mins, agent_no, last_act, was_reminded in idle_tickets:
+            for t_id, adm_id, u_id, mins, agent_no, last_act, was_reminded, player_mid in idle_tickets:
                 if last_act == 'admin':
                     client_alert = (
                         f"⏳ <b>Напоминание по заявке №{t_id}</b>\n\n"
@@ -8034,6 +8049,7 @@ async def reminder_worker():
                         sent = await bot.send_message(
                             ADMIN_CHAT_ID,
                             admin_alert,
+                            reply_markup=helper_reminder_kb(t_id, adm_id, player_mid),
                             parse_mode="HTML"
                         )
                         await map_message(sent.message_id, u_id, t_id)

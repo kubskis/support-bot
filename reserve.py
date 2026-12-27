@@ -67,6 +67,18 @@ class Reserve:
         self.db.create_function("offline", 0, lambda: self.offline)
 
         # First upgrade can occur during an outage on an older snapshot.
+        if self.schema and "last_player_msg_id" not in self.schema["tickets"]:
+            with self.db:
+                self.db.execute("BEGIN IMMEDIATE")
+                self.db.execute("ALTER TABLE tickets ADD COLUMN last_player_msg_id INTEGER")
+                self.schema["tickets"]["last_player_msg_id"] = "INTEGER"
+                for op in ("INSERT", "UPDATE", "DELETE"):
+                    self.db.execute(f"DROP TRIGGER IF EXISTS track_tickets_{op}")
+                self._track("tickets", KEYS["tickets"], self.schema["tickets"])
+                self.db.execute("""UPDATE dirty SET original=json_insert(original,'$[#]',NULL)
+                                   WHERE tbl='tickets' AND original IS NOT NULL""")
+                self.db.execute("UPDATE meta SET value=? WHERE name='schema'", (json.dumps(self.schema),))
+
         if self.schema and ("recruit_drafts" in self.schema or "decided_at" not in self.schema["app_history"]):
             with self.db:
                 self.db.execute("BEGIN IMMEDIATE")

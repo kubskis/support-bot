@@ -59,6 +59,7 @@ def _restore(pool, startup):
         if not startup:
             pg.execute("DROP TABLE IF EXISTS recruit_drafts")
             pg.execute(RECORD_DDL)
+            pg.execute("ALTER TABLE tickets ADD COLUMN IF NOT EXISTS last_player_msg_id BIGINT")
             pg.execute("ALTER TABLE app_history ADD COLUMN IF NOT EXISTS decided_at BIGINT")
         _store.flush(pg)
     with _store.db:
@@ -676,6 +677,7 @@ def _init_db_sync(pool=None):
                     WHERE status='active' AND claim_retry_at IS NOT NULL;
                 ALTER TABLE tickets ADD COLUMN IF NOT EXISTS link_msg_id BIGINT DEFAULT NULL;
                 ALTER TABLE tickets ADD COLUMN IF NOT EXISTS user_close_offered BOOLEAN DEFAULT FALSE;
+                ALTER TABLE tickets ADD COLUMN IF NOT EXISTS last_player_msg_id BIGINT;
                 ALTER TABLE pending_rejections ADD COLUMN IF NOT EXISTS card_message_id BIGINT;
                 ALTER TABLE pending_rejections ADD COLUMN IF NOT EXISTS card_text TEXT DEFAULT NULL;
             """)
