@@ -1539,7 +1539,81 @@ def ticket_num_html(ticket_id: int, url: str) -> str:
     """«№123» со встроенной ссылкой на тикет (или просто жирный номер, если ссылки нет)."""
     return f'<a href="{url}"><b>№{ticket_id}</b></a>' if url else f"<b>№{ticket_id}</b>"
 
+_REMINDER_LOCK = asyncio.Lock()
+
+
+def reminder_link_rows(url):
+    return [[IB(text="💬 Последнее сообщение игрока", url=url)]] if url else []
+
+
+async def clear_reminder_buttons(ticket_id=None):
+    """Only edit tracked reminders. Keep their original text and per-message link."""
+    try:
+        async with _REMINDER_LOCK:
+            sql = """SELECT m.group_message_id, m.reminder_url
+                     FROM message_map m JOIN tickets t ON t.ticket_id=m.ticket_id
+                     WHERE m.reminder_url IS NOT NULL AND t.status IN ('closed','rejected')"""
+            params = ()
+            if ticket_id is not None:
+                sql += " AND m.ticket_id=%s"
+                params = (ticket_id,)
+            rows = await _db_all(sql + " ORDER BY m.group_message_id DESC", params)
+            for mid, url in rows:
+                links = reminder_link_rows(url)
+                kb = InlineKeyboardMarkup(inline_keyboard=links) if links else None
+                try:
+                    await bot.edit_message_reply_markup(chat_id=ADMIN_CHAT_ID, message_id=mid, reply_markup=kb)
+                except TelegramBadRequest as exc:
+                    if not any(reason in str(exc).lower() for reason in
+                               ("message is not modified", "message to edit not found", "message_id_invalid")):
+                        log_event("edit_card")
+                        continue
+                except TelegramRetryAfter:
+                    # The next worker cycle will retry any remaining rows.
+                    break
+                except Exception:
+                    log_event("edit_card")
+                    continue
+                await _db_exec("UPDATE message_map SET reminder_url=NULL WHERE group_message_id=%s", (mid,))
+    except Exception:
+        log_event("edit_card")
+
+
+async def index_legacy_reminders():
+    """One-time recovery for reminders that predate message_map.reminder_url."""
+    if not userbot or database.offline():
+        return
+    key = f"reminders_indexed_{ADMIN_CHAT_ID}_{bot.id}"
+    if await get_setting(key) == "true":
+        return
+    try:
+        async for message in userbot.iter_messages(ADMIN_CHAT_ID, search="по активному тикету"):
+            if message.sender_id != bot.id or not message.reply_markup:
+                continue
+            buttons = [b for row in message.reply_markup.rows for b in row.buttons]
+            for button in buttons:
+                match = re.fullmatch(rb"close_(\d+)_\d+_reminder", getattr(button, "data", None) or b"")
+                if match:
+                    url = next((b.url for b in buttons if getattr(b, "url", None)), "")
+                    await _db_exec("""UPDATE message_map SET reminder_url=%s
+                        WHERE group_message_id=%s AND ticket_id=%s AND reminder_url IS NULL""",
+                        (url, message.id, int(match[1])))
+                    break
+        if not database.offline():
+            await set_setting(key, "true")
+        await clear_reminder_buttons()
+    except Exception:
+        log_event("reminders")
+
+
 async def mark_ticket_card_closed(ticket_id: int, status_line: str, *, source=None):
+    try:
+        await _update_closed_card(ticket_id, status_line, source=source)
+    finally:
+        await clear_reminder_buttons(ticket_id)
+
+
+async def _update_closed_card(ticket_id: int, status_line: str, *, source=None):
     """Правит карточку тикета в админ-чате: добавляет статус и убирает кнопки."""
     def _q():
         with get_db() as conn:
@@ -1851,10 +1925,7 @@ def close_ticket_kb(ticket_id: int, admin_id: int, **_ignored):
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 def helper_reminder_kb(ticket_id, admin_id, last_player_msg_id):
-    rows = []
-    url = _ticket_url(last_player_msg_id)
-    if url:
-        rows.append([IB(text="💬 Последнее сообщение игрока", url=url)])
+    rows = reminder_link_rows(_ticket_url(last_player_msg_id))
     rows.append([IB(text="🔒 Закрыть тикет", callback_data=f"close_{ticket_id}_{admin_id}_reminder")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
@@ -6481,10 +6552,14 @@ async def close_ticket_handler(call: CallbackQuery):
 
     ticket_info = await get_ticket_info(ticket_id)
 
+    from_reminder = parts[3:] == ["reminder"]
     if not ticket_info or ticket_info[2] != "active" or ticket_info[1] != assigned_admin_id:
         await call.answer("Заявка уже закрыта или передана другому хелперу.", show_alert=False)
         try:
-            await call.message.edit_reply_markup(reply_markup=None)
+            links = []
+            if from_reminder and call.message.reply_markup:
+                links = [[button] for row in call.message.reply_markup.inline_keyboard for button in row if button.url]
+            await call.message.edit_reply_markup(reply_markup=InlineKeyboardMarkup(inline_keyboard=links) if links else None)
         except Exception:
             pass
         return
@@ -6496,6 +6571,13 @@ async def close_ticket_handler(call: CallbackQuery):
         await call.answer("❌ Закрыть тикет может только тот админ, который взял его в работу!", show_alert=True)
         return
 
+    if from_reminder and call.message.chat.id == ADMIN_CHAT_ID:
+        # A pre-upgrade reminder can still be clicked without a connected userbot.
+        markup = call.message.reply_markup
+        url = next((b.url for row in markup.inline_keyboard for b in row if b.url), "") if markup else ""
+        await _db_exec("""UPDATE message_map SET reminder_url=%s
+            WHERE group_message_id=%s AND ticket_id=%s AND reminder_url IS NULL""",
+            (url, call.message.message_id, ticket_id))
     if not await close_assigned(ticket_id, assigned_admin_id, call.from_user.id):
         return await call.answer("Заявка уже закрыта или передана другому хелперу.")
     try:
@@ -6521,17 +6603,7 @@ async def close_ticket_handler(call: CallbackQuery):
     except Exception:
         log_event("audit")
     status = f"🔒 <b>Заявка №{ticket_id} закрыта</b> администратором {agent}."
-    from_reminder = parts[3:] == ["reminder"]
     await mark_ticket_card_closed(ticket_id, status, source=None if from_reminder else call.message)
-    if from_reminder:
-        try:
-            await call.message.edit_text(status, reply_markup=None, parse_mode="HTML")
-        except Exception:
-            log_event("edit_card")
-            try:
-                await call.message.edit_reply_markup(reply_markup=None)
-            except Exception:
-                pass
 
 
 @router.callback_query(F.data.startswith("user_cancel_"))
@@ -7027,6 +7099,7 @@ async def cmd_ban_reply(message: Message):
 
     if ticket_id:
         await close_ticket_db(ticket_id, 'rejected')
+        await mark_ticket_card_closed(ticket_id, f'🔒 Заявка №{ticket_id} закрыта.')
 
     try:
         await bot.send_message(
@@ -7247,6 +7320,7 @@ async def reserve_worker():
         if database.offline():
             await asyncio.to_thread(database.reconnect)
             if not database.offline():
+                spawn(index_legacy_reminders())
                 continue
         await asyncio.sleep(15)
 
@@ -7901,6 +7975,7 @@ async def reminder_worker():
     logging.info("Фоновый воркер напоминаний запущен.")
     while True:
         try:
+            await clear_reminder_buttons()
             await retry_missing_cards(send_recovery_card)
             if database.offline():
                 await asyncio.sleep(60)
@@ -8052,16 +8127,12 @@ async def reminder_worker():
                             reply_markup=helper_reminder_kb(t_id, adm_id, player_mid),
                             parse_mode="HTML"
                         )
-                        await map_message(sent.message_id, u_id, t_id)
-                        def _mark_admin_reminded():
-                            with get_db() as conn:
-                                with conn.cursor() as cur:
-                                    cur.execute("""
-                                        UPDATE tickets
-                                        SET reminded_idle = TRUE, last_idle_remind = CURRENT_TIMESTAMP
-                                        WHERE ticket_id = %s
-                                    """, (t_id,))
-                        await asyncio.to_thread(_mark_admin_reminded)
+                        await map_message(sent.message_id, u_id, t_id, reminder_url=_ticket_url(player_mid))
+                        # The ticket may have closed while Telegram was sending the reminder.
+                        marked = await _db_one("""UPDATE tickets SET reminded_idle=TRUE, last_idle_remind=CURRENT_TIMESTAMP
+                            WHERE ticket_id=%s AND status='active' AND last_actor='user' RETURNING ticket_id""", (t_id,))
+                        if not marked:
+                            await clear_reminder_buttons(t_id)
                     except Exception:
                         log_event("reminder")
 
@@ -8193,6 +8264,7 @@ async def main():
                 account = await userbot.get_me()
                 log_event("userbot_on", userbot_username=account.username)
                 _su("Юзербот", True)
+                spawn(index_legacy_reminders())
         except Exception as e:
             log_event("userbot_down")
             _su("Юзербот", False, e)

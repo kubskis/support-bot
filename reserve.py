@@ -67,16 +67,19 @@ class Reserve:
         self.db.create_function("offline", 0, lambda: self.offline)
 
         # First upgrade can occur during an outage on an older snapshot.
-        if self.schema and "last_player_msg_id" not in self.schema["tickets"]:
+        for table, field, kind in (("tickets", "last_player_msg_id", "INTEGER"),
+                                   ("message_map", "reminder_url", "TEXT")):
+            if not self.schema or field in self.schema[table]:
+                continue
             with self.db:
                 self.db.execute("BEGIN IMMEDIATE")
-                self.db.execute("ALTER TABLE tickets ADD COLUMN last_player_msg_id INTEGER")
-                self.schema["tickets"]["last_player_msg_id"] = "INTEGER"
+                self.db.execute(f"ALTER TABLE {table} ADD COLUMN {field} {kind}")
+                self.schema[table][field] = kind
                 for op in ("INSERT", "UPDATE", "DELETE"):
-                    self.db.execute(f"DROP TRIGGER IF EXISTS track_tickets_{op}")
-                self._track("tickets", KEYS["tickets"], self.schema["tickets"])
+                    self.db.execute(f"DROP TRIGGER IF EXISTS track_{table}_{op}")
+                self._track(table, KEYS[table], self.schema[table])
                 self.db.execute("""UPDATE dirty SET original=json_insert(original,'$[#]',NULL)
-                                   WHERE tbl='tickets' AND original IS NOT NULL""")
+                                   WHERE tbl=? AND original IS NOT NULL""", (table,))
                 self.db.execute("UPDATE meta SET value=? WHERE name='schema'", (json.dumps(self.schema),))
 
         if self.schema and ("recruit_drafts" in self.schema or "decided_at" not in self.schema["app_history"]):

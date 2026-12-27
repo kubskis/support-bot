@@ -63,14 +63,15 @@ async def expire_ticket(ticket_id: int, admin_id: int) -> bool:
     return bool(closed)
 
 
-async def map_message(group_msg_id: int, user_id: int, ticket_id: int, *, player=False):
+async def map_message(group_msg_id: int, user_id: int, ticket_id: int, *, player=False, reminder_url=None):
     def _query():
         with get_db() as conn:
             with conn.cursor() as cur:
                 cur.execute(
-                    "INSERT INTO message_map (group_message_id, user_id, ticket_id) VALUES (%s, %s, %s) "
-                    "ON CONFLICT (group_message_id) DO UPDATE SET user_id = EXCLUDED.user_id, ticket_id = EXCLUDED.ticket_id",
-                    (group_msg_id, user_id, ticket_id)
+                    "INSERT INTO message_map (group_message_id, user_id, ticket_id, reminder_url) VALUES (%s, %s, %s, %s) "
+                    "ON CONFLICT (group_message_id) DO UPDATE SET user_id = EXCLUDED.user_id, "
+                    "ticket_id = EXCLUDED.ticket_id, reminder_url = EXCLUDED.reminder_url",
+                    (group_msg_id, user_id, ticket_id, reminder_url)
                 )
                 if player:
                     cur.execute("""UPDATE tickets SET last_player_msg_id=%s
