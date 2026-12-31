@@ -246,7 +246,7 @@ DEFAULT_FARM_LIVE_CLOSED = (
     "Все фарм-серверы закрыты. Следите за новыми в канале🤍\n\n"
     + _FOOTER_LINKS
 )
-processed_media_groups = set()
+
 
 # Кастомные TGP цифры
 NUM_1 = "<tg-emoji emoji-id='5285184495857715032'>1️⃣</tg-emoji>"
@@ -1784,6 +1784,7 @@ async def userbot_keepalive_worker():
 # ----------------------------------------------------------------------
 class Form(StatesGroup):
     question_content = State()
+    anonymous_question = State()
 
 
     add_main_admin_id = State()
@@ -1905,6 +1906,7 @@ async def system_kb():
     auto_on = (await get_setting("team_autoapprove", "false")) == "true"
     return InlineKeyboardMarkup(inline_keyboard=[
         [IB(text="📝 Наборы", callback_data="adm_recruit")],
+        [IB(text="❓ Тест вопроса", callback_data="adm_test_question")],
         [IB(text=f"{maint_icon} Тех. перерыв: {maint_word}", callback_data="toggle_maintenance")],
         [IB(text=f"{'🟢' if auto_on else '🔴'} Автоприём по ссылке набора: {'вкл' if auto_on else 'выкл'}", callback_data="toggle_team_autoapprove")],
         [IB(text="🌙 Ночной чат", callback_data="adm_night")],
@@ -1951,15 +1953,19 @@ async def send_recovery_card(ticket_id, card_text):
     )
 
 
-async def dispatch_ticket_to_admin(user_id: int, user, category: str, text: str, photos: List[str], post_info: dict = None):
-    user_mention = get_user_mention(user) + (f" (@{html.escape(user.username)})" if getattr(user, "username", None) else "")
+async def dispatch_ticket_to_admin(user_id: int, user, category: str, text: str, photos: List[str], post_info: dict = None, *, anonymous=False):
+    if anonymous:
+        author = "Анонимно"
+    else:
+        mention = get_user_mention(user) + (f" (@{html.escape(user.username)})" if getattr(user, "username", None) else "")
+        author = f"{mention} | ID: <code>{user_id}</code>"
 
     cat_titles = {
         "question": "❓ #Вопрос",
     }
     title = cat_titles.get(category, "📩 #Заявка")
 
-    notes_list = await get_user_notes(user_id)
+    notes_list = [] if anonymous else await get_user_notes(user_id)
     notes_header = ""
     if notes_list:
         lines = []
@@ -1969,9 +1975,9 @@ async def dispatch_ticket_to_admin(user_id: int, user, category: str, text: str,
         notes_header = f"📌 <b>Постоянные заметки:</b>\n{joined}\n━━━━━━━━━━━━━━━━━━━━\n"
 
     def render(ticket_id):
-        return f"{notes_header}{title} | <b>Заявка №{ticket_id}</b>\n👤 От: {user_mention} | ID: <code>{user_id}</code>\n\n{text}"
+        return f"{notes_header}{title} | <b>Заявка №{ticket_id}</b>\n👤 От: {author}\n\n{text}"
 
-    ticket_id = await create_ticket(user_id, category, render=render)
+    ticket_id = await create_ticket(user_id, category, render=render, anonymous=anonymous)
     take_kb = take_ticket_kb(ticket_id)
     admin_card_text = render(ticket_id)
 
@@ -2759,7 +2765,7 @@ async def position_input(message: Message, state: FSMContext):
 async def adm_system_screen(call: CallbackQuery):
     if not await is_main_admin(call.from_user.id): return
     await call.message.edit_text(
-        "⚙️ <b>Система</b>\n\nНаборы, технический перерыв, автоприём, ночной чат и приветствие.",
+        "⚙️ <b>Система</b>\n\nНаборы, тест вопроса, технический перерыв, автоприём, ночной чат и приветствие.",
         reply_markup=await system_kb(), parse_mode="HTML"
     )
     await call.answer()
@@ -6275,8 +6281,8 @@ async def _toggle_position(call, kind, detail):
 # ----------------------------------------------------------------------
 # СОЗДАНИЕ ТИКЕТОВ С МЕДИА-БУФЕРОМ (ДО 5 ФОТО)
 # ----------------------------------------------------------------------
-async def check_active_ticket(message: Message) -> bool:
-    active = await get_active_ticket(message.from_user.id)
+async def check_active_ticket(message: Message, uid=None) -> bool:
+    active = await get_active_ticket(uid or message.from_user.id)
     if active:
         await message.answer(
             f"{ICON_WARN} У вас уже есть активный тикет <b>№{active[0]}</b>.\nДождитесь ответа или закройте его, прежде чем открывать новый.",
@@ -6285,124 +6291,92 @@ async def check_active_ticket(message: Message) -> bool:
         return True
     return False
 
-async def collect_media_photos(message: Message, state: FSMContext, key: str = "photos") -> list:
-    data = await state.get_data()
-    photos = data.get(key, [])
-    if message.photo:
-        photos.append(message.photo[-1].file_id)
-        await state.update_data({key: photos})
-    elif message.video:
-        photos.append("VID:" + message.video.file_id)
-        await state.update_data({key: photos})
-    return photos
+QUESTION_PROMPT = ("Пришлите вопрос текстом или в подписи к фото или видео. "
+                   "Можно прикрепить до 5 файлов, в том числе одним альбомом. "
+                   "Если отправляете файлы без подписи, пришлите текст вопроса после них.")
 
 
-# --- 3. ВОПРОС ---
+async def _start_question(message, state, user, *, anonymous=False):
+    await register_user(user.id)
+    if await is_banned(user.id):
+        return
+    if await check_active_ticket(message, user.id):
+        return
+    await state.clear()
+    await state.set_data({"question_session": uuid.uuid4().hex})
+    await state.set_state(Form.anonymous_question if anonymous else Form.question_content)
+    intro = ("В чате поддержки автор будет указан как «Анонимно». "
+             "Не указывайте личные данные в тексте или вложениях.\n\n" if anonymous else "")
+    await message.answer("❓ " + intro + QUESTION_PROMPT)
+
+
+@router.callback_query(F.data == "adm_test_question", F.message.chat.type == "private")
+async def start_anonymous_question(call: CallbackQuery, state: FSMContext):
+    if not await is_main_admin(call.from_user.id):
+        return await call.answer("Нет доступа.", show_alert=True)
+    await call.answer()
+    await _start_question(call.message, state, call.from_user, anonymous=True)
+
+
 @router.message(F.text.in_(btn_texts(BTN_QUESTION)), F.chat.type == "private")
 async def start_question(message: Message, state: FSMContext):
-    await register_user(message.from_user.id)
-    if await is_banned(message.from_user.id) or await check_active_ticket(message): return
-    await state.clear()
-    await state.set_state(Form.question_content)
-    await message.answer("<tg-emoji emoji-id='5220053623211305785'>❓</tg-emoji> Задайте ваш вопрос (можно отправить текст или до 5 фото с описанием):", parse_mode="HTML")
+    await _start_question(message, state, message.from_user)
 
-@router.message(Form.question_content, F.photo | F.text)
+
+@router.message(Form.anonymous_question, F.chat.type == "private")
+@router.message(Form.question_content, F.chat.type == "private")
 async def process_question(message: Message, state: FSMContext):
-    if await check_active_ticket(message):
-        await state.clear()
+    session = (await state.get_data()).get("question_session")
+    if not session:
         return
-
-    mg_id = message.media_group_id
-
+    media = None
     if message.photo:
-        photos = await collect_media_photos(message, state, "q_photos")
-        if len(photos) > 5:
-            await message.answer(f"{ICON_CROSS} Лимит превышен! Прикрепите не более 5 фото.", parse_mode="HTML")
-            await state.clear()
-            return
+        media = message.photo[-1].file_id
+    elif message.video:
+        media = "VID:" + message.video.file_id
+    text = (message.caption if media else message.text) or ""
+    if not media and not text.strip():
+        return await message.answer(QUESTION_PROMPT)
 
-        caption_text = message.caption or ""
+    async with creation_lock:
         data = await state.get_data()
-        if "q_text" not in data and message.caption:
-            await state.update_data(q_text=caption_text)
-
-        if mg_id:
-            await asyncio.sleep(1.2)
-            async with creation_lock:
-                if mg_id in processed_media_groups:
-                    return
-                processed_media_groups.add(mg_id)
-                if len(processed_media_groups) > 500:
-                    processed_media_groups.clear()
-
-                cur_data = await state.get_data()
-                photos = cur_data.get("q_photos", photos)
-                caption_text = cur_data.get("q_text", caption_text)
-                if not caption_text.strip():
-                    await state.update_data(q_photos=[])
-                    await message.answer(
-                        f"{ICON_CROSS} <b>К фото нужно добавить описание вопроса!</b>\n"
-                        "Отправьте фото ещё раз с подписью (текстом) или просто напишите вопрос текстом.",
-                        parse_mode="HTML"
-                    )
-                    return
-
-                if await check_active_ticket(message):
-                    await state.clear()
-                    return
-
-                ticket_id = await dispatch_ticket_to_admin(
-                    message.from_user.id, message.from_user, "question", html.escape(caption_text), photos
-                )
-                await state.clear()
-                night_txt = get_night_notice()
-                await message.answer(f"{ICON_CHECK} Вопрос №{ticket_id} отправлен!{night_txt}", reply_markup=user_cancel_kb(ticket_id), parse_mode="HTML")
-                return
-
-        if not caption_text.strip():
-            await state.update_data(q_photos=[])
-            await message.answer(
-                f"{ICON_CROSS} <b>К фото нужно добавить описание вопроса!</b>\n"
-                "Отправьте фото ещё раз с подписью (текстом) или просто напишите вопрос текстом.",
-                parse_mode="HTML"
-            )
+        if data.get("question_session") != session:
             return
-        async with creation_lock:
-            if await check_active_ticket(message):
-                await state.clear()
-                return
-            ticket_id = await dispatch_ticket_to_admin(
-                message.from_user.id, message.from_user, "question", html.escape(caption_text), photos
-            )
+        files = data.get("q_files", {})
+        if media:
+            files[message.message_id] = media
+        if len(files) > 5:
             await state.clear()
-            night_txt = get_night_notice()
-            await message.answer(f"{ICON_CHECK} Вопрос №{ticket_id} отправлен!{night_txt}", reply_markup=user_cancel_kb(ticket_id), parse_mode="HTML")
+            return await message.answer("Вопрос не отправлен. Начните заново и приложите не более 5 файлов.")
+        await state.update_data(q_files=files, q_text=text.strip() or data.get("q_text", ""),
+                                q_latest=message.message_id)
+    if message.media_group_id:
+        await asyncio.sleep(1.2)
+
+    async with creation_lock:
+        data = await state.get_data()
+        if data.get("question_session") != session or data.get("q_latest") != message.message_id:
             return
-    else:
-        async with creation_lock:
-            if await check_active_ticket(message):
-                await state.clear()
-                return
-            ticket_id = await dispatch_ticket_to_admin(
-                message.from_user.id, message.from_user, "question", html.escape(message.text or ''), []
-            )
+        mode = await state.get_state()
+        if mode not in (Form.question_content.state, Form.anonymous_question.state):
+            return
+        anonymous = mode == Form.anonymous_question.state
+        user = message.from_user
+        if anonymous and not await is_main_admin(user.id):
             await state.clear()
-            night_txt = get_night_notice()
-            await message.answer(f"{ICON_CHECK} Вопрос №{ticket_id} отправлен!{night_txt}", reply_markup=user_cancel_kb(ticket_id), parse_mode="HTML")
+            return await message.answer("Нет доступа.")
+        if await check_active_ticket(message):
+            return await state.clear()
+        if not data["q_text"]:
+            return await message.answer(f"Вложений: {len(data['q_files'])} из 5. Пришлите текст вопроса или ещё вложения.")
+        attachments = [v for _, v in sorted(data["q_files"].items())]
+        ticket_id = await dispatch_ticket_to_admin(user.id, user, "question", html.escape(data["q_text"]),
+                                                   attachments, anonymous=anonymous)
+        await state.clear()
+        await message.answer(f"{ICON_CHECK} Вопрос №{ticket_id} отправлен!{get_night_notice()}",
+                             reply_markup=user_cancel_kb(ticket_id), parse_mode="HTML")
 
 
-@router.message(Form.question_content, ~(F.text | F.photo), F.chat.type == "private")
-async def wrong_type_question(message: Message):
-    await message.answer(
-        f"{ICON_CROSS} <b>Принимаются только текст или фото с описанием.</b>\n"
-        "Видео и файлы в вопросе не поддерживаются.",
-        parse_mode="HTML"
-    )
-
-
-# ----------------------------------------------------------------------
-# КНОПКИ УПРАВЛЕНИЯ ТИКЕТАМИ
-# ----------------------------------------------------------------------
 async def sync_claim_card(ticket_id, mention=None, *, retry=False):
     """Retry from persisted state, even if the original callback has expired."""
     try:
@@ -6705,8 +6679,9 @@ async def user_private_message(message: Message, state: FSMContext):
         await touch_ticket(active_ticket[0], actor='user')
         await tlog(active_ticket[0], "user", message.from_user.id, message.text or message.caption or "",
                    media=("" if message.text else _ctype(message)))
-        user_mention = get_user_mention(message.from_user)
-        header = f"📩 <b>Сообщение по заявке №{active_ticket[0]} от {user_mention} | ID: <code>{message.from_user.id}</code>:</b>"
+        author = "Анонимно" if active_ticket[3] else (
+            f"{get_user_mention(message.from_user)} | ID: <code>{message.from_user.id}</code>")
+        header = f"📩 <b>Сообщение по заявке №{active_ticket[0]} от {author}:</b>"
         try:
             ids = await relay_message(message, ADMIN_CHAT_ID, header, message.text or message.caption or "")
         except Exception:
@@ -6877,6 +6852,30 @@ async def _ms_render(uid: int, screen: str, sup: bool, pub: bool, invoker: int) 
     return "Раздел не найден.", kb(back)
 
 
+async def _moderation_target(reply):
+    """Keep anonymous ticket routing internal, including the fallback by ticket number."""
+    mapping = await get_user_by_group_msg(reply.message_id)
+    raw = reply.text or reply.caption or ""
+    uid, tid = mapping or (None, None)
+    if not tid and not uid:
+        number = re.search(r"№(\d+)", raw)
+        if number:
+            tid = int(number[1])
+    if tid:
+        row = await _db_one("SELECT user_id,anonymous FROM tickets WHERE ticket_id=%s", (tid,))
+        if row and row[1]:
+            return None, None
+        if row:
+            return row[0], tid
+        if mapping:
+            return None, None
+    if not uid:
+        explicit = re.search(r"ID:?\s*(\d+)", raw, re.IGNORECASE)
+        if explicit:
+            uid = int(explicit[1])
+    return uid, None
+
+
 @router.message(Command("note"), F.chat.id == ADMIN_CHAT_ID)
 async def cmd_admin_note(message: Message):
     if not await is_support_member(message.from_user.id) and not await is_main_admin(message.from_user.id):
@@ -6897,29 +6896,7 @@ async def cmd_admin_note(message: Message):
         )
         return
 
-    user_id = None
-    ticket_id = None
-    replied_msg = message.reply_to_message
-
-    mapping = await get_user_by_group_msg(replied_msg.message_id)
-    if mapping:
-        user_id, ticket_id = mapping[0], mapping[1]
-
-    raw_text = replied_msg.text or replied_msg.caption or ""
-    if not user_id and raw_text:
-        match_id = re.search(r"ID:?\s*(\d+)", raw_text, re.IGNORECASE)
-        if match_id:
-            user_id = int(match_id.group(1))
-
-    if not ticket_id and raw_text:
-        match_t = re.search(r"№(\d+)", raw_text)
-        if match_t:
-            t_id = int(match_t.group(1))
-            t_info = await get_ticket_info(t_id)
-            if t_info:
-                ticket_id = t_id
-                if not user_id:
-                    user_id = t_info[0]
+    user_id, ticket_id = await _moderation_target(message.reply_to_message)
 
     if not user_id:
         await message.answer("❌ <b>Не удалось определить игрока!</b> Ответьте именно на карточку тикета (где есть ID) или на сообщение игрока.", parse_mode="HTML")
@@ -7044,25 +7021,7 @@ async def cmd_ban_reply(message: Message):
     reason = "Нарушение правил"
 
     if message.reply_to_message:
-        replied_msg = message.reply_to_message
-        mapping = await get_user_by_group_msg(replied_msg.message_id)
-        if mapping:
-            user_id, ticket_id = mapping[0], mapping[1]
-
-        raw_text = replied_msg.text or replied_msg.caption or ""
-        if not user_id and raw_text:
-            match_id = re.search(r"ID:?\s*(\d+)", raw_text, re.IGNORECASE)
-            if match_id:
-                user_id = int(match_id.group(1))
-
-        if not user_id and raw_text:
-            match_ticket = re.search(r"№(\d+)", raw_text)
-            if match_ticket:
-                t_id = int(match_ticket.group(1))
-                t_info = await get_ticket_info(t_id)
-                if t_info:
-                    user_id, ticket_id = t_info[0], t_id
-
+        user_id, ticket_id = await _moderation_target(message.reply_to_message)
         args = message.text.split(maxsplit=1)
         if len(args) > 1:
             reason = args[1].strip()
@@ -7126,24 +7085,7 @@ async def cmd_unban(message: Message):
     user_id = None
 
     if message.reply_to_message:
-        replied_msg = message.reply_to_message
-        mapping = await get_user_by_group_msg(replied_msg.message_id)
-        if mapping:
-            user_id = mapping[0]
-
-        raw_text = replied_msg.text or replied_msg.caption or ""
-        if not user_id and raw_text:
-            match_id = re.search(r"ID:?\s*(\d+)", raw_text, re.IGNORECASE)
-            if match_id:
-                user_id = int(match_id.group(1))
-
-        if not user_id and raw_text:
-            match_ticket = re.search(r"№(\d+)", raw_text)
-            if match_ticket:
-                t_id = int(match_ticket.group(1))
-                t_info = await get_ticket_info(t_id)
-                if t_info:
-                    user_id = t_info[0]
+        user_id, _ = await _moderation_target(message.reply_to_message)
     else:
         args = message.text.split(maxsplit=1)
         if len(args) > 1:
@@ -7984,7 +7926,7 @@ async def reminder_worker():
                 with get_db() as conn:
                     with conn.cursor() as cur:
                         cur.execute("""
-                            SELECT ticket_id, category, user_id,
+                            SELECT ticket_id, category, user_id, anonymous,
                                    EXTRACT(EPOCH FROM (CURRENT_TIMESTAMP - created_at))/3600 as hours_total
                             FROM tickets
                             WHERE status = 'pending'
@@ -8049,12 +7991,13 @@ async def reminder_worker():
                 await asyncio.to_thread(_mark_offered)
 
             _links_un = await get_ticket_links([r[0] for r in unassigned_tickets] + [r[0] for r in idle_tickets])
-            for t_id, cat, u_id, hrs in ([] if quiet_hours else unassigned_tickets):
+            for t_id, cat, u_id, anonymous, hrs in ([] if quiet_hours else unassigned_tickets):
+                author = "От: Анонимно" if anonymous else f"ID пользователя: <code>{u_id}</code>"
                 hours_str = f"{int(hrs)} ч." if hrs else "2+ ч."
                 alert_text = (
                     f"⏰ <b>Внимание! Необработанная заявка!</b>\n\n"
                     f"Заявка {ticket_num_html(t_id, _links_un.get(t_id))} ({cat}) ожидает ответа уже более <b>{hours_str}</b>!\n"
-                    f"👤 ID пользователя: <code>{u_id}</code>\n\n"
+                    f"👤 {author}\n\n"
                     f"Пожалуйста, возьмите тикет в работу!"
                 )
                 try:

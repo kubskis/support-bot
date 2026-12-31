@@ -5,14 +5,14 @@ from safe_logging import event
 
 from database import get_db, _db_exec, _db_one
 
-async def create_ticket(user_id: int, category: str = 'general', card_text: str = None, *, render=None) -> int:
+async def create_ticket(user_id: int, category: str = 'general', card_text: str = None, *, render=None, anonymous=False) -> int:
     def _query():
         with get_db() as conn:
             with conn.cursor() as cur:
                 cur.execute(
-                    "INSERT INTO tickets (user_id, status, category, card_text, last_actor, created_at, updated_at, last_unassigned_remind, last_idle_remind) "
-                    "VALUES (%s, 'pending', %s, %s, 'user', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, NULL) RETURNING ticket_id",
-                    (user_id, category, card_text)
+                    "INSERT INTO tickets (user_id, status, category, card_text, anonymous, last_actor, created_at, updated_at, last_unassigned_remind, last_idle_remind) "
+                    "VALUES (%s, 'pending', %s, %s, %s, 'user', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, NULL) RETURNING ticket_id",
+                    (user_id, category, card_text, int(anonymous))
                 )
                 ticket_id = cur.fetchone()[0]
                 if render is not None:
@@ -109,7 +109,7 @@ async def get_active_ticket(user_id: int):
         with get_db() as conn:
             with conn.cursor() as cur:
                 cur.execute(
-                    "SELECT ticket_id, admin_id, status FROM tickets "
+                    "SELECT ticket_id, admin_id, status, anonymous FROM tickets "
                     "WHERE user_id = %s AND status IN ('pending', 'active') "
                     "ORDER BY ticket_id DESC LIMIT 1",
                     (user_id,)

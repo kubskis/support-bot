@@ -68,6 +68,7 @@ class Reserve:
 
         # First upgrade can occur during an outage on an older snapshot.
         for table, field, kind in (("tickets", "last_player_msg_id", "INTEGER"),
+                                   ("tickets", "anonymous", "INTEGER"),
                                    ("message_map", "reminder_url", "TEXT")):
             if not self.schema or field in self.schema[table]:
                 continue
