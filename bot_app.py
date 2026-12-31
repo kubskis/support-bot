@@ -988,7 +988,7 @@ async def _save_username(uid: int, uname: str):
 from aiogram.methods import SendMessage as _SendMessage
 from aiogram.fsm.storage.base import StorageKey as _StorageKey
 
-_FLOW_EXCLUDE = ("BlStates:", "QuestionEditor:", "RoleEditor:", "RecruitStates:answering")   # у них свои кнопки отмены или заказ нельзя «отменить» общей кнопкой
+_FLOW_EXCLUDE = ("BlStates:", "QuestionEditor:", "RoleEditor:", "RecruitStates:answering", "Form:question_delivery")   # у них свои кнопки отмены или заказ нельзя «отменить» общей кнопкой
 _FLOW_HIST = {}     # uid -> стек предыдущих состояний сценария
 _FLOW_PROMPT = {}   # (uid, состояние) -> последний вопрос (текст, parse_mode), чтобы «Назад» его показал снова
 
@@ -1036,7 +1036,7 @@ class FlowMiddleware(BaseMiddleware):
         res = await handler(event, data)
         after = await st.get_state()
         if before != after and _is_flow_state(before):
-            if after is None:
+            if after is None or after == Form.question_delivery.state:
                 _FLOW_HIST.pop(uid, None)
             else:
                 _FLOW_HIST.setdefault(uid, []).append(before)
@@ -1785,6 +1785,7 @@ async def userbot_keepalive_worker():
 class Form(StatesGroup):
     question_content = State()
     anonymous_question = State()
+    question_delivery = State()
 
 
     add_main_admin_id = State()
@@ -1901,12 +1902,18 @@ async def recruit_kb(page=0):
     rows.append([IB(text="🔙 Назад", callback_data="adm_system")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
+async def anonymous_questions_enabled():
+    return await get_setting("anonymous_questions", "false") == "true"
+
+
 async def system_kb():
+    privacy = "🟢 Анонимные вопросы: вкл" if await anonymous_questions_enabled() else "🔴 Анонимные вопросы: выкл"
     maint_icon, maint_word = ("🔴", "ВКЛЮЧЁН") if MAINTENANCE_ON else ("🟢", "Выкл")
     auto_on = (await get_setting("team_autoapprove", "false")) == "true"
     return InlineKeyboardMarkup(inline_keyboard=[
         [IB(text="📝 Наборы", callback_data="adm_recruit")],
         [IB(text="❓ Тест вопроса", callback_data="adm_test_question")],
+        [IB(text=privacy, callback_data="toggle_anonymous_questions")],
         [IB(text=f"{maint_icon} Тех. перерыв: {maint_word}", callback_data="toggle_maintenance")],
         [IB(text=f"{'🟢' if auto_on else '🔴'} Автоприём по ссылке набора: {'вкл' if auto_on else 'выкл'}", callback_data="toggle_team_autoapprove")],
         [IB(text="🌙 Ночной чат", callback_data="adm_night")],
@@ -2761,11 +2768,23 @@ async def position_input(message: Message, state: FSMContext):
         await _position_card(message, k, send=True, note="✅ Настройки сохранены.")
 
 
+@router.callback_query(F.data == "toggle_anonymous_questions", F.message.chat.type == "private")
+async def toggle_anonymous_questions(call: CallbackQuery):
+    if not await is_main_admin(call.from_user.id):
+        return await call.answer("Нет доступа.", show_alert=True)
+    async with creation_lock:
+        enabled = not await anonymous_questions_enabled()
+        await set_setting("anonymous_questions", "true" if enabled else "false")
+    await alog(call.from_user.id, "anonymous_questions", "on" if enabled else "off")
+    await call.answer("Анонимные вопросы включены." if enabled else "Анонимные вопросы выключены.")
+    await call.message.edit_reply_markup(reply_markup=await system_kb())
+
+
 @router.callback_query(F.data == "adm_system")
 async def adm_system_screen(call: CallbackQuery):
     if not await is_main_admin(call.from_user.id): return
     await call.message.edit_text(
-        "⚙️ <b>Система</b>\n\nНаборы, тест вопроса, технический перерыв, автоприём, ночной чат и приветствие.",
+        "⚙️ <b>Система</b>\n\nНаборы, тест вопроса, анонимные вопросы, технический перерыв, автоприём, ночной чат и приветствие.",
         reply_markup=await system_kb(), parse_mode="HTML"
     )
     await call.answer()
@@ -6303,10 +6322,13 @@ async def _start_question(message, state, user, *, anonymous=False):
     if await check_active_ticket(message, user.id):
         return
     await state.clear()
-    await state.set_data({"question_session": uuid.uuid4().hex})
+    offer = not anonymous and await anonymous_questions_enabled()
+    await state.set_data({"question_session": uuid.uuid4().hex, "offer_privacy": offer})
     await state.set_state(Form.anonymous_question if anonymous else Form.question_content)
     intro = ("В чате поддержки автор будет указан как «Анонимно». "
              "Не указывайте личные данные в тексте или вложениях.\n\n" if anonymous else "")
+    if offer:
+        intro = "Перед отправкой вы сможете выбрать, показывать ли своё имя хелперам.\n\n"
     await message.answer("❓ " + intro + QUESTION_PROMPT)
 
 
@@ -6340,7 +6362,7 @@ async def process_question(message: Message, state: FSMContext):
 
     async with creation_lock:
         data = await state.get_data()
-        if data.get("question_session") != session:
+        if data.get("question_session") != session or await state.get_state() == Form.question_delivery.state:
             return
         files = data.get("q_files", {})
         if media:
@@ -6369,12 +6391,76 @@ async def process_question(message: Message, state: FSMContext):
             return await state.clear()
         if not data["q_text"]:
             return await message.answer(f"Вложений: {len(data['q_files'])} из 5. Пришлите текст вопроса или ещё вложения.")
-        attachments = [v for _, v in sorted(data["q_files"].items())]
-        ticket_id = await dispatch_ticket_to_admin(user.id, user, "question", html.escape(data["q_text"]),
-                                                   attachments, anonymous=anonymous)
-        await state.clear()
-        await message.answer(f"{ICON_CHECK} Вопрос №{ticket_id} отправлен!{get_night_notice()}",
-                             reply_markup=user_cancel_kb(ticket_id), parse_mode="HTML")
+        if not anonymous:
+            enabled = await anonymous_questions_enabled()
+            if enabled or data["offer_privacy"]:
+                await state.set_state(Form.question_delivery)
+                return await show_question_choice(message, data, enabled)
+        await submit_question(message, state, user, data, anonymous)
+
+
+async def submit_question(message, state, user, data, anonymous):
+    attachments = [v for _, v in sorted(data["q_files"].items())]
+    ticket_id = await dispatch_ticket_to_admin(user.id, user, "question", html.escape(data["q_text"]),
+                                               attachments, anonymous=anonymous)
+    await state.clear()
+    delivery = "отправлен анонимно" if anonymous else "отправлен"
+    await message.answer(f"{ICON_CHECK} Вопрос №{ticket_id} {delivery}!{get_night_notice()}",
+                         reply_markup=user_cancel_kb(ticket_id), parse_mode="HTML")
+
+
+async def show_question_choice(message, data, enabled, *, edit=False):
+    suffix = ":" + data["question_session"]
+    rows = [[("📤 Отправить с именем", "qsend:named" + suffix)]]
+    if enabled:
+        rows.append([("👤 Отправить анонимно", "qsend:anon" + suffix)])
+        text = ("<b>Как отправить вопрос?</b>\n\n"
+                "При анонимной отправке хелперы не увидят ваше имя, @username и ID. "
+                "Проверьте, что в тексте и вложениях нет личных данных.\n\n"
+                "⚠️ Администрация вправе отклонить анонимный вопрос без ответа. "
+                "Выбирайте этот вариант, только если вам важно скрыть своё имя.")
+    else:
+        text = ("Анонимную отправку отключили. Вопрос ещё не отправлен. "
+                "Если вы отправите его с именем, хелперы увидят ваш профиль и ID.")
+    rows.append([("❌ Отменить", "qsend:cancel" + suffix)])
+    method = message.edit_text if edit else message.answer
+    await method(text, reply_markup=editor.markup(rows), parse_mode="HTML")
+
+
+@router.message(Form.question_delivery, F.chat.type == "private")
+async def pending_question_choice(message: Message, state: FSMContext):
+    data = await state.get_data()
+    if data.get("question_session"):
+        await message.answer("Новое сообщение не добавлено. Выберите способ отправки предыдущего вопроса или отмените его.")
+        await show_question_choice(message, data, await anonymous_questions_enabled())
+
+
+@router.callback_query(F.data.regexp(r"^qsend:(named|anon|cancel):[0-9a-f]{32}$"), F.message.chat.type == "private")
+async def choose_question_delivery(call: CallbackQuery, state: FSMContext):
+    _, action, session = call.data.split(":")
+    async with creation_lock:
+        data = await state.get_data()
+        if await state.get_state() != Form.question_delivery.state or data.get("question_session") != session:
+            return await call.answer("Этот выбор уже недоступен.")
+        if action == "cancel":
+            await state.clear()
+            await call.answer()
+            return await call.message.edit_text("Отправка вопроса отменена.", reply_markup=None)
+        if await is_banned(call.from_user.id):
+            await state.clear()
+            return await call.answer("Отправка недоступна.", show_alert=True)
+        if action == "anon" and not await anonymous_questions_enabled():
+            await call.answer("Анонимная отправка отключена. Вопрос не отправлен.", show_alert=True)
+            return await show_question_choice(call.message, data, False, edit=True)
+        if await check_active_ticket(call.message, call.from_user.id):
+            await state.clear()
+            return await call.answer("У вас уже есть открытый тикет.")
+        await call.answer()
+        await submit_question(call.message, state, call.from_user, data, action == "anon")
+        try:
+            await call.message.edit_reply_markup(reply_markup=None)
+        except TelegramBadRequest:
+            pass
 
 
 async def sync_claim_card(ticket_id, mention=None, *, retry=False):

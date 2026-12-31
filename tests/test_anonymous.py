@@ -21,7 +21,7 @@ class AnonymousQuestion(unittest.IsolatedAsyncioTestCase):
         self.bot.send_message.return_value = NS(message_id=93001)
         self.bot.send_video.return_value = NS(message_id=93002)
         self.bot.send_media_group.return_value = [NS(message_id=93003),NS(message_id=93004)]
-        self.enterContext(patch.multiple(self.app, bot=self.bot, is_banned=AsyncMock(return_value=False),
+        self.enterContext(patch.multiple(self.app, bot=self.bot, _SETTINGS={}, _SETTINGS_AT=0, is_banned=AsyncMock(return_value=False),
             is_main_admin=AsyncMock(return_value=True), register_user=AsyncMock(), creation_lock=asyncio.Lock(),
             get_user_notes=AsyncMock(return_value=[(1,"private note","owner")])))
         self.state = context()
@@ -29,6 +29,7 @@ class AnonymousQuestion(unittest.IsolatedAsyncioTestCase):
         self.call = NS(from_user=self.user, message=msg(), answer=AsyncMock())
 
     async def asyncSetUp(self):
+        await db._db_exec("DELETE FROM settings WHERE key='anonymous_questions'")
         await db._db_exec("UPDATE tickets SET status='closed' WHERE user_id=%s",(self.user.id,))
 
     def message(self, mid, text=None, photo=None, video=None, caption=None, album=None):
@@ -118,3 +119,85 @@ class AnonymousQuestion(unittest.IsolatedAsyncioTestCase):
         a.is_main_admin.return_value = False
         await a.process_question(self.message(7,"Вопрос"),self.state)
         self.assertIsNone(await tickets.get_active_ticket(self.user.id))
+
+    async def toggle(self):
+        await self.app.toggle_anonymous_questions(self.call)
+
+    async def choose(self, action, session=None):
+        session = session or (await self.state.get_data())["question_session"]
+        cb = NS(from_user=self.user, message=self.call.message, answer=AsyncMock(),
+                data=f"qsend:{action}:{session}")
+        await self.app.choose_question_delivery(cb,self.state)
+
+    async def test_optional_private_with_media_and_duplicate_click(self):
+        a = self.app
+        await self.toggle()
+        a.is_main_admin.return_value = False
+        m = self.message(1,video="v",caption="Мой вопрос")
+        await a.start_question(m,self.state)
+        await a.process_question(m,self.state)
+        self.bot.send_video.assert_not_awaited()
+        self.assertIn("без ответа", m.answer.await_args.args[0])
+        buttons = m.answer.await_args.kwargs["reply_markup"].inline_keyboard
+        self.assertEqual(len(buttons),3)
+        self.assertIn("анонимно",buttons[1][0].text)
+        session = (await self.state.get_data())["question_session"]
+        await asyncio.gather(self.choose("anon",session),self.choose("named",session))
+        self.bot.send_video.assert_awaited_once()
+        self.assert_private(self.bot.send_video.await_args.kwargs["caption"])
+        self.assertTrue((await tickets.get_active_ticket(self.user.id))[3])
+        self.assertIsNone(await self.state.get_state())
+
+    async def test_toggle_permissions_and_switch_off_at_confirmation(self):
+        a = self.app
+        a.is_main_admin.return_value = False
+        await self.toggle()
+        self.assertFalse(await a.anonymous_questions_enabled())
+        a.is_main_admin.return_value = True
+        await self.toggle()
+        m = self.message(1,text="Мой вопрос")
+        await a.start_question(m,self.state)
+        await a.process_question(m,self.state)
+        await self.toggle()
+        await self.choose("anon")
+        self.bot.send_message.assert_not_awaited()
+        self.assertIsNone(await tickets.get_active_ticket(self.user.id))
+        self.assertIn("не отправлен", self.call.message.edit_text.await_args.args[0])
+        await self.choose("named")
+        self.assertIn(self.user.username, self.bot.send_message.await_args.args[1])
+        self.assertFalse((await tickets.get_active_ticket(self.user.id))[3])
+
+    async def test_cancel_stale_and_switch_off_during_input(self):
+        a = self.app
+        await self.toggle()
+        m = self.message(1,text="Первый вопрос")
+        await a.start_question(m,self.state)
+        await a.process_question(m,self.state)
+        session = (await self.state.get_data())["question_session"]
+        await self.choose("cancel")
+        self.assertEqual(await self.state.get_data(),{})
+        m = self.message(2,text="Второй вопрос")
+        await a.start_question(m,self.state)
+        await self.toggle()
+        await a.process_question(m,self.state)
+        self.assertEqual(await self.state.get_state(),a.Form.question_delivery.state)
+        await self.choose("named",session)
+        self.bot.send_message.assert_not_awaited()
+        await self.choose("cancel")
+        self.assertIsNone(await tickets.get_active_ticket(self.user.id))
+
+    async def test_toggle_offline_and_admin_test_independent(self):
+        self.bot.send_message.return_value = NS(message_id=94117)
+        a = self.app
+        db._fall_back()
+        await self.toggle()
+        self.restart_offline()
+        a._SETTINGS.clear()
+        a._SETTINGS_AT = 0
+        self.assertTrue(await a.anonymous_questions_enabled())
+        await a.start_anonymous_question(self.call,self.state)
+        await a.process_question(self.message(4,"Вопрос"),self.state)
+        self.assert_private(self.bot.send_message.await_args.args[1])
+        db.reconnect()
+        self.assertFalse(db.offline())
+        self.assertEqual(await db._db_one("SELECT value FROM settings WHERE key='anonymous_questions'"),("true",))
