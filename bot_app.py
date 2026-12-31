@@ -2148,6 +2148,15 @@ def night_should_be_closed(now_hhmm: str, close: str, open_: str) -> bool:
 
 NIGHT_LOCK = asyncio.Lock()
 NIGHT_DEFAULT = -1005620113136
+NEW_YEAR_2027 = (
+    "🎄 <b>С Новым 2027 годом, друзья!</b>\n\n"
+    "Весь актёрский состав и все ведущие <b>beb1sa</b> поздравляют вас с Новым годом! 🥳\n\n"
+    "Спасибо, что смотрите наши сериалы, переживаете за героев и смеётесь вместе с нами. "
+    "Пусть в новом году будет больше встреч с любимыми людьми, приятных сюрпризов "
+    "и историй, которые захочется пересказывать друзьям. ❤️\n\n"
+    "🌙 <b>Сегодня чат открыт всю ночь!</b> Поздравляйте друг друга, делитесь фотографиями "
+    "и рассказывайте, как встречаете 2027-й! 🎉"
+)
 
 
 async def night_groups():
@@ -2183,7 +2192,7 @@ async def night_check_group(cid):
     return chat
 
 
-async def night_apply(groups, key, closed):
+async def night_apply(groups, key, closed, *, announce=True):
     """Persist the original permissions before changing Telegram, including on retries."""
     cid, info = int(key), groups[key]
     if closed and info.get("closed"):
@@ -2214,6 +2223,8 @@ async def night_apply(groups, key, closed):
         info.pop("closed", None)
         info.pop("saved")
     await save_night_groups(groups)
+    if not announce:
+        return
     try:
         if closed:
             opening = await get_setting("night_open", "08:00")
@@ -2234,15 +2245,27 @@ async def night_tick():
         on = await get_setting("night_on", "false") == "true"
         close = await get_setting("night_close", "00:00")
         opening = await get_setting("night_open", "08:00")
-        closed = on and night_should_be_closed(datetime.now(MSK_TZ).strftime("%H:%M"), close, opening)
-        for key in groups:
+        now = datetime.now(MSK_TZ)
+        day, hhmm = now.strftime("%Y-%m-%d"), now.strftime("%H:%M")
+        # Also skip the Dec 31 closure for schedules crossing midnight.
+        eve = day == "2026-12-31" and close > opening and hhmm >= close
+        celebrate = day == "2027-01-01" and hhmm < max("08:00", opening)
+        holiday = eve or celebrate
+        closed = on and not holiday and night_should_be_closed(hhmm, close, opening)
+        for key, info in groups.items():
+            action = "закрыть чат" if closed else "открыть чат"
             try:
-                await night_apply(groups, key, closed)
+                await night_apply(groups, key, closed, announce=not holiday)
+                if celebrate and not info.get("greeted_2027"):
+                    action = "отправить поздравление в чат"
+                    await bot.send_message(int(key), NEW_YEAR_2027, parse_mode="HTML")
+                    info["greeted_2027"] = True
+                    await save_night_groups(groups)
             except Exception as exc:
-                alert = f"night_err_{key}_{closed}"
+                alert = f"night_err_{key}_{action}"
                 if time.time() - _WORKER_ALERT.get(alert, 0) > 3600:
                     _WORKER_ALERT[alert] = time.time()
-                    problems.append(f"⚠️ Не удалось {'закрыть' if closed else 'открыть'} чат "
+                    problems.append(f"⚠️ Не удалось {action} "
                                     f"<code>{key}</code> ({type(exc).__name__}). Проверьте права бота.")
     if problems:
         await _notify_ops("\n".join(problems))
@@ -2256,7 +2279,8 @@ async def night_worker():
             raise
         except Exception:
             log_event("night")
-        await asyncio.sleep(30)
+        # Align checks with the minute boundary, including Moscow midnight.
+        await asyncio.sleep(30 - time.time() % 30)
 
 async def night_kb():
     on = (await get_setting("night_on", "false")) == "true"

@@ -2,6 +2,7 @@ import asyncio
 import json
 import os
 import unittest
+from datetime import datetime
 from types import SimpleNamespace as NS
 from unittest.mock import AsyncMock, patch
 
@@ -37,6 +38,46 @@ class NightChat(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         await db._db_exec("DELETE FROM settings WHERE key LIKE %s", ("night_%",))
         await self.app.set_setting("night_on", "true")
+
+    async def test_new_year_once_across_restart(self):
+        a = self.app
+        self.clock.now.return_value = datetime(2026,12,31,23,59,tzinfo=a.MSK_TZ)
+        await a.night_tick()
+        self.bot.send_message.assert_not_awaited()
+        self.clock.now.return_value = datetime(2027,1,1,tzinfo=a.MSK_TZ)
+        await asyncio.gather(a.night_tick(), a.night_tick())
+        self.clock.now.assert_called_with(a.MSK_TZ)
+        self.assertEqual(self.bot.send_message.await_count,2)
+        self.assertEqual({c.args for c in self.bot.send_message.await_args_list},
+                         {(-100111,a.NEW_YEAR_2027),(a.NIGHT_DEFAULT,a.NEW_YEAR_2027)})
+        self.restart_offline()
+        for hour in (3,8,23):
+            self.clock.now.return_value = datetime(2027,1,1,hour,tzinfo=a.MSK_TZ)
+            await a.night_tick()
+        self.bot.set_chat_permissions.assert_not_awaited()
+        self.assertEqual(self.bot.send_message.await_count,2)
+        self.clock.now.return_value = datetime(2027,1,2,tzinfo=a.MSK_TZ)
+        await a.night_tick()
+        self.assertEqual(self.bot.set_chat_permissions.await_count,2)
+        self.assertFalse(self.bot.set_chat_permissions.await_args.args[1].can_send_messages)
+
+    async def test_new_year_overnight_and_retry(self):
+        a = self.app
+        await a.set_setting("night_close","22:00")
+        self.clock.now.return_value = datetime(2026,12,31,22,tzinfo=a.MSK_TZ)
+        await a.night_tick()
+        self.bot.set_chat_permissions.assert_not_awaited()
+        self.bot.send_message.assert_not_awaited()
+        self.clock.now.return_value = datetime(2027,1,1,1,tzinfo=a.MSK_TZ)
+        self.bot.send_message.side_effect = [RuntimeError(), None, None]
+        await a.night_tick()
+        await a.night_tick()
+        self.assertEqual([c.args[0] for c in self.bot.send_message.await_args_list],
+                         [-100111,a.NIGHT_DEFAULT,-100111])
+        self.bot.set_chat_permissions.assert_not_awaited()
+        self.clock.now.return_value = datetime(2027,1,1,22,tzinfo=a.MSK_TZ)
+        await a.night_tick()
+        self.assertEqual(self.bot.set_chat_permissions.await_count,2)
 
     async def test_close_reopen_restores_each_group_after_restart(self):
         a = self.app
