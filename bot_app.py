@@ -6310,8 +6310,9 @@ async def check_active_ticket(message: Message, uid=None) -> bool:
         return True
     return False
 
+QUESTION_FILE_LIMIT = 10
 QUESTION_PROMPT = ("Пришлите вопрос текстом или в подписи к фото или видео. "
-                   "Можно прикрепить до 5 файлов, в том числе одним альбомом. "
+                   f"Можно прикрепить до {QUESTION_FILE_LIMIT} файлов, в том числе одним альбомом. "
                    "Если отправляете файлы без подписи, пришлите текст вопроса после них.")
 
 
@@ -6367,9 +6368,9 @@ async def process_question(message: Message, state: FSMContext):
         files = data.get("q_files", {})
         if media:
             files[message.message_id] = media
-        if len(files) > 5:
+        if len(files) > QUESTION_FILE_LIMIT:
             await state.clear()
-            return await message.answer("Вопрос не отправлен. Начните заново и приложите не более 5 файлов.")
+            return await message.answer(f"Вопрос не отправлен. Начните заново и приложите не более {QUESTION_FILE_LIMIT} файлов.")
         await state.update_data(q_files=files, q_text=text.strip() or data.get("q_text", ""),
                                 q_latest=message.message_id)
     if message.media_group_id:
@@ -6390,7 +6391,10 @@ async def process_question(message: Message, state: FSMContext):
         if await check_active_ticket(message):
             return await state.clear()
         if not data["q_text"]:
-            return await message.answer(f"Вложений: {len(data['q_files'])} из 5. Пришлите текст вопроса или ещё вложения.")
+            count = len(data["q_files"])
+            prompt = ("Пришлите текст вопроса." if count == QUESTION_FILE_LIMIT
+                      else "Пришлите текст вопроса или ещё вложения.")
+            return await message.answer(f"Вложений: {count} из {QUESTION_FILE_LIMIT}. {prompt}")
         if not anonymous:
             enabled = await anonymous_questions_enabled()
             if enabled or data["offer_privacy"]:

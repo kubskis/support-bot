@@ -46,12 +46,15 @@ class AnonymousQuestion(unittest.IsolatedAsyncioTestCase):
     async def test_mixed_album_and_anonymous_conversation(self):
         a = self.app
         await a.start_anonymous_question(self.call,self.state)
+        self.bot.send_media_group.return_value = [NS(message_id=93003+i) for i in range(10)]
         await asyncio.gather(
+            *(a.process_question(self.message(i,video=str(i),album="A"),self.state)
+              for i in range(10,2,-1)),
             a.process_question(self.message(2,video="vid",album="A"),self.state),
             a.process_question(self.message(1,photo="pic",caption="Куда <идти>?",album="A"),self.state))
         self.bot.send_media_group.assert_awaited_once()
         media = self.bot.send_media_group.await_args.kwargs["media"]
-        self.assertEqual([x.media for x in media], ["pic","vid"])
+        self.assertEqual([x.media for x in media], ["pic","vid"] + list(map(str, range(3,11))))
         self.assert_private(media[0].caption)
         self.assertIn("Куда &lt;идти&gt;?",media[0].caption)
         self.assertIn("#Вопрос",media[0].caption)
@@ -64,10 +67,10 @@ class AnonymousQuestion(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(await a._moderation_target(reply),(None,None))
         self.restart_offline()
         await tickets.activate_ticket(tid,512,93001,"ctrl")
-        self.bot.send_message.return_value = NS(message_id=93005)
+        self.bot.send_message.return_value = NS(message_id=93015)
         await a.user_private_message(self.message(3,"Дополнение"),self.state)
         self.assert_private(self.bot.send_message.await_args.args[1])
-        reply = msg("Помогу",message_id=93006,reply_to_message=NS(message_id=93005),content_type="text")
+        reply = msg("Помогу",message_id=93016,reply_to_message=NS(message_id=93015),content_type="text")
         reply.from_user.id = 512
         reply.react = AsyncMock()
         await a.handle_admin_group_messages(reply)
@@ -112,7 +115,7 @@ class AnonymousQuestion(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(await self.state.get_state())
         a.is_main_admin.return_value = True
         await a.start_anonymous_question(self.call,self.state)
-        for i in range(6):
+        for i in range(11):
             await a.process_question(self.message(i,photo=str(i)),self.state)
         self.assertIsNone(await self.state.get_state())
         await a.start_anonymous_question(self.call,self.state)
