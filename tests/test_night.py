@@ -39,6 +39,36 @@ class NightChat(unittest.IsolatedAsyncioTestCase):
         await db._db_exec("DELETE FROM settings WHERE key LIKE %s", ("night_%",))
         await self.app.set_setting("night_on", "true")
 
+    async def test_greeting_preview_save_and_delivery(self):
+        a = self.app
+        self.call.data = "ny27_edit"
+        await a.greeting_menu(self.call,self.state)
+        m = msg("🎄 Чат открыт!", entities=[
+            a.MessageEntity(type="custom_emoji",offset=0,length=2,custom_emoji_id="123"),
+            a.MessageEntity(type="blockquote",offset=0,length=13)])
+        await a.greeting_preview(m,self.state)
+        preview = m.answer.await_args.kwargs
+        self.assertEqual(preview["entities"],m.entities)
+        self.assertFalse(await a.get_setting(a.NY_KEY,""))
+        self.call.data = preview["reply_markup"].inline_keyboard[0][0].callback_data
+        a.is_main_admin.return_value = False
+        await a.greeting_save(self.call,self.state)
+        self.assertFalse(await a.get_setting(a.NY_KEY,""))
+        a.is_main_admin.return_value = True
+        await a.greeting_save(self.call,self.state)
+        self.restart_offline()
+        a._SETTINGS.clear()
+        a._SETTINGS_AT = 0
+        self.clock.now.return_value = datetime(2027,1,1,tzinfo=a.MSK_TZ)
+        await a.night_tick()
+        self.assertEqual(self.bot.send_message.await_count,2)
+        for c in self.bot.send_message.await_args_list:
+            self.assertEqual(c.kwargs,dict(text=m.text,entities=m.entities,parse_mode=None))
+        self.call.data = "ny27_reset"
+        await a.greeting_menu(self.call,self.state)
+        self.assertEqual(await a.get_setting(a.NY_KEY,""),"")
+        self.assertNotIn("🚀",a.NEW_YEAR_2027)
+
     async def test_new_year_once_across_restart(self):
         a = self.app
         self.clock.now.return_value = datetime(2026,12,31,23,59,tzinfo=a.MSK_TZ)
@@ -48,7 +78,7 @@ class NightChat(unittest.IsolatedAsyncioTestCase):
         await asyncio.gather(a.night_tick(), a.night_tick())
         self.clock.now.assert_called_with(a.MSK_TZ)
         self.assertEqual(self.bot.send_message.await_count,2)
-        self.assertEqual({c.args for c in self.bot.send_message.await_args_list},
+        self.assertEqual({(c.args[0],c.kwargs["text"]) for c in self.bot.send_message.await_args_list},
                          {(-100111,a.NEW_YEAR_2027),(a.NIGHT_DEFAULT,a.NEW_YEAR_2027)})
         self.restart_offline()
         for hour in (3,8,23):

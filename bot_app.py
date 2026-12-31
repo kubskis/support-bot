@@ -23,7 +23,7 @@ from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.fsm.storage.memory import MemoryStorage
 from aiogram.types import (
-    ChatPermissions, ReplyKeyboardRemove, ChatMemberUpdated,
+    MessageEntity, ChatPermissions, ReplyKeyboardRemove, ChatMemberUpdated,
     LabeledPrice, PreCheckoutQuery,
     Message, CallbackQuery, ReplyKeyboardMarkup, KeyboardButton,
     InlineKeyboardMarkup, InlineKeyboardButton, TelegramObject,
@@ -988,7 +988,7 @@ async def _save_username(uid: int, uname: str):
 from aiogram.methods import SendMessage as _SendMessage
 from aiogram.fsm.storage.base import StorageKey as _StorageKey
 
-_FLOW_EXCLUDE = ("BlStates:", "QuestionEditor:", "RoleEditor:", "RecruitStates:answering", "Form:question_delivery")   # у них свои кнопки отмены или заказ нельзя «отменить» общей кнопкой
+_FLOW_EXCLUDE = ("BlStates:", "QuestionEditor:", "RoleEditor:", "RecruitStates:answering", "Form:question_delivery", "NewYearEditor:")   # у них свои кнопки отмены или заказ нельзя «отменить» общей кнопкой
 _FLOW_HIST = {}     # uid -> стек предыдущих состояний сценария
 _FLOW_PROMPT = {}   # (uid, состояние) -> последний вопрос (текст, parse_mode), чтобы «Назад» его показал снова
 
@@ -1917,6 +1917,7 @@ async def system_kb():
         [IB(text=f"{maint_icon} Тех. перерыв: {maint_word}", callback_data="toggle_maintenance")],
         [IB(text=f"{'🟢' if auto_on else '🔴'} Автоприём по ссылке набора: {'вкл' if auto_on else 'выкл'}", callback_data="toggle_team_autoapprove")],
         [IB(text="🌙 Ночной чат", callback_data="adm_night")],
+        [IB(text="🎄 Поздравление 2027", callback_data="ny27_menu")],
         [IB(text="👋 Приветствие бота", callback_data="adm_welcome")],
         [IB(text="🔙 Назад", callback_data="back_to_adm")]
     ])
@@ -2153,12 +2154,85 @@ NEW_YEAR_2027 = (
     "Весь актёрский состав и все ведущие <b>beb1sa</b> поздравляют вас с Новым годом! 🎉\n\n"
     "Большое спасибо, что смотрите наши сериалы, следите за выходом новых серий, "
     "переживаете за персонажей и смеётесь вместе с нами! ❤️\n\n"
-    "Пусть в новом году <b>beb1sa</b> добьётся ещё большего, конечно же, с вашей помощью! 🚀\n\n"
+    "Пусть в новом году <b>beb1sa</b> добьётся ещё большего, конечно же, с вашей помощью!\n\n"
     "Надеемся, что в новом году у каждого из вас будет больше встреч с любимыми людьми, "
     "приятных сюрпризов и историй, которые захочется рассказывать всем! ✨\n\n"
     "🌙 <b>Сегодня мы приняли решение не закрывать чат на ночь!</b>\n"
     "Поздравляйте друг друга, общайтесь и рассказывайте, как встретили 2027 год! 🎆"
 )
+
+
+class NewYearEditor(StatesGroup):
+    writing = State()
+
+
+NY_KEY = "night_greeting_2027"
+
+
+def greeting_payload(raw):
+    if not raw:
+        return dict(text=NEW_YEAR_2027, parse_mode="HTML")
+    data = json.loads(raw)
+    return dict(text=data["text"], parse_mode=None,
+                entities=[MessageEntity.model_validate(e) for e in data["entities"]])
+
+
+@router.callback_query(F.data.in_({"ny27_menu", "ny27_edit", "ny27_reset"}), F.message.chat.type == "private")
+async def greeting_menu(call: CallbackQuery, state: FSMContext):
+    if not await is_main_admin(call.from_user.id):
+        return await call.answer("Нет доступа.", show_alert=True)
+    await state.clear()
+    await call.answer()
+    if call.data == "ny27_reset":
+        await set_setting(NY_KEY, "")
+    if call.data == "ny27_edit":
+        await state.set_state(NewYearEditor.writing)
+        return await call.message.answer(
+            "Пришлите поздравление одним текстовым сообщением. Оформите его прямо в Telegram "
+            "с цитатами и премиум-эмодзи. Упомяните, что чат открыт всю ночь. "
+            "Перед сохранением я покажу результат.",
+            reply_markup=editor.markup([[("Отмена", "ny27_menu")]]))
+    raw = await get_setting(NY_KEY, "")
+    rows = [[("✏️ Изменить текст", "ny27_edit")]]
+    if raw:
+        rows.append([("Вернуть стандартный текст", "ny27_reset")])
+    rows.append([("Назад в систему", "adm_system")])
+    await call.message.answer("🎄 Поздравление для всех групп ночного чата на 1 января 2027 года, 00:00 МСК")
+    await call.message.answer(**greeting_payload(raw), reply_markup=editor.markup(rows))
+
+
+@router.message(NewYearEditor.writing, F.chat.type == "private")
+async def greeting_preview(message: Message, state: FSMContext):
+    if not await is_main_admin(message.from_user.id):
+        return await state.clear()
+    if not message.text or not message.text.strip():
+        return await message.answer("Пришлите текст без вложений.",
+                                    reply_markup=editor.markup([[("Отмена", "ny27_menu")]]))
+    raw = json.dumps({"text": message.text, "entities": [
+        e.model_dump(mode="json", exclude_none=True) for e in message.entities or []
+    ]}, ensure_ascii=False)
+    token = uuid.uuid4().hex
+    rows = [[("✅ Сохранить", "ny27_save:" + token)], [("Отмена", "ny27_menu")]]
+    try:
+        await message.answer(**greeting_payload(raw), reply_markup=editor.markup(rows))
+    except TelegramBadRequest:
+        return await message.answer("Telegram отклонил оформление. Измените его и пришлите текст ещё раз.",
+                                    reply_markup=editor.markup([[("Отмена", "ny27_menu")]]))
+    await state.set_data({"token": token, "greeting": raw})
+
+
+@router.callback_query(F.data.startswith("ny27_save:"), F.message.chat.type == "private")
+async def greeting_save(call: CallbackQuery, state: FSMContext):
+    if not await is_main_admin(call.from_user.id):
+        return await call.answer("Нет доступа.", show_alert=True)
+    data = await state.get_data()
+    if await state.get_state() != NewYearEditor.writing.state or data.get("token") != call.data.split(":")[1]:
+        return await call.answer("Этот предпросмотр устарел.")
+    await set_setting(NY_KEY, data["greeting"])
+    await state.clear()
+    await call.answer("Поздравление сохранено!")
+    await call.message.edit_reply_markup(reply_markup=editor.markup([
+        [("🎄 Поздравление 2027", "ny27_menu")], [("Назад в систему", "adm_system")]]))
 
 
 async def night_groups():
@@ -2253,6 +2327,7 @@ async def night_tick():
         eve = day == "2026-12-31" and close > opening and hhmm >= close
         celebrate = day == "2027-01-01" and hhmm < max("08:00", opening)
         holiday = eve or celebrate
+        greeting = None
         closed = on and not holiday and night_should_be_closed(hhmm, close, opening)
         for key, info in groups.items():
             action = "закрыть чат" if closed else "открыть чат"
@@ -2260,7 +2335,9 @@ async def night_tick():
                 await night_apply(groups, key, closed, announce=not holiday)
                 if celebrate and not info.get("greeted_2027"):
                     action = "отправить поздравление в чат"
-                    await bot.send_message(int(key), NEW_YEAR_2027, parse_mode="HTML")
+                    if greeting is None:
+                        greeting = greeting_payload(await get_setting(NY_KEY, ""))
+                    await bot.send_message(int(key), **greeting)
                     info["greeted_2027"] = True
                     await save_night_groups(groups)
             except Exception as exc:
