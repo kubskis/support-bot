@@ -59,6 +59,7 @@ def _restore(pool, startup):
         if not startup:
             pg.execute("DROP TABLE IF EXISTS recruit_drafts")
             pg.execute(RECORD_DDL)
+            pg.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS anon_question_until BIGINT")
             pg.execute("ALTER TABLE tickets ADD COLUMN IF NOT EXISTS anonymous INTEGER")
             pg.execute("ALTER TABLE message_map ADD COLUMN IF NOT EXISTS reminder_url TEXT")
             pg.execute("ALTER TABLE tickets ADD COLUMN IF NOT EXISTS last_player_msg_id BIGINT")
@@ -269,6 +270,7 @@ def _init_db_sync(pool=None):
                     user_id BIGINT PRIMARY KEY
                 );
                 ALTER TABLE users ADD COLUMN IF NOT EXISTS username TEXT;
+                ALTER TABLE users ADD COLUMN IF NOT EXISTS anon_question_until BIGINT;
                 CREATE TABLE IF NOT EXISTS tickets (
                     ticket_id SERIAL PRIMARY KEY,
                     user_id BIGINT,

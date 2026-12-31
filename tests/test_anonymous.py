@@ -30,6 +30,7 @@ class AnonymousQuestion(unittest.IsolatedAsyncioTestCase):
 
     async def asyncSetUp(self):
         await db._db_exec("DELETE FROM settings WHERE key='anonymous_questions'")
+        await db._db_exec("UPDATE users SET anon_question_until=NULL WHERE user_id=%s",(self.user.id,))
         await db._db_exec("UPDATE tickets SET status='closed' WHERE user_id=%s",(self.user.id,))
 
     def message(self, mid, text=None, photo=None, video=None, caption=None, album=None):
@@ -131,6 +132,50 @@ class AnonymousQuestion(unittest.IsolatedAsyncioTestCase):
         cb = NS(from_user=self.user, message=self.call.message, answer=AsyncMock(),
                 data=f"qsend:{action}:{session}")
         await self.app.choose_question_delivery(cb,self.state)
+        return cb
+
+    async def test_cooldown_after_close_and_restart(self):
+        a = self.app
+        await self.toggle()
+        with patch.object(a, "time", wraps=a.time) as clock:
+            clock.time.return_value = 2000000000
+            m = self.message(1,text="Первый вопрос")
+            await a.start_question(m,self.state)
+            await a.process_question(m,self.state)
+            self.assertIn("10 минут", m.answer.await_args.args[0])
+            await self.choose("anon")
+            self.assertEqual(await a.anonymous_wait_seconds(self.user.id),600)
+            self.assertEqual(await a.anonymous_wait_seconds(self.user.id+1),0)
+            await db._db_exec("UPDATE tickets SET status='closed' WHERE user_id=%s",(self.user.id,))
+            self.restart_offline()
+            self.bot.send_message.reset_mock()
+            self.bot.send_message.return_value = NS(message_id=95199)
+            m = self.message(2,text="Второй вопрос")
+            await a.start_question(m,self.state)
+            await a.process_question(m,self.state)
+            clock.time.return_value += 599
+            cb = await self.choose("anon")
+            self.assertIn("01 сек", cb.answer.await_args.args[0])
+            self.bot.send_message.assert_not_awaited()
+            self.assertEqual((await self.state.get_data())["q_text"],"Второй вопрос")
+            clock.time.return_value += 1
+            await self.choose("anon")
+            self.assert_private(self.bot.send_message.await_args.args[1])
+            self.assertEqual(await a.anonymous_wait_seconds(self.user.id),600)
+
+    async def test_named_during_cooldown(self):
+        a = self.app
+        await self.toggle()
+        await db._db_exec("INSERT INTO users (user_id,anon_question_until) VALUES (%s,4102444800) "
+                          "ON CONFLICT (user_id) DO UPDATE SET anon_question_until=excluded.anon_question_until",
+                          (self.user.id,))
+        m = self.message(1,text="Вопрос с именем")
+        await a.start_question(m,self.state)
+        await a.process_question(m,self.state)
+        await self.choose("anon")
+        self.bot.send_message.assert_not_awaited()
+        await self.choose("named")
+        self.assertIn(self.user.username, self.bot.send_message.await_args.args[1])
 
     async def test_optional_private_with_media_and_duplicate_click(self):
         a = self.app

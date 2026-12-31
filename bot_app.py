@@ -6310,6 +6310,14 @@ async def check_active_ticket(message: Message, uid=None) -> bool:
         return True
     return False
 
+ANON_QUESTION_MINUTES = 10
+
+
+async def anonymous_wait_seconds(uid):
+    row = await _db_one("SELECT anon_question_until FROM users WHERE user_id = %s", (uid,))
+    return max(0, row[0] - int(time.time())) if row and row[0] else 0
+
+
 QUESTION_FILE_LIMIT = 10
 QUESTION_PROMPT = ("Пришлите вопрос текстом или в подписи к фото или видео. "
                    f"Можно прикрепить до {QUESTION_FILE_LIMIT} файлов, в том числе одним альбомом. "
@@ -6403,10 +6411,15 @@ async def process_question(message: Message, state: FSMContext):
         await submit_question(message, state, user, data, anonymous)
 
 
-async def submit_question(message, state, user, data, anonymous):
+async def submit_question(message, state, user, data, anonymous, *, apply_limit=False):
     attachments = [v for _, v in sorted(data["q_files"].items())]
     ticket_id = await dispatch_ticket_to_admin(user.id, user, "question", html.escape(data["q_text"]),
                                                attachments, anonymous=anonymous)
+    if anonymous and apply_limit:
+        await _db_exec(
+            "INSERT INTO users (user_id, anon_question_until) VALUES (%s, %s) "
+            "ON CONFLICT (user_id) DO UPDATE SET anon_question_until = excluded.anon_question_until",
+            (user.id, int(time.time()) + ANON_QUESTION_MINUTES * 60))
     await state.clear()
     delivery = "отправлен анонимно" if anonymous else "отправлен"
     await message.answer(f"{ICON_CHECK} Вопрос №{ticket_id} {delivery}!{get_night_notice()}",
@@ -6421,6 +6434,7 @@ async def show_question_choice(message, data, enabled, *, edit=False):
         text = ("<b>Как отправить вопрос?</b>\n\n"
                 "При анонимной отправке хелперы не увидят ваше имя, @username и ID. "
                 "Проверьте, что в тексте и вложениях нет личных данных.\n\n"
+                f"⏳ Анонимно можно отправлять только один вопрос в {ANON_QUESTION_MINUTES} минут.\n\n"
                 "⚠️ Администрация вправе отклонить анонимный вопрос без ответа. "
                 "Выбирайте этот вариант, только если вам важно скрыть своё имя.")
     else:
@@ -6459,8 +6473,16 @@ async def choose_question_delivery(call: CallbackQuery, state: FSMContext):
         if await check_active_ticket(call.message, call.from_user.id):
             await state.clear()
             return await call.answer("У вас уже есть открытый тикет.")
+        if action == "anon":
+            remaining = await anonymous_wait_seconds(call.from_user.id)
+            if remaining:
+                minutes, seconds = divmod(remaining, 60)
+                return await call.answer(
+                    f"Следующий анонимный вопрос можно отправить через {minutes} мин {seconds:02d} сек. "
+                    "Подождите и нажмите кнопку ещё раз или отправьте вопрос с именем.",
+                    show_alert=True)
         await call.answer()
-        await submit_question(call.message, state, call.from_user, data, action == "anon")
+        await submit_question(call.message, state, call.from_user, data, action == "anon", apply_limit=True)
         try:
             await call.message.edit_reply_markup(reply_markup=None)
         except TelegramBadRequest:
