@@ -42,6 +42,7 @@ from telethon.errors import FloodWaitError
 import database
 import recruitment_queue as rq
 import discussion_monitor as discussions
+import design_alphabet
 from database import get_db, _db_exec, _db_one, _db_all
 from health import _health, web_server
 from safe_logging import event as log_event
@@ -2095,6 +2096,47 @@ async def dispatch_ticket_to_admin(user_id: int, user, category: str, text: str,
 # ----------------------------------------------------------------------
 # СТАРТ И МЕНЮ
 # ----------------------------------------------------------------------
+async def send_design_alphabet(*, automatic=False):
+    if not OWNER_ID:
+        return
+    if automatic:
+        await asyncio.sleep(3)
+    if design_alphabet.LOCK.locked():
+        if not automatic:
+            await bot.send_message(OWNER_ID, "Алфавит загружается. Ссылка придёт сюда после проверки.")
+        return
+    async with design_alphabet.LOCK:
+        key = "fears2027_delivered"
+        if automatic and await get_setting(key, "") == str(bot.id):
+            return
+        for delay in (0, 15, 60):
+            try:
+                if delay:
+                    await asyncio.sleep(delay)
+                username = await _bot_username()
+                if not username:
+                    raise RuntimeError("Bot name unavailable")
+                name = f"fears_to_fathom_beb1sa_by_{username.lower()}"
+                link = await design_alphabet.publish(_tg_call, OWNER_ID, name)
+                break
+            except Exception:
+                log_event("pack")
+        else:
+            await bot.send_message(OWNER_ID, "Не удалось завершить загрузку алфавита. "
+                                   "Отправьте /fathom для продолжения.")
+            return
+        await bot.send_message(OWNER_ID, f"{design_alphabet.TITLE}\n200 эмодзи для оформления\n\n{link}",
+                               reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
+                                   InlineKeyboardButton(text="Добавить алфавит", url=link)]]))
+        await set_setting(key, str(bot.id))
+
+
+@router.message(Command("fathom"), F.chat.type == "private")
+async def fathom_command(message: Message):
+    if _is_owner(message.from_user.id):
+        spawn(send_design_alphabet())
+
+
 @router.message(CommandStart(), F.chat.type == "private")
 async def start_cmd(message: Message, state: FSMContext, command: CommandObject):
     payload = (command.args or "").strip()
@@ -8493,6 +8535,7 @@ async def main():
     await setup_bot_commands(bot)
     await load_emoji_pack_setting()
     asyncio.create_task(emoji_pack_autosync())
+    spawn(send_design_alphabet(automatic=True))
 
     if userbot:
         try:
