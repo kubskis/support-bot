@@ -412,9 +412,14 @@ BUTTON_ICONS_ON = os.getenv("TGP_EMOJI_BUTTONS", "1") != "0"   # поле дой
 TEXT_EMOJI_ON = os.getenv("TGP_EMOJI_TEXT", "1") != "0"        # автозамена эмодзи в HTML-текстах
 
 
+# New text artwork must not change existing button labels or icons.
+_BUTTON_IDS = dict(EMOJI_IDS)
+_TEXT_ONLY_GLYPHS = frozenset("📦🆔🗂📂🥾❔🎄🥳🎆🟠🟡🈵")
+
+
 def _split_lead_emoji(text: str):
     m = _LEAD_EMOJI_RE.match(text)
-    if not m:
+    if not m or _emoji_key(m.group(1)) not in _BUTTON_IDS:
         return None, text
     return m.group(1), text[m.end():]
 
@@ -424,7 +429,7 @@ def IB(text: str, **kw) -> InlineKeyboardButton:
     if BUTTON_ICONS_ON and isinstance(text, str):
         emo, rest = _split_lead_emoji(text)
         if emo and rest:
-            return InlineKeyboardButton(text=rest, icon_custom_emoji_id=EMOJI_IDS[_emoji_key(emo)], **kw)
+            return InlineKeyboardButton(text=rest, icon_custom_emoji_id=_BUTTON_IDS[_emoji_key(emo)], **kw)
     return InlineKeyboardButton(text=text, **kw)
 
 
@@ -433,7 +438,7 @@ def KB(text: str, **kw) -> KeyboardButton:
     if BUTTON_ICONS_ON and isinstance(text, str):
         emo, rest = _split_lead_emoji(text)
         if emo and rest:
-            return KeyboardButton(text=rest, icon_custom_emoji_id=EMOJI_IDS[_emoji_key(emo)], **kw)
+            return KeyboardButton(text=rest, icon_custom_emoji_id=_BUTTON_IDS[_emoji_key(emo)], **kw)
     return KeyboardButton(text=text, **kw)
 
 
@@ -453,7 +458,7 @@ def _iconize_markup(markup):
                 if emo and rest:
                     data = b.model_dump(exclude_none=True)
                     data["text"] = rest
-                    data["icon_custom_emoji_id"] = EMOJI_IDS[_emoji_key(emo)]
+                    data["icon_custom_emoji_id"] = _BUTTON_IDS[_emoji_key(emo)]
                     b = type(b)(**data)
                     changed = True
             nr.append(b)
@@ -506,15 +511,23 @@ def _text_mode(obj) -> str:
     return "skip"
 
 
-def _conv_str(value, mode: str):
+_CUSTOM_TAG = re.compile(r"<tg-emoji\b[^>]*>(.*?)</tg-emoji>", re.I | re.S)
+
+
+def _conv_str(value, mode: str, plain=False):
     """Возвращает (новый_текст, была_ли_замена_эмодзи, нужно_ли_поставить_HTML)."""
     if not isinstance(value, str) or not value:
         return value, False, False
-    if not TEXT_EMOJI_ON or mode == "skip":
+    if mode == "skip":
         return strip_nt(value), False, False
+    if plain or not TEXT_EMOJI_ON:
+        text = strip_nt(value)
+        if mode == "html":
+            text = _CUSTOM_TAG.sub(r"\1", text)
+        return text, False, False
     if mode == "html":
         new = _remap_emoji_ids(emojify_marked(value))
-        return new, new != strip_nt(value), False
+        return new, bool(_CUSTOM_TAG.search(new)), False
     if _NT_OPEN in value or not _EMOJI_RE.search(value):
         return strip_nt(value), False, False
     return _remap_emoji_ids(emojify(html.escape(value, quote=False))), True, True
@@ -524,10 +537,7 @@ def _conv_media(m, plain: bool = False):
     cap = getattr(m, "caption", None)
     if not isinstance(cap, str) or not cap:
         return m, False
-    if plain:
-        new, used, set_html = strip_nt(cap), False, False
-    else:
-        new, used, set_html = _conv_str(cap, _text_mode(m))
+    new, used, set_html = _conv_str(cap, _text_mode(m), plain)
     if new == cap and not set_html:
         return m, used
     upd = {"caption": new}
@@ -544,13 +554,10 @@ def _convert_request(method, plain: bool = False):
     for f in ("text", "caption"):
         v = getattr(method, f, None)
         if isinstance(v, str) and v:
-            if plain:
-                new, used, set_html = strip_nt(v), False, False
-            else:
-                new, used, set_html = _conv_str(v, mode)
+            new, used, set_html = _conv_str(v, mode, plain)
+            used_text = used_text or used
             if new != v:
                 upd[f] = new
-                used_text = used_text or used
             if set_html:
                 upd["parse_mode"] = "HTML"
     media = getattr(method, "media", None)
@@ -7938,7 +7945,7 @@ def _reset_pack_ids():
             EMOJI_IDS.pop(k, None)
 
 
-def _apply_pack_ids(glyph_ids: dict):
+def _apply_pack_ids(glyph_ids: dict, *, buttons=True):
     """glyph_ids: {эмодзи: custom_emoji_id нашего пака}. Подменяет ID в реестре и в готовых тегах.
     Эмодзи, которых не было в исходном реестре (новые иконки пака), добавляются в реестр: их тоже заменяет автозамена."""
     global STARS_CUR_ID
@@ -7959,6 +7966,9 @@ def _apply_pack_ids(glyph_ids: dict):
             continue
         EMOJI_IDS[n] = i
         _ID_GLYPH.setdefault(i, n)
+    _BUTTON_IDS.clear()
+    button_source = EMOJI_IDS if buttons else EMOJI_IDS_ORIG
+    _BUTTON_IDS.update({k:v for k,v in button_source.items() if k not in _TEXT_ONLY_GLYPHS})
     _build_emoji_regex()
 
 
@@ -7967,6 +7977,8 @@ def _clear_pack_ids():
     STARS_CUR_ID = None
     EMOJI_REMAP.clear()
     _reset_pack_ids()
+    _BUTTON_IDS.clear()
+    _BUTTON_IDS.update(EMOJI_IDS_ORIG)
     _build_emoji_regex()
 
 
@@ -7980,10 +7992,11 @@ async def _pack_effective_ids() -> dict:
 
 async def load_emoji_pack_setting():
     try:
-        if await _get_setting_raw("emoji_pack_on", "0") == "1":
+        mode = await _get_setting_raw("emoji_pack_on", "")
+        if mode != "0":
             ids = await _pack_effective_ids()
             if ids:
-                _apply_pack_ids(ids)
+                _apply_pack_ids(ids, buttons=mode == "1")
                 logging.info(f"Пак тгп-эмодзи подключён: {len(ids)} эмодзи.")
     except Exception:
         log_event("pack")
@@ -8145,10 +8158,15 @@ async def sync_emoji_pack(force: bool = False) -> str:
             errs += 1
             reports.append(f"{ICON_CROSS} {html.escape(str(fo))}: {type(e).__name__}")
     if merged or merged_anim:
+        # A failed folder must not wipe the working IDs from the other packs.
+        if errs:
+            old_static = json.loads(await _get_setting_raw("emoji_pack_ids", "{}") or "{}")
+            old_anim = json.loads(await _get_setting_raw("emoji_pack_ids_anim", "{}") or "{}")
+            merged = {**old_static, **merged}
+            merged_anim = {**old_anim, **merged_anim}
         await set_setting("emoji_pack_ids", json.dumps(merged, ensure_ascii=False))
         await set_setting("emoji_pack_ids_anim", json.dumps(merged_anim, ensure_ascii=False))
-        if await _get_setting_raw("emoji_pack_on", "0") == "1":
-            _apply_pack_ids(await _pack_effective_ids())
+        await load_emoji_pack_setting()
     _pack_last = (changes, errs)
     return "\n\n".join(reports)
 
