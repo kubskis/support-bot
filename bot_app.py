@@ -7641,8 +7641,12 @@ async def _chan_snapshot():
         await _db_exec("INSERT INTO channel_stats (day, subs) VALUES (%s,%s) ON CONFLICT (day) DO UPDATE SET subs = EXCLUDED.subs", (today, int(n)))
 
 async def discussion_worker():
-    async def notify(text):
-        await bot.send_message(ADMIN_CHAT_ID, text, parse_mode="HTML", disable_web_page_preview=True)
+    async def notify(text, link=None):
+        markup = InlineKeyboardMarkup(inline_keyboard=[
+            [IB(text="🔗 Перейти к публикации", url=link)]
+        ]) if link else None
+        await bot.send_message(ADMIN_CHAT_ID, text, parse_mode="HTML", disable_web_page_preview=True,
+                               reply_markup=markup)
     await discussions.Monitor(userbot, SUB_CHANNEL, get_setting, set_setting, notify).run()
 
 

@@ -17,7 +17,27 @@ MSK = timezone(timedelta(hours=3))
 
 
 def stamp(ts):
-    return datetime.fromtimestamp(ts, MSK).strftime("%d.%m %H:%M:%S")
+    return datetime.fromtimestamp(ts, MSK).strftime("%d.%m.%Y в %H:%M:%S МСК")
+
+
+def report(channel, p, audit):
+    if p.get("seen"):
+        presence = f"✅ <b>Последнее наличие поста в группе</b>\n{stamp(p['seen'])}"
+    else:
+        presence = "🔍 <b>Появление поста в группе</b>\nНе зафиксировано"
+    return (
+        "⚠️ <b>Обнаружена проблема с публикацией</b>\n\n"
+        f"📢 <b>Канал:</b> {html.escape(channel)}\n"
+        f"📝 <b>Тип публикации:</b> {html.escape(p['kind'].capitalize())}\n"
+        "💬 <b>Комментарии:</b> Недоступны\n\n"
+        f"🕐 <b>Время публикации</b>\n{stamp(p['at'])}\n\n"
+        f"{presence}\n\n"
+        f"❌ <b>Обнаружено отсутствие поста</b>\n{stamp(p['missing'])}\n\n"
+        "🗑 <b>Информация об удалении</b>\n"
+        f"├ Кто удалил: {html.escape(audit.get('actor') or 'Неизвестно')}\n"
+        f"├ Время удаления: {stamp(audit['time']) if audit.get('time') else 'Неизвестно'}\n"
+        f"└ Запись в журнале: {audit['status']}"
+    )
 
 
 def kind(m):
@@ -122,11 +142,12 @@ class Monitor:
                 elif not (getattr(msg.from_id, "channel_id", None) == self.peer.channel_id and
                           source(msg, self.peer.channel_id) in p["ids"]):
                     continue
-                name = utils.get_display_name(e.user) or str(e.user_id)
-                return f"🗑 Удалено {stamp(e.date.timestamp())} МСК\n👤 По журналу: {html.escape(name)}"
+                username = getattr(e.user, "username", None)
+                name = f"@{username}" if username else utils.get_display_name(e.user)
+                return dict(actor=name, time=e.date.timestamp(), status="Найдена")
         except Exception:
-            return "Журнал удалений проверить не удалось"
-        return "В последних 100 удалениях совпадения нет"
+            return dict(status="Не удалось проверить журнал")
+        return dict(status="Не найдена")
 
     async def check(self, p, now):
         # A missing original is not a broken comment section. For an album
@@ -159,16 +180,10 @@ class Monitor:
             p["due"] = p["missing"] + 30
             return
         audit = await self.audit(p)
-        status = (f"Обсуждение было доступно в {stamp(p['seen'])} МСК"
-                  if p.get("seen") else "Бот ещё не видел обсуждение этого поста")
         link = f"https://t.me/{self.channel.lstrip('@')}/{original}"
         if await self.read(ENABLED, "true") != "true":
             return
-        await self.notify(
-            "⚠️ <b>Не найдено обсуждение публикации</b>\n\n"
-            f"Тип: {p['kind']}\nОпубликовано {stamp(p['at'])} МСК\n"
-            f"{status}\nВпервые не найдено {stamp(p['missing'])} МСК\n"
-            f"{audit}\n\n<a href=\"{link}\">Открыть пост в канале</a>")
+        await self.notify(report(self.channel, p, audit), link)
         p["alert"] = True
 
     async def tick(self, now):

@@ -81,8 +81,11 @@ class DiscussionTest(unittest.IsolatedAsyncioTestCase):
         self.alert.assert_awaited_once()
         text = self.alert.await_args.args[0]
         self.assertIn("&lt;Mod&gt;",text)
-        self.assertIn("Обсуждение было доступно",text)
-        self.assertIn("https://t.me/beb1sa/42",text)
+        self.assertIn("Последнее наличие поста в группе",text)
+        self.assertNotIn("https://",text)
+        self.assertEqual(self.alert.await_args.args[1],"https://t.me/beb1sa/42")
+        self.assertIn("Запись в журнале: Найдена",text)
+        self.assertIn("Время удаления: " + dm.stamp(self.now),text)
         await self.new_monitor().tick(self.now+2200)
         self.alert.assert_awaited_once()
 
@@ -97,7 +100,7 @@ class DiscussionTest(unittest.IsolatedAsyncioTestCase):
         self.responses = []
         await m.tick(self.now+10)
         await m.tick(self.now+40)
-        self.assertIn("Обсуждение было доступно",self.alert.await_args.args[0])
+        self.assertIn("Последнее наличие поста в группе",self.alert.await_args.args[0])
 
     async def test_missing_album_and_expiry(self):
         self.feed[0].grouped_id = 987
@@ -106,10 +109,24 @@ class DiscussionTest(unittest.IsolatedAsyncioTestCase):
         await self.monitor.tick(self.now+30)
         await self.monitor.tick(self.now+60)
         self.alert.assert_awaited_once()
-        self.assertIn("ещё не видел",self.alert.await_args.args[0])
-        self.assertIn("альбом",self.alert.await_args.args[0])
+        self.assertIn("Не зафиксировано",self.alert.await_args.args[0])
+        text = self.alert.await_args.args[0]
+        self.assertIn("Альбом",text)
+        self.assertIn("Кто удалил: Неизвестно",text)
+        self.assertIn("Время удаления: Неизвестно",text)
+        self.assertIn("Запись в журнале: Не найдена",text)
         await self.monitor.tick(self.now+dm.DAY)
         self.assertFalse(self.monitor.posts)
+
+    async def test_actor_and_unavailable_log(self):
+        m = self.monitor
+        p = dict(at=self.now, root=17)
+        self.log = [NS(old=self.root, user=types.User(id=1, username="moderator",
+                    first_name="Name"),date=self.date)]
+        self.assertEqual((await m.audit(p))["actor"],"@moderator")
+        self.log = None
+        self.assertEqual((await m.audit(p))["status"],"Не удалось проверить журнал")
+        self.assertEqual(dm.stamp(1798750800),"01.01.2027 в 00:00:00 МСК")
 
     async def test_no_false_alerts(self):
         m = self.monitor
@@ -131,12 +148,16 @@ class DiscussionTest(unittest.IsolatedAsyncioTestCase):
             import bot_app as a
         call = NS(from_user=NS(id=100),answer=AsyncMock(),message=AsyncMock())
         async def run(m):
-            await m.notify("alert")
+            await m.notify("warning")
+            self.assertIsNone(a.bot.send_message.await_args.kwargs["reply_markup"])
+            await m.notify("alert","https://t.me/beb1sa/42")
         with patch.object(dm.Monitor,"run",run), patch.multiple(a,bot=AsyncMock(),
                 get_setting=AsyncMock(return_value="true"),set_setting=AsyncMock(),
                 is_main_admin=AsyncMock(return_value=False)):
             await a.discussion_worker()
             self.assertEqual(a.bot.send_message.await_args.args,(a.ADMIN_CHAT_ID,"alert"))
+            button = a.bot.send_message.await_args.kwargs["reply_markup"].inline_keyboard[0][0]
+            self.assertEqual(button.url,"https://t.me/beb1sa/42")
             await a.toggle_discussions(call)
             a.set_setting.assert_not_awaited()
             a.is_main_admin.return_value = True
