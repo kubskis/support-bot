@@ -2134,7 +2134,7 @@ async def send_design_alphabet(*, automatic=False):
 async def send_design_wordmark(*, automatic=False):
     if not OWNER_ID:
         return
-    key = "fears_logo_delivered"
+    key = "fears_logo_variants_v2_delivered"
     async with design_alphabet.WORDMARK_LOCK:
         if automatic and await get_setting(key, "") == str(bot.id):
             return
@@ -2145,28 +2145,39 @@ async def send_design_wordmark(*, automatic=False):
                 username = await _bot_username()
                 if not username:
                     raise RuntimeError("Bot name unavailable")
-                link, ids = await design_alphabet.publish_wordmark(_tg_call, OWNER_ID, username)
+                link, variants = await design_alphabet.publish_wordmark(_tg_call, OWNER_ID, username)
                 break
             except Exception:
                 log_event("pack")
         else:
             await bot.send_message(OWNER_ID, "Не удалось загрузить надпись. Повторите командой /fathomlogo")
             return
-        await bot.send_message(OWNER_ID, f"FEARS TO FATHOM\nПоставьте три эмодзи подряд без пробелов\n\n{link}",
-                               reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
-                                   InlineKeyboardButton(text="Добавить надпись", url=link)]]))
+        await bot.send_message(
+            OWNER_ID, f"FEARS TO FATHOM\nВ этом же паке четыре новых варианта. "
+            f"Ниже идут 9×1, 8×1, 9×2 и 7×2. Копируйте каждое сообщение целиком, вместе с переносом строки.\n\n{link}",
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
+                InlineKeyboardButton(text="Открыть надписи", url=link)]]))
+        for width, ids in variants:
+            text, entities = wordmark_message(width, ids)
+            try:
+                await bot.send_message(OWNER_ID, text, entities=entities, parse_mode=None,
+                                       disable_notification=True)
+            except TelegramBadRequest:
+                log_event("emoji")
         await set_setting(key, str(bot.id))
-        # One standalone, copyable line. Offsets in Telegram use UTF-16 units.
-        entities, text = [], ""
-        for mark, cid in zip(design_alphabet.MARKS, ids):
-            entities.append(MessageEntity(type="custom_emoji", custom_emoji_id=cid,
-                                          offset=len(text.encode("utf-16-le")) // 2,
-                                          length=len(mark.encode("utf-16-le")) // 2))
-            text += mark
-        try:
-            await bot.send_message(OWNER_ID, text, entities=entities, parse_mode=None)
-        except TelegramBadRequest:
-            log_event("emoji")
+
+
+def wordmark_message(width, ids):
+    text, entities = "", []
+    for index, cid in enumerate(ids):
+        if index and index % width == 0:
+            text += "\n"
+        mark = f"{index % width + 1}️⃣"
+        entities.append(MessageEntity(type="custom_emoji", custom_emoji_id=cid,
+                                      offset=len(text.encode("utf-16-le")) // 2,
+                                      length=len(mark.encode("utf-16-le")) // 2))
+        text += mark
+    return text, entities
 
 
 @router.message(Command("fathomlogo"), F.chat.type == "private")
