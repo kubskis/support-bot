@@ -2242,7 +2242,7 @@ async def check_packs(manual=False):
             except Exception:
                 tree, fetch = await pack_watch.raw_snapshot(fetch)
             if "emoji_pack/packs.json" in tree and EMOJI_PACK_RAW == pack_watch.RAW + "/emoji_pack":
-                revision = pack_watch.ui_revision(tree)
+                revision = "aliases-v1-" + pack_watch.ui_revision(tree)
                 if revision != await get_setting(f"ui_revision_{bot.id}", "") and not _pack_busy:
                     spawn(refresh_ui(revision, tree))
             updated, failed = await pack_watch.check(
@@ -2251,13 +2251,13 @@ async def check_packs(manual=False):
             if await get_setting(key, ""):
                 await set_setting(key, "")
                 await pack_notice("✅ Проверка каталога паков снова работает")
-            if manual and not updated:
+            if manual and (failed or not updated):
                 await pack_notice(f"Не удалось обновить наборов — {failed}. Повторю автоматически"
-                                  if failed else "Все декоративные паки актуальны")
+                                  if failed else "В каталоге декоративных паков на GitHub изменений нет")
         except Exception as exc:
             log_event("pack")
             if manual or not await get_setting(key, ""):
-                await pack_notice(f"⚠️ Не удалось проверить каталог паков ({type(exc).__name__})"
+                await pack_notice(f"⚠️ Не удалось проверить каталог паков — {pack_watch.reason(exc)}"
                                   "\nПовторю автоматически через 3 минуты")
                 await set_setting(key, "1")
 
@@ -8232,6 +8232,16 @@ async def _http_get(url: str, as_json: bool = False):
 
 
 async def _download_pack_file(url: str, as_json: bool = False):
+    for attempt in range(3):
+        try:
+            return await _pack_request(url, as_json)
+        except (aiohttp.ClientConnectionError, aiohttp.ClientPayloadError, asyncio.TimeoutError):
+            if attempt == 2:
+                raise
+            await asyncio.sleep(2 ** attempt)
+
+
+async def _pack_request(url, as_json):
     async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=30)) as s:
         async with s.get(url, headers={"Cache-Control": "no-cache"}) as r:
             if r.status != 200:
@@ -8280,7 +8290,11 @@ async def _sync_one(folder: str, force: bool):
 
     try:
         cur = await _tg_call("getStickerSet", {"name": pack})
-    except RuntimeError:
+    except RuntimeError as err:
+        if not any(msg in str(err).lower() for msg in (
+                "stickerset_invalid", "sticker set not found", "sticker set is invalid",
+                "sticker set name is invalid")):
+            raise
         cur = None
     owner = OWNER_ID
     title_changed = False
@@ -8314,7 +8328,7 @@ async def _sync_one(folder: str, force: bool):
             await _tg_call("addStickerToSet", {"user_id": str(owner), "name": pack, "sticker": ist(n)}, {f"f_{n}": (f"{n}.{ext}", files[n])}, ctype)
             added += 1
         except Exception as e:
-            errors.append(f"{n}: {type(e).__name__}")
+            errors.append(f"{n}: {pack_watch.reason(e)}")
         await asyncio.sleep(0.5)
     for n in todo_rep:
         try:
@@ -8322,9 +8336,9 @@ async def _sync_one(folder: str, force: bool):
             await _tg_call("replaceStickerInSet", {"user_id": str(owner), "name": pack, "old_sticker": old, "sticker": ist(n)}, {f"f_{n}": (f"{n}.{ext}", files[n])}, ctype)
             replaced += 1
         except Exception as e:
-            errors.append(f"{n}: {type(e).__name__}")
+            errors.append(f"{n}: {pack_watch.reason(e)}")
         await asyncio.sleep(0.5)
-    for s in stale:
+    for s in (stale if not errors else []):
         try:
             await _tg_call("deleteStickerFromSet", {"sticker": s["file_id"]})
             deleted += 1
@@ -8337,7 +8351,7 @@ async def _sync_one(folder: str, force: bool):
     for n, gl in icons.items():
         cid = by_first.get(_norm_emoji(gl[0]))
         if cid:
-            for g in gl:
+            for g in gl + man.get("text_aliases", {}).get(n, []):
                 glyph_ids[g] = cid
     failed = {e.split(":")[0] for e in errors}
     await set_setting(skey, json.dumps({n: sha[n] for n in icons if icons[n][0] in glyph_ids and n not in failed}))
@@ -8364,7 +8378,7 @@ async def sync_emoji_pack(force: bool = False) -> str:
             reports.append(rep)
         except Exception as e:
             errs += 1
-            reports.append(f"{ICON_CROSS} {html.escape(str(fo))}: {type(e).__name__}")
+            reports.append(f"{ICON_CROSS} {html.escape(str(fo))}: {pack_watch.reason(e)}")
     if merged or merged_anim:
         # A failed folder must not wipe the working IDs from the other packs.
         if errs:
@@ -8398,7 +8412,7 @@ async def emoji_pack_autosync():
             await set_setting("emoji_pack_err_sig", sig)
         if _pack_last[0] or new_errors:
             keep = [p for p in paras if "добавлено 0, обновлено 0, удалено 0" not in p or any(l.startswith("•") or l.startswith(ICON_CROSS) for l in p.split("\n"))]
-            await bot.send_message(OWNER_ID, "🔄 Результат обновления паков бота\n" + "\n\n".join(keep or paras), parse_mode="HTML",
+            await bot.send_message(OWNER_ID, "🔄 Оформление сообщений бота (отдельно от алфавитов)\n" + "\n\n".join(keep or paras), parse_mode="HTML",
                                    link_preview_options=LinkPreviewOptions(is_disabled=True))
         else:
             logging.info("Пак тгп-эмодзи актуален (изменений и новых ошибок нет).")

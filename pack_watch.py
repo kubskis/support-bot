@@ -1,5 +1,6 @@
 """Synchronize data from main. Do not fetch or execute remote Python."""
 import asyncio
+import base64
 import hashlib
 import io
 import json
@@ -15,6 +16,30 @@ CATALOG = "design_packs/catalog.json"
 ROOT = Path(__file__).parent
 LOCK = asyncio.Lock()
 UI_TREE = ContextVar("ui_tree", default=None)
+
+
+def reason(exc):
+    if isinstance(exc, asyncio.TimeoutError):
+        return "сервер не ответил вовремя"
+    if isinstance(exc, OSError):
+        return "не удалось установить соединение"
+    if isinstance(exc, json.JSONDecodeError):
+        return "получен повреждённый JSON"
+    if isinstance(exc, ValueError):
+        return {
+            "GitHub snapshot changed": "GitHub вернул файлы разных версий",
+            "Invalid catalog or bot username": "пустой каталог или недоступно имя бота",
+            "Duplicate prefix": "совпадают имена двух наборов",
+            "Unexpected Telegram set": "название или тип набора в Telegram не совпадает",
+            "Telegram order changed": "изменился порядок эмодзи в Telegram",
+        }.get(str(exc), "неверный формат данных")
+    if isinstance(exc, RuntimeError):
+        code = re.search(r"HTTP (\d{3})$", str(exc))
+        if code:
+            return "GitHub вернул HTTP " + code[1]
+        if "STICKER" in str(exc).upper():
+            return "Telegram отклонил запрос к набору"
+    return "сбой при обмене данными"
 
 
 def digest(obj):
@@ -40,10 +65,21 @@ async def asset(path, sha, fetch):
         data = local.read_bytes()
         if git_id(data) == sha:
             return data
-    data = await fetch(f"{RAW}/{path}")
-    if git_id(data) != sha:
-        raise ValueError("GitHub snapshot changed")
-    return data
+    try:
+        data = await fetch(f"{RAW}/{path}")
+        if git_id(data) == sha:
+            return data
+    except (OSError, RuntimeError, asyncio.TimeoutError):
+        pass
+    # Raw main can lag behind the Git tree. Request the exact object by ID.
+    if not re.fullmatch("[0-9a-f]{40}", sha):
+        raise ValueError("Invalid blob id")
+    blob = await fetch(f"https://api.github.com/repos/{REPO}/git/blobs/{sha}", True)
+    if blob.get("encoding") == "base64":
+        data = base64.b64decode(blob["content"])
+        if git_id(data) == sha:
+            return data
+    raise ValueError("GitHub snapshot changed")
 
 
 def validate(spec):
@@ -221,7 +257,7 @@ async def check(tree, bot_id, owner, username, fetch, api, read, write, notify, 
         except Exception as exc:
             failed += 1
             if status != "failed:" + revision:
-                await notify(f"⚠️ Не удалось собрать «{spec.get('title', prefix)}» ({type(exc).__name__})"
+                await notify(f"⚠️ Не удалось собрать «{spec.get('title', prefix)}» — {reason(exc)}"
                              "\nПовторю автоматически через 3 минуты")
                 await write(notice, "failed:" + revision)
     return updated, failed

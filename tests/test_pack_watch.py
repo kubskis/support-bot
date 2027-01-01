@@ -76,3 +76,24 @@ class PackWatchTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await cached(watch.RAW + "/" + watch.CATALOG),
                          (watch.ROOT / watch.CATALOG).read_bytes())
         self.assertEqual(watch.ui_revision(tree), watch.ui_revision({}))
+
+    async def test_stale_raw_catalog_uses_verified_blob(self):
+        import base64
+        data = b"current"
+        sha = watch.git_id(data)
+        blob = {"encoding": "base64", "content": base64.b64encode(data).decode()}
+        for raw in (b"stale", TimeoutError(), ConnectionError()):
+            fetch = AsyncMock(side_effect=[raw, blob])
+            self.assertEqual(await watch.asset(watch.CATALOG, sha, fetch), data)
+            self.assertTrue(fetch.await_args.args[0].endswith("/git/blobs/" + sha))
+        with self.assertRaisesRegex(ValueError, "snapshot changed"):
+            await watch.asset(watch.CATALOG, watch.git_id(b"other"),
+                              AsyncMock(side_effect=[b"stale", blob]))
+
+    async def test_text_symbols_are_local_aliases(self):
+        data = json.loads((watch.ROOT / "emoji_pack/main/manifest.json").read_bytes())
+        for name, alias in [("box", "☐"), ("menu", "☰")]:
+            self.assertIn(alias, data["text_aliases"][name])
+            self.assertNotIn(alias, data["icons"][name])
+        tags = [values[0].replace("\ufe0f","") for values in data["icons"].values()]
+        self.assertEqual(len(tags), len(set(tags)))
