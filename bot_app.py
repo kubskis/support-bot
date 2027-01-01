@@ -5545,6 +5545,32 @@ async def _post_attachments(target, user, attachments):
             await bot.send_media_group(target, media=media)
 
 
+_HOST_REVIEWER = "@sakuniee"
+_HOST_REVIEWER_KEY = "host_reviewer_sakuniee_id"
+_HOST_REVIEWER_LOCK = asyncio.Lock()
+
+
+async def _host_reviewer_mention():
+    """Bind the live username once. Never replace a saved ID on a rename."""
+    async with _HOST_REVIEWER_LOCK:
+        try:
+            row = await _db_one("SELECT value FROM settings WHERE key=%s", (_HOST_REVIEWER_KEY,))
+            if row:
+                uid = int(row[0])
+            else:
+                if not userbot or not userbot.is_connected():
+                    return _HOST_REVIEWER
+                account = await asyncio.wait_for(userbot.get_entity(_HOST_REVIEWER), timeout=5)
+                if not isinstance(account, TlUser) or account.bot or account.deleted:
+                    return _HOST_REVIEWER
+                uid = account.id
+                await set_setting(_HOST_REVIEWER_KEY, str(uid))
+            return f'<a href="tg://user?id={uid}">{_HOST_REVIEWER}</a>'
+        except Exception:
+            log_event("username")
+            return _HOST_REVIEWER
+
+
 async def _recruit_post_card(kind, user, top, lines, attachments, *, recipient=None):
     target = ADMIN_CHAT_ID if recipient is None else recipient
     try:
@@ -5558,6 +5584,18 @@ async def _recruit_post_card(kind, user, top, lines, attachments, *, recipient=N
         if len(pages) > 1:
             text = f"<b>{html.escape(RECRUIT_FORMS[kind]['title'])} · {_applicant_tag(user)} · {i+1}/{len(pages)}</b>\n" + text
         kb = recruit_decision_kb(kind, user.id) if recipient is None and i == len(pages)-1 else None
+        if kind == "host" and kb is not None:
+            mention = await _host_reviewer_mention()
+            prefix = "🔔 На рассмотрение: "
+            try:
+                sent = await bot.send_message(target, f"{prefix}{mention}\n\n{text}",
+                                              reply_markup=kb, parse_mode="HTML")
+                continue
+            except TelegramBadRequest:
+                if mention == _HOST_REVIEWER:
+                    raise
+                # A rejected numeric mention must not prevent delivery of the form.
+                text = f"{prefix}{_HOST_REVIEWER}\n\n{text}"
         sent = await bot.send_message(target, text, reply_markup=kb, parse_mode="HTML")
     return sent
 
@@ -7492,6 +7530,7 @@ async def reserve_worker():
         if database.offline():
             await asyncio.to_thread(database.reconnect)
             if not database.offline():
+                spawn(_host_reviewer_mention())
                 spawn(index_legacy_reminders())
                 continue
         await asyncio.sleep(15)
@@ -8447,6 +8486,7 @@ async def main():
                 account = await userbot.get_me()
                 log_event("userbot_on", userbot_username=account.username)
                 _su("Юзербот", True)
+                spawn(_host_reviewer_mention())
                 spawn(index_legacy_reminders())
         except Exception as e:
             log_event("userbot_down")
