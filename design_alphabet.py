@@ -53,3 +53,32 @@ async def publish(api, owner, name, sleep=asyncio.sleep):
     if await size() != COUNT:
         raise RuntimeError("Incomplete alphabet")
     return f"https://t.me/addemoji/{name}"
+
+
+WORDMARK_LOCK = asyncio.Lock()
+WORDMARK_TITLE = "fears to fathom · logo @beb1sa"
+MARKS = ("1️⃣", "2️⃣", "3️⃣")
+
+
+async def publish_wordmark(api, owner, username):
+    """Three adjacent tiles, independent of the full 200-character alphabet."""
+    name = f"fears_logo_beb1sa_by_{username.lower()}"
+    try:
+        pack = await api("getStickerSet", {"name": name})
+    except RuntimeError as err:
+        if not any(s in str(err).lower() for s in ("stickerset_invalid", "sticker set not found",
+                                                    "sticker set name is invalid", "sticker set is invalid")):
+            raise
+        tiles, files = [], {}
+        for index, mark in enumerate(MARKS, 1):
+            file = ARCHIVE.parent / "wordmark" / f"{index:02}.png"
+            key = f"tile{index}"
+            files[key] = (file.name, file.read_bytes())
+            tiles.append(dict(sticker=f"attach://{key}", format="static", emoji_list=[mark]))
+        await api("createNewStickerSet", dict(user_id=str(owner), name=name, title=WORDMARK_TITLE,
+                  sticker_type="custom_emoji", stickers=tiles), files)
+        pack = await api("getStickerSet", {"name": name})
+    if pack["sticker_type"] != "custom_emoji" or pack["title"] != WORDMARK_TITLE or len(pack["stickers"]) != 3:
+        raise ValueError("Unexpected wordmark set")
+    by_key = {s["emoji"].replace("\ufe0f", ""):s["custom_emoji_id"] for s in pack["stickers"]}
+    return f"https://t.me/addemoji/{name}", [by_key[m.replace("\ufe0f", "")] for m in MARKS]

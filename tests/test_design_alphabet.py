@@ -60,3 +60,36 @@ class DesignAlphabet(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(a.bot.send_message.await_args.args[0],123)
             self.assertIn(link,a.bot.send_message.await_args.args[1])
             self.assertEqual(before,a.EMOJI_IDS)
+
+    async def test_wordmark_separate_and_copyable(self):
+        with patch.dict(os.environ,BOT_TOKEN="12345:test"):
+            import bot_app as a
+        settings = {"fears2027_delivered":"42"}
+        async def write(k,v):
+            settings[k]=v
+        stickers = [dict(emoji=m.replace("\ufe0f",""),custom_emoji_id=str(i))
+                    for i,m in enumerate(pack.MARKS,1)]
+        response = dict(sticker_type="custom_emoji",title=pack.WORDMARK_TITLE,stickers=stickers[::-1])
+        api = AsyncMock(side_effect=[RuntimeError("STICKERSET_INVALID"),True,response,response])
+        with patch.multiple(a,OWNER_ID=123,bot=AsyncMock(id=42),get_setting=AsyncMock(side_effect=settings.get),
+                            set_setting=write,_bot_username=AsyncMock(return_value="TestBot"),_tg_call=api):
+            before = dict(a.EMOJI_IDS)
+            await a.send_design_wordmark(automatic=True)
+            await a.send_design_wordmark(automatic=True)
+            self.assertEqual(a.bot.send_message.await_count,2)
+            link, line = a.bot.send_message.await_args_list
+            self.assertIn("https://t.me/addemoji/fears_logo_beb1sa_by_testbot",link.args[1])
+            self.assertEqual(line.args,(123,"".join(pack.MARKS)))
+            self.assertEqual([(e.offset,e.length,e.custom_emoji_id) for e in line.kwargs["entities"]],
+                             [(0,3,"1"),(3,3,"2"),(6,3,"3")])
+            self.assertEqual(before,a.EMOJI_IDS)
+            method, fields, files = api.await_args_list[1].args
+            self.assertEqual(method,"createNewStickerSet")
+            self.assertNotIn("needs_repainting",fields)
+            self.assertEqual(len(files),3)
+            for i, sticker in enumerate(fields["stickers"],1):
+                filename,data = files[sticker["sticker"].removeprefix("attach://")]
+                self.assertEqual(filename,f"{i:02}.png")
+                self.assertEqual(data[16:26],bytes.fromhex("00000064000000640806"))
+            await a.send_design_wordmark()
+            self.assertEqual(api.await_count,4)

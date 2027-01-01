@@ -2131,6 +2131,50 @@ async def send_design_alphabet(*, automatic=False):
         await set_setting(key, str(bot.id))
 
 
+async def send_design_wordmark(*, automatic=False):
+    if not OWNER_ID:
+        return
+    key = "fears_logo_delivered"
+    async with design_alphabet.WORDMARK_LOCK:
+        if automatic and await get_setting(key, "") == str(bot.id):
+            return
+        for delay in (0, 15, 60):
+            try:
+                if delay:
+                    await asyncio.sleep(delay)
+                username = await _bot_username()
+                if not username:
+                    raise RuntimeError("Bot name unavailable")
+                link, ids = await design_alphabet.publish_wordmark(_tg_call, OWNER_ID, username)
+                break
+            except Exception:
+                log_event("pack")
+        else:
+            await bot.send_message(OWNER_ID, "Не удалось загрузить надпись. Повторите командой /fathomlogo")
+            return
+        await bot.send_message(OWNER_ID, f"FEARS TO FATHOM\nПоставьте три эмодзи подряд без пробелов\n\n{link}",
+                               reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
+                                   InlineKeyboardButton(text="Добавить надпись", url=link)]]))
+        await set_setting(key, str(bot.id))
+        # One standalone, copyable line. Offsets in Telegram use UTF-16 units.
+        entities, text = [], ""
+        for mark, cid in zip(design_alphabet.MARKS, ids):
+            entities.append(MessageEntity(type="custom_emoji", custom_emoji_id=cid,
+                                          offset=len(text.encode("utf-16-le")) // 2,
+                                          length=len(mark.encode("utf-16-le")) // 2))
+            text += mark
+        try:
+            await bot.send_message(OWNER_ID, text, entities=entities, parse_mode=None)
+        except TelegramBadRequest:
+            log_event("emoji")
+
+
+@router.message(Command("fathomlogo"), F.chat.type == "private")
+async def fathom_logo_command(message: Message):
+    if _is_owner(message.from_user.id):
+        spawn(send_design_wordmark())
+
+
 @router.message(Command("fathom"), F.chat.type == "private")
 async def fathom_command(message: Message):
     if _is_owner(message.from_user.id):
@@ -8536,6 +8580,7 @@ async def main():
     await load_emoji_pack_setting()
     asyncio.create_task(emoji_pack_autosync())
     spawn(send_design_alphabet(automatic=True))
+    spawn(send_design_wordmark(automatic=True))
 
     if userbot:
         try:
