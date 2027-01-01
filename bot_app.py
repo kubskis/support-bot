@@ -41,6 +41,7 @@ from telethon.errors import FloodWaitError
 # ----------------------------------------------------------------------
 import database
 import recruitment_queue as rq
+import discussion_monitor as discussions
 from database import get_db, _db_exec, _db_one, _db_all
 from health import _health, web_server
 from safe_logging import event as log_event
@@ -1907,6 +1908,7 @@ async def anonymous_questions_enabled():
 
 
 async def system_kb():
+    monitoring = await get_setting(discussions.ENABLED, "true") == "true"
     privacy = "🟢 Анонимные вопросы: вкл" if await anonymous_questions_enabled() else "🔴 Анонимные вопросы: выкл"
     maint_icon, maint_word = ("🔴", "ВКЛЮЧЁН") if MAINTENANCE_ON else ("🟢", "Выкл")
     auto_on = (await get_setting("team_autoapprove", "false")) == "true"
@@ -1916,6 +1918,8 @@ async def system_kb():
         [IB(text=privacy, callback_data="toggle_anonymous_questions")],
         [IB(text=f"{maint_icon} Тех. перерыв: {maint_word}", callback_data="toggle_maintenance")],
         [IB(text=f"{'🟢' if auto_on else '🔴'} Автоприём по ссылке набора: {'вкл' if auto_on else 'выкл'}", callback_data="toggle_team_autoapprove")],
+        [IB(text="🟢 Контроль комментариев: вкл" if monitoring else "🔴 Контроль комментариев: выкл",
+            callback_data="toggle_discussions")],
         [IB(text="🌙 Ночной чат", callback_data="adm_night")],
         [IB(text="🎄 Поздравление 2027", callback_data="ny27_menu")],
         [IB(text="👋 Приветствие бота", callback_data="adm_welcome")],
@@ -2883,11 +2887,22 @@ async def toggle_anonymous_questions(call: CallbackQuery):
     await call.message.edit_reply_markup(reply_markup=await system_kb())
 
 
+@router.callback_query(F.data == "toggle_discussions", F.message.chat.type == "private")
+async def toggle_discussions(call: CallbackQuery):
+    if not await is_main_admin(call.from_user.id):
+        return await call.answer("Нет доступа.", show_alert=True)
+    enabled = await get_setting(discussions.ENABLED, "true") != "true"
+    await set_setting(discussions.ENABLED, "true" if enabled else "false")
+    await call.answer("Проверяем обсуждения за сутки. Уведомления придут в чат анкет и вопросов."
+                      if enabled else "Контроль комментариев выключен.", show_alert=True)
+    await call.message.edit_reply_markup(reply_markup=await system_kb())
+
+
 @router.callback_query(F.data == "adm_system")
 async def adm_system_screen(call: CallbackQuery):
     if not await is_main_admin(call.from_user.id): return
     await call.message.edit_text(
-        "⚙️ <b>Система</b>\n\nНаборы, тест вопроса, анонимные вопросы, технический перерыв, автоприём, ночной чат и приветствие.",
+        "⚙️ <b>Система</b>\n\nНаборы, тест вопроса, анонимные вопросы, технический перерыв, автоприём, контроль комментариев, ночной чат и приветствие.",
         reply_markup=await system_kb(), parse_mode="HTML"
     )
     await call.answer()
@@ -7625,6 +7640,12 @@ async def _chan_snapshot():
     if n:
         await _db_exec("INSERT INTO channel_stats (day, subs) VALUES (%s,%s) ON CONFLICT (day) DO UPDATE SET subs = EXCLUDED.subs", (today, int(n)))
 
+async def discussion_worker():
+    async def notify(text):
+        await bot.send_message(ADMIN_CHAT_ID, text, parse_mode="HTML", disable_web_page_preview=True)
+    await discussions.Monitor(userbot, SUB_CHANNEL, get_setting, set_setting, notify).run()
+
+
 async def channel_stats_worker():
     logging.info("Воркер аналитики канала запущен.")
     await asyncio.sleep(120)
@@ -8434,6 +8455,7 @@ async def main():
     spawn(_supervised(promo_hold_worker))
     spawn(_supervised(health_watchdog_worker))
     spawn(_supervised(channel_stats_worker))
+    spawn(_supervised(discussion_worker))
     spawn(_supervised(night_worker))
     spawn(_supervised(userbot_keepalive_worker))
     for _try in range(1, 7):   # Telegram может на минуту отдать Bad Gateway: ждём и повторяем
