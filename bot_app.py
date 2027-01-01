@@ -43,6 +43,7 @@ import database
 import recruitment_queue as rq
 import discussion_monitor as discussions
 import design_alphabet
+import pack_watch
 from database import get_db, _db_exec, _db_one, _db_all
 from health import _health, web_server
 from safe_logging import event as log_event
@@ -2180,16 +2181,117 @@ def wordmark_message(width, ids):
     return text, entities
 
 
+async def pack_notice(text):
+    await bot.send_message(OWNER_ID, text, parse_mode=None)
+
+
+async def deliver_pack(state):
+    link = state["link"]
+    variants = state["previews"]
+    message = f"✅ Пак «{state['title']}» готов\nВсего эмодзи — {len(state['ids'])}"
+    if variants:
+        sizes = ", ".join(f"{width}×{rows}" for _, width, rows in variants)
+        message += f"\nНиже варианты {sizes}. Копируйте сообщения целиком, вместе с переносами строк"
+    await bot.send_message(OWNER_ID, f"{message}\n\n{link}", parse_mode=None,
+                           reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
+                               InlineKeyboardButton(text="Открыть пак", url=link)]]))
+    for start, width, rows in variants:
+        text, entities = wordmark_message(width, state["ids"][start:start + width * rows])
+        try:
+            await bot.send_message(OWNER_ID, text, entities=entities, parse_mode=None,
+                                   disable_notification=True)
+        except TelegramBadRequest:
+            log_event("emoji")
+
+
+async def resend_pack(prefix):
+    state = await get_setting(pack_watch.state_key(bot.id, prefix), "")
+    if state:
+        await deliver_pack(json.loads(state))
+    else:
+        await check_packs(manual=True)
+
+
+async def refresh_ui(revision, tree):
+    pack_watch.UI_TREE.set(tree)  # Scoped to this background task.
+    key = f"ui_revision_{bot.id}"
+    if revision == await get_setting(key, "") or _pack_busy:
+        return
+    if revision != await get_setting(key + "_started", ""):
+        await pack_notice("🔄 Проверяю и обновляю паки оформления сообщений бота")
+        await set_setting(key + "_started", revision)
+    if await emoji_pack_autosync():
+        await set_setting(key, revision)
+        if not _pack_last[0]:
+            await pack_notice("✅ Паки оформления сообщений бота актуальны")
+
+
+async def check_packs(manual=False):
+    if pack_watch.LOCK.locked():
+        if manual:
+            await pack_notice("Проверка паков уже идёт")
+        return
+    async with pack_watch.LOCK:
+        key = f"pack_watch_error_{bot.id}"
+        try:
+            if manual:
+                await pack_notice("🔎 Проверяю паки на GitHub")
+            fetch = _http_get
+            try:
+                tree = await pack_watch.snapshot(fetch)
+            except Exception:
+                tree, fetch = await pack_watch.raw_snapshot(fetch)
+            if "emoji_pack/packs.json" in tree and EMOJI_PACK_RAW == pack_watch.RAW + "/emoji_pack":
+                revision = pack_watch.ui_revision(tree)
+                if revision != await get_setting(f"ui_revision_{bot.id}", "") and not _pack_busy:
+                    spawn(refresh_ui(revision, tree))
+            updated, failed = await pack_watch.check(
+                tree, bot.id, OWNER_ID, await _bot_username(), fetch, _tg_call,
+                get_setting, set_setting, pack_notice, deliver_pack)
+            if await get_setting(key, ""):
+                await set_setting(key, "")
+                await pack_notice("✅ Проверка каталога паков снова работает")
+            if manual and not updated:
+                await pack_notice(f"Не удалось обновить наборов — {failed}. Повторю автоматически"
+                                  if failed else "Все декоративные паки актуальны")
+        except Exception as exc:
+            log_event("pack")
+            if manual or not await get_setting(key, ""):
+                await pack_notice(f"⚠️ Не удалось проверить каталог паков ({type(exc).__name__})"
+                                  "\nПовторю автоматически через 3 минуты")
+                await set_setting(key, "1")
+
+
+async def packs_worker():
+    if not OWNER_ID:
+        return
+    await asyncio.sleep(5)
+    if EMOJI_PACK_RAW != pack_watch.RAW + "/emoji_pack":
+        spawn(emoji_pack_autosync())
+    while True:
+        try:
+            await check_packs()
+        except Exception:
+            log_event("pack")
+        await asyncio.sleep(180)
+
+
+@router.message(Command("packs"), F.chat.type == "private")
+async def packs_command(message: Message):
+    if _is_owner(message.from_user.id):
+        spawn(check_packs(manual=True))
+
+
 @router.message(Command("fathomlogo"), F.chat.type == "private")
 async def fathom_logo_command(message: Message):
     if _is_owner(message.from_user.id):
-        spawn(send_design_wordmark())
+        spawn(resend_pack("fears_logo_beb1sa"))
 
 
 @router.message(Command("fathom"), F.chat.type == "private")
 async def fathom_command(message: Message):
     if _is_owner(message.from_user.id):
-        spawn(send_design_alphabet())
+        spawn(resend_pack("fears_to_fathom_beb1sa"))
 
 
 @router.message(CommandStart(), F.chat.type == "private")
@@ -8107,7 +8209,7 @@ async def _tg_call(method: str, fields: dict, files: dict = None, ctype: str = "
         for k, v in fields.items():
             fd.add_field(k, v if isinstance(v, str) else json.dumps(v, ensure_ascii=False))
         for k, (fn, data) in (files or {}).items():
-            fd.add_field(k, data, filename=fn, content_type=ctype)
+            fd.add_field(k, data, filename=fn, content_type="video/webm" if fn.endswith(".webm") else ctype)
         async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=60)) as s:
             async with s.post(url, data=fd) as r:
                 js = await r.json(content_type=None)
@@ -8121,6 +8223,15 @@ async def _tg_call(method: str, fields: dict, files: dict = None, ctype: str = "
 
 
 async def _http_get(url: str, as_json: bool = False):
+    tree = pack_watch.UI_TREE.get()
+    if tree and url.startswith(pack_watch.RAW + "/emoji_pack/"):
+        path = url.removeprefix(pack_watch.RAW + "/")
+        data = await pack_watch.asset(path, tree[path], _download_pack_file)
+        return json.loads(data) if as_json else data
+    return await _download_pack_file(url, as_json)
+
+
+async def _download_pack_file(url: str, as_json: bool = False):
     async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=30)) as s:
         async with s.get(url, headers={"Cache-Control": "no-cache"}) as r:
             if r.status != 200:
@@ -8269,9 +8380,7 @@ async def sync_emoji_pack(force: bool = False) -> str:
 
 
 async def emoji_pack_autosync():
-    """Каждый запуск бота: сверяет пак с папкой emoji_pack на GitHub. Владельцу пишет, только если что-то изменилось или была ошибка."""
     global _pack_busy
-    await asyncio.sleep(20)
     if _pack_busy or not OWNER_ID:
         return
     _pack_busy = True
@@ -8289,10 +8398,11 @@ async def emoji_pack_autosync():
             await set_setting("emoji_pack_err_sig", sig)
         if _pack_last[0] or new_errors:
             keep = [p for p in paras if "добавлено 0, обновлено 0, удалено 0" not in p or any(l.startswith("•") or l.startswith(ICON_CROSS) for l in p.split("\n"))]
-            await bot.send_message(OWNER_ID, "🔄 Автообновление пака при запуске.\n" + "\n\n".join(keep or paras), parse_mode="HTML",
+            await bot.send_message(OWNER_ID, "🔄 Результат обновления паков бота\n" + "\n\n".join(keep or paras), parse_mode="HTML",
                                    link_preview_options=LinkPreviewOptions(is_disabled=True))
         else:
             logging.info("Пак тгп-эмодзи актуален (изменений и новых ошибок нет).")
+        return not _pack_last[1]
     except Exception as e:
         log_event("pack")
         text = f"{ICON_WARN} Автообновление пака эмодзи не удалось: {type(e).__name__}"
@@ -8589,9 +8699,7 @@ async def main():
     health_runner = await web_server()
     await setup_bot_commands(bot)
     await load_emoji_pack_setting()
-    asyncio.create_task(emoji_pack_autosync())
-    spawn(send_design_alphabet(automatic=True))
-    spawn(send_design_wordmark(automatic=True))
+    spawn(packs_worker())
 
     if userbot:
         try:
