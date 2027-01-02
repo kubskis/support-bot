@@ -120,7 +120,7 @@ class Migration(unittest.IsolatedAsyncioTestCase):
             changes = sum(x != y for x, y in zip(a["items"], b["items"]))
             self.assertEqual(
                 changes,
-                {"fears_to_fathom_beb1sa": 10}.get(a["prefix"], 0),
+                {"fears_to_fathom_beb1sa": 10, "pink_beb1sa": 138}.get(a["prefix"], 0),
             )
 
     def test_interrupted_legacy_glamour(self):
@@ -212,7 +212,7 @@ class Migration(unittest.IsolatedAsyncioTestCase):
                     ),
                     result,
                 )
-        self.assertEqual(calls.count("replaceStickerInSet"), 10)
+        self.assertEqual(calls.count("replaceStickerInSet"), 148)
         for spec in specs:
             if "keys" in spec:
                 self.assertEqual(
@@ -295,3 +295,25 @@ class Migration(unittest.IsolatedAsyncioTestCase):
             state = await run()
         self.assertEqual(state["ids"], expected)
         self.assertEqual(self.calls, ["replaceStickerInSet"] * 200)
+
+    async def test_pink_letters_and_digits_only(self):
+        tree = {
+            p.relative_to(watch.ROOT).as_posix(): watch.git_id(p.read_bytes())
+            for p in (watch.ROOT / "design_packs").glob("pink*.zip")
+        }
+
+        def pink(path):
+            return next(
+                a
+                for a in json.loads((watch.ROOT / path).read_bytes())
+                if a["prefix"] == "pink_beb1sa"
+            )
+
+        current = pink(watch.CATALOG)
+        old = pink("design_packs/catalog.json")
+        tiles = await watch.artwork(current, tree, AsyncMock())
+        original = await watch.artwork(old, tree, AsyncMock())
+        self.assertEqual(len(set(raw for _, raw in tiles)), 200)
+        for key, before, after in zip(current["keys"], original, tiles, strict=True):
+            self.assertEqual(before[0], after[0])
+            self.assertEqual(before != after, key.isalnum() or key.startswith("small:"))
