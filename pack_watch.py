@@ -33,6 +33,7 @@ def reason(exc):
             "Missing glyph history": "нет надёжной привязки букв к ID, замены остановлены",
             "Duplicate prefix": "совпадают имена двух наборов",
             "Unexpected Telegram set": "название или тип набора в Telegram не совпадает",
+            "Telegram IDs changed": "состав набора в Telegram изменился, замены остановлены",
             "Telegram order changed": "изменился порядок эмодзи в Telegram",
         }.get(str(exc), "неверный формат данных")
     if isinstance(exc, RuntimeError):
@@ -232,7 +233,7 @@ def ui_revision(tree):
                    and k.endswith((".png", ".webm", "/manifest.json", "/packs.json"))})
 
 
-async def check(tree, bot_id, owner, username, fetch, api, read, write, notify, deliver):
+async def check(tree, bot_id, owner, username, fetch, api, read, write, notify, deliver, *, manual=False):
     specs = json.loads(await asset(CATALOG, tree[CATALOG], fetch))
     if not username or not isinstance(specs, list) or not specs:
         raise ValueError("Invalid catalog or bot username")
@@ -256,7 +257,22 @@ async def check(tree, bot_id, owner, username, fetch, api, read, write, notify, 
                 previous = json.loads(await read(legacy_key, "{}"))
             checkpoint = key + "_migration"
             journal = json.loads(await read(checkpoint, "{}")) if "keys" in spec else {}
-            if not journal and previous.get("revision") == revision:
+            name = f"{prefix}_by_{username.lower()}"
+            unchanged = not journal and previous.get("revision") == revision
+            if unchanged and manual and "keys" in spec:
+                # A catalog hash says nothing about changes made in Telegram.
+                pack = await api("getStickerSet", {"name": name})
+                if pack["sticker_type"] != "custom_emoji" or pack["title"] != spec["title"]:
+                    raise ValueError("Unexpected Telegram set")
+                glyphs = previous.get("glyphs", {})
+                if set(glyphs) != set(spec["keys"]):
+                    raise ValueError("Missing glyph history")
+                desired = [glyphs[k][0] for k in spec["order"]]
+                actual = list(paired_packs.identify(pack["stickers"]))
+                if set(actual) != set(desired) or len(actual) != len(desired):
+                    raise ValueError("Telegram IDs changed")
+                unchanged = actual == desired
+            if unchanged:
                 if status:
                     await write(notice, "")
                 continue
@@ -264,7 +280,6 @@ async def check(tree, bot_id, owner, username, fetch, api, read, write, notify, 
                 await notify(f"🎨 Начинаю собирать пак «{spec['title']}»\nЭмодзи в наборе — {len(spec['items'])}")
                 await write(notice, revision)
             tiles = await artwork(spec, tree, fetch)
-            name = f"{prefix}_by_{username.lower()}"
 
             async def save(data):
                 nonlocal progress
@@ -287,7 +302,7 @@ async def check(tree, bot_id, owner, username, fetch, api, read, write, notify, 
             updated += 1
         except Exception as exc:
             failed += 1
-            if status != "failed:" + revision:
+            if manual or status != "failed:" + revision:
                 await notify(f"⚠️ Не удалось собрать «{spec.get('title', prefix)}» — {reason(exc)}{progress}"
                              "\nПовторю автоматически через 3 минуты")
                 await write(notice, "failed:" + revision)

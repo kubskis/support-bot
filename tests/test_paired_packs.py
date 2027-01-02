@@ -49,7 +49,7 @@ class Migration(unittest.IsolatedAsyncioTestCase):
             self.fail = None
             raise TimeoutError()
 
-    async def sync(self):
+    async def sync(self, manual=False):
         self.data[watch.CATALOG] = json.dumps([self.spec]).encode()
 
         async def fetch(url):
@@ -70,6 +70,7 @@ class Migration(unittest.IsolatedAsyncioTestCase):
                 write,
                 AsyncMock(),
                 self.deliver,
+                manual=manual,
             )
 
     async def test_lost_replace_and_move_responses(self):
@@ -223,3 +224,18 @@ class Migration(unittest.IsolatedAsyncioTestCase):
                     ],
                     spec["order"],
                 )
+
+    async def test_manual_check_verifies_cached_revision(self):
+        self.assertEqual(await self.sync(), (1, 0))
+        self.calls.clear()
+        self.ids[:] = ["0", "1", "2", "3"]
+        self.assertEqual(await self.sync(), (0, 0))
+        self.assertFalse(self.calls)
+        self.assertEqual(await self.sync(manual=True), (1, 0))
+        self.assertEqual(self.ids, ["0", "2", "1", "3"])
+        self.assertEqual(self.calls, ["setStickerPositionInSet"])
+        self.calls.clear()
+        self.assertEqual(await self.sync(manual=True), (0, 0))
+        self.ids[0] = "unknown"
+        self.assertEqual(await self.sync(manual=True), (0, 1))
+        self.assertFalse(self.calls)

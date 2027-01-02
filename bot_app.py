@@ -2236,7 +2236,7 @@ async def check_packs(manual=False):
         key = f"pack_watch_error_{bot.id}"
         try:
             if manual:
-                await pack_notice("🔎 Проверяю паки на GitHub")
+                await pack_notice("🔎 Каталог v2 · сверяю GitHub и порядок эмодзи в Telegram")
             fetch = _http_get
             try:
                 tree = await pack_watch.snapshot(fetch)
@@ -2248,13 +2248,13 @@ async def check_packs(manual=False):
                     spawn(refresh_ui(revision, tree))
             updated, failed = await pack_watch.check(
                 tree, bot.id, OWNER_ID, await _bot_username(), fetch, _tg_call,
-                get_setting, set_setting, pack_notice, deliver_pack)
+                get_setting, set_setting, pack_notice, deliver_pack, manual=manual)
             if await get_setting(key, ""):
                 await set_setting(key, "")
                 await pack_notice("✅ Проверка каталога паков снова работает")
             if manual and (failed or not updated):
                 await pack_notice(f"Не удалось обновить наборов — {failed}. Повторю автоматически"
-                                  if failed else "В каталоге декоративных паков на GitHub изменений нет")
+                                  if failed else "✅ Каталог v2 · состав и порядок ID во всех алфавитах совпадают с Telegram")
         except Exception as exc:
             log_event("pack")
             if manual or not await get_setting(key, ""):
