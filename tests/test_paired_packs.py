@@ -120,9 +120,7 @@ class Migration(unittest.IsolatedAsyncioTestCase):
             changes = sum(x != y for x, y in zip(a["items"], b["items"]))
             self.assertEqual(
                 changes,
-                {"glamour_beb1sa": 200, "fears_to_fathom_beb1sa": 10}.get(
-                    a["prefix"], 0
-                ),
+                {"fears_to_fathom_beb1sa": 10}.get(a["prefix"], 0),
             )
 
     def test_interrupted_legacy_glamour(self):
@@ -214,7 +212,7 @@ class Migration(unittest.IsolatedAsyncioTestCase):
                     ),
                     result,
                 )
-        self.assertEqual(calls.count("replaceStickerInSet"), 210)
+        self.assertEqual(calls.count("replaceStickerInSet"), 10)
         for spec in specs:
             if "keys" in spec:
                 self.assertEqual(
@@ -239,3 +237,61 @@ class Migration(unittest.IsolatedAsyncioTestCase):
         self.ids[0] = "unknown"
         self.assertEqual(await self.sync(manual=True), (0, 1))
         self.assertFalse(self.calls)
+
+    async def test_glamour_restore_after_lost_response_at_120(self):
+        tree = {
+            p.relative_to(watch.ROOT).as_posix(): watch.git_id(p.read_bytes())
+            for p in (watch.ROOT / "design_packs").glob("glamour-*.zip")
+        }
+        spec = json.loads((watch.ROOT / watch.CATALOG).read_bytes())[-1]
+        tiles = await watch.artwork(spec, tree, AsyncMock())
+        import paired_packs
+
+        self.assertIn(watch.digest(watch.hashes(tiles)), paired_packs.LEGACY_GLAMOUR)
+        ivory = dict(
+            spec,
+            items=[
+                [f"glamour-ivory.zip!{i:03}.png", tag]
+                for i, (_, tag) in enumerate(spec["items"])
+            ],
+        )
+        old = watch.hashes(await watch.artwork(ivory, tree, AsyncMock()))
+        glyphs = {k: [str(i), old[i]] for i, k in enumerate(spec["keys"])}
+        self.ids = [glyphs[k][0] for k in spec["order"]]
+        expected = [cid + "new" for cid in self.ids]
+        journal = {}
+
+        async def save(data):
+            nonlocal journal
+            journal = json.loads(json.dumps(data))
+
+        async def api(method, fields, files=None):
+            if method == "replaceStickerInSet":
+                i = int(fields["old_sticker"][1:])
+                self.assertEqual(next(iter(files.values()))[1], tiles[i][1])
+                if len(self.calls) == 119:
+                    self.fail = method
+            result = await self.api(method, fields, files)
+            if result:
+                result["title"] = spec["title"]
+            return result
+
+        async def run():
+            return await watch.publish(
+                api,
+                123,
+                "glamour_beb1sa_by_testbot",
+                spec,
+                tiles,
+                dict(glyphs=glyphs),
+                journal,
+                save,
+            )
+
+        with patch("asyncio.sleep", AsyncMock()):
+            with self.assertRaises(TimeoutError):
+                await run()
+            self.assertEqual(len(self.calls), 120)
+            state = await run()
+        self.assertEqual(state["ids"], expected)
+        self.assertEqual(self.calls, ["replaceStickerInSet"] * 200)
