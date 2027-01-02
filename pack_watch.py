@@ -1,5 +1,6 @@
 """Synchronize data from main. Do not fetch or execute remote Python."""
 import asyncio
+import paired_packs
 import base64
 import hashlib
 import io
@@ -12,7 +13,7 @@ from zipfile import ZipFile
 REPO = "kubskis/support-bot"
 TREE = f"https://api.github.com/repos/{REPO}/git/trees/main?recursive=1"
 RAW = f"https://raw.githubusercontent.com/{REPO}/main"
-CATALOG = "design_packs/catalog.json"
+CATALOG = "design_packs/catalog-v2.json"
 ROOT = Path(__file__).parent
 LOCK = asyncio.Lock()
 UI_TREE = ContextVar("ui_tree", default=None)
@@ -29,6 +30,7 @@ def reason(exc):
         return {
             "GitHub snapshot changed": "GitHub вернул файлы разных версий",
             "Invalid catalog or bot username": "пустой каталог или недоступно имя бота",
+            "Missing glyph history": "нет надёжной привязки букв к ID, замены остановлены",
             "Duplicate prefix": "совпадают имена двух наборов",
             "Unexpected Telegram set": "название или тип набора в Telegram не совпадает",
             "Telegram order changed": "изменился порядок эмодзи в Telegram",
@@ -87,6 +89,11 @@ def validate(spec):
         raise ValueError("Invalid pack prefix")
     if not 1 <= len(spec["items"]) <= 200 or not 1 <= len(spec["title"]) <= 64:
         raise ValueError("Invalid pack size or title")
+    if spec["prefix"] in {"fears_to_fathom_beb1sa", "episode1_beb1sa", "silver_beb1sa",
+                           "pink_beb1sa", "glamour_beb1sa"} and "keys" not in spec:
+        raise ValueError("Missing glyph history")
+    if "keys" in spec or "order" in spec:
+        paired_packs.validate_order(spec)
     paths = set()
     for path, tag in spec["items"]:
         file_path(path)
@@ -130,8 +137,8 @@ def hashes(tiles):
     return [hashlib.sha256(tag.encode()+raw).hexdigest() for tag,raw in tiles]
 
 
-async def publish(api, owner, name, spec, tiles, previous):
-    """Match by position. Existing entries are never removed or re-ordered."""
+async def publish(api, owner, name, spec, tiles, previous, journal=None, save=None):
+    """Use stable glyphs for alphabets and original positions for wordmark fragments."""
     base = dict(user_id=str(owner), name=name)
     title = spec["title"]
     total = len(tiles)
@@ -152,6 +159,10 @@ async def publish(api, owner, name, spec, tiles, previous):
             files[key] = (key+(".webm" if video else ".png"),raw)
             items.append(dict(sticker=f"attach://{key}", format="video" if video else "static", emoji_list=[tag]))
         return files, items
+
+    if "keys" in spec:
+        return await paired_packs.reconcile(api, read, prepare, base, spec, current,
+                                            previous, journal, save)
 
     try:
         pack = await read()
@@ -230,16 +241,22 @@ async def check(tree, bot_id, owner, username, fetch, api, read, write, notify, 
     updated = failed = 0
     for spec in specs:
         prefix = spec["prefix"]
-        key = state_key(bot_id, prefix)
+        legacy_key = state_key(bot_id, prefix)
+        key = legacy_key + "_paired" if "keys" in spec else legacy_key
         notice = key + "_notice"
         status = await read(notice, "")
         revision = digest(spec)
+        progress = ""
         try:
             validate(spec)
             sources = {file_path(path) for path, _ in spec["items"]}
             revision = digest([spec, {k: tree[k] for k in sources}])
             previous = json.loads(await read(key, "{}"))
-            if previous.get("revision") == revision:
+            if "keys" in spec and not previous:
+                previous = json.loads(await read(legacy_key, "{}"))
+            checkpoint = key + "_migration"
+            journal = json.loads(await read(checkpoint, "{}")) if "keys" in spec else {}
+            if not journal and previous.get("revision") == revision:
                 if status:
                     await write(notice, "")
                 continue
@@ -248,16 +265,30 @@ async def check(tree, bot_id, owner, username, fetch, api, read, write, notify, 
                 await write(notice, revision)
             tiles = await artwork(spec, tree, fetch)
             name = f"{prefix}_by_{username.lower()}"
-            state = await publish(api, owner, name, spec, tiles, previous)
+
+            async def save(data):
+                nonlocal progress
+                done = sum(data["glyphs"].get(k, [None, None])[1] == h
+                           for k, h in zip(spec["keys"], checksums))
+                progress = f"\nПроверено изображений — {done}/{len(tiles)}"
+                await write(checkpoint, json.dumps(data, ensure_ascii=False))
+
+            checksums = hashes(tiles)
+            state = await publish(api, owner, name, spec, tiles, previous, journal, save)
             state["revision"] = revision
+            if "keys" in spec:
+                # A failed delivery can resume from the verified mapping.
+                await write(checkpoint, json.dumps({"glyphs": state["glyphs"]}, ensure_ascii=False))
             await deliver(state)
             await write(key, json.dumps(state, ensure_ascii=False))
+            if "keys" in spec:
+                await write(checkpoint, "{}")
             await write(notice, "")
             updated += 1
         except Exception as exc:
             failed += 1
             if status != "failed:" + revision:
-                await notify(f"⚠️ Не удалось собрать «{spec.get('title', prefix)}» — {reason(exc)}"
+                await notify(f"⚠️ Не удалось собрать «{spec.get('title', prefix)}» — {reason(exc)}{progress}"
                              "\nПовторю автоматически через 3 минуты")
                 await write(notice, "failed:" + revision)
     return updated, failed

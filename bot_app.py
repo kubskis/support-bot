@@ -2205,7 +2205,8 @@ async def deliver_pack(state):
 
 
 async def resend_pack(prefix):
-    state = await get_setting(pack_watch.state_key(bot.id, prefix), "")
+    key = pack_watch.state_key(bot.id, prefix)
+    state = await get_setting(key + "_paired", "") or await get_setting(key, "")
     if state:
         await deliver_pack(json.loads(state))
     else:
